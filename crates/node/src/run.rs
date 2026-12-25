@@ -1,0 +1,227 @@
+//! One validator process.
+use crate::config::{self, Network, parse};
+use anyhow::{Context as _, Result, bail, ensure};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::StatusCode,
+    routing::{get, post},
+};
+use chimera_lane::Chain;
+use chimera_merge::{
+    tx::{Request, Transfer},
+    validator::{CHANNELS, MAX_MESSAGE_SIZE, Validator},
+};
+use commonware_codec::Encode as _;
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519::PublicKey};
+use commonware_formatting::hex;
+use commonware_p2p::{Address, AddressableManager as _, authenticated::lookup};
+use commonware_parallel::Sequential;
+use commonware_runtime::{
+    Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, tokio as runtime,
+};
+use commonware_stream::{
+    Entry as _,
+    cups::{self, Cups},
+    sake::{self, Identity, Sake},
+};
+use commonware_utils::{NZU16, NZU32, NZUsize, TryCollect as _, ordered::Map};
+use futures::future::select_all;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+/// A validator's answer to `GET /status`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Status {
+    /// Whether the validator is taking part in a merge, and so connects to the partner chain.
+    pub merging: bool,
+    /// The chains it validates, "A" and "B".
+    pub chains: BTreeMap<String, ChainStatus>,
+}
+
+/// One chain's finalized state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainStatus {
+    /// Blocks applied.
+    pub height: u64,
+    /// Merged blocks applied.
+    pub merged_height: u64,
+    /// Accounts by public key.
+    pub accounts: BTreeMap<String, Account>,
+    /// Whether each settled merge request took effect, by request id.
+    pub merges: BTreeMap<String, bool>,
+}
+
+/// One account.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    /// Balance.
+    pub balance: u64,
+    /// Nonce of the next payment.
+    pub nonce: u64,
+    /// Whether a merge has locked it.
+    pub locked: bool,
+}
+
+fn status(validator: &Validator) -> Status {
+    let mut chains = BTreeMap::new();
+    for chain in Chain::ALL {
+        let Some(base) = &validator.bases[chain.index()] else { continue };
+        let state = base.finalized();
+        let account = |key: &PublicKey| Account {
+            balance: state.balance(key),
+            nonce: state.nonce(key),
+            locked: state.locks.contains_key(key),
+        };
+        let history = validator.merger.history(chain);
+        // Report only merges whose effect is already in the accounts.
+        let applied = history.resolutions.range(..=state.lane_height);
+        let status = ChainStatus {
+            height: state.height,
+            merged_height: state.lane_height,
+            accounts: state.balances.keys().map(|k| (hex(&k.encode()), account(k))).collect(),
+            merges: applied.map(|(_, r)| (hex(&r.request), r.writes.is_some())).collect(),
+        };
+        chains.insert(["A", "B"][chain.index()].to_string(), status);
+    }
+    Status { merging: validator.merger.connected(), chains }
+}
+
+type Reply = (StatusCode, &'static str);
+
+async fn transfer(State(validator): State<Arc<Validator>>, body: String) -> Reply {
+    match parse::<Transfer>(&body) {
+        Ok(transfer) if !transfer.verify() => (StatusCode::BAD_REQUEST, "bad signature"),
+        Ok(transfer) if validator.transfer(transfer.clone()) => (StatusCode::ACCEPTED, "queued"),
+        Ok(_) => (StatusCode::NOT_FOUND, "not a validator of this chain"),
+        Err(_) => (StatusCode::BAD_REQUEST, "malformed"),
+    }
+}
+
+async fn merge(State(validator): State<Arc<Validator>>, body: String) -> Reply {
+    match parse::<Request>(&body) {
+        Ok(request) if request.verify() => {
+            validator.request(&request);
+            (StatusCode::ACCEPTED, "queued")
+        }
+        Ok(_) => (StatusCode::BAD_REQUEST, "needs both chains and every owner's signature"),
+        Err(_) => (StatusCode::BAD_REQUEST, "malformed"),
+    }
+}
+
+fn is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+    }
+}
+
+/// Runs validator `index` until one of its tasks fails.
+pub fn run(dir: &Path, index: usize, listen: Option<SocketAddr>) -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,chimera_lane=info,chimera_merge=info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let network = Network::load(dir)?;
+    let setup = network.setup()?;
+    let member = network.validators.get(index).context("no such validator")?.clone();
+    let home = config::validator_dir(dir, index);
+    let signer = config::load_key(&home.join("key"))?;
+    ensure!(signer.public_key() == setup.validators[index], "key does not match network.json");
+    // Two processes with one key would contradict each other and look malicious.
+    let lock = std::fs::File::create(home.join("lock"))?;
+    lock.try_lock().context("this validator is already running")?;
+
+    let runtime = runtime::Config::new()
+        .with_worker_threads(NZUsize!(2))
+        .with_storage_directory(home.join("data"));
+    runtime::Runner::new(runtime).start(|context| async move {
+        let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            Sequential,
+        ));
+        let entry: cups::Entry<sake::Keyed<PublicKey, _>> =
+            upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+        let local = network.validators.iter().all(|v| is_local(v.address.ip()));
+        let preset = if local { lookup::Config::local } else { lookup::Config::recommended };
+        let mut p2p = preset(
+            upgrader,
+            b"chimera-node-p2p",
+            listen.unwrap_or(member.address),
+            NZUsize!(setup.validators.len()),
+            MAX_MESSAGE_SIZE,
+            NZUsize!(4096),
+        );
+        // Track only the newest set, so that narrowing it closes connections to the partner.
+        p2p.tracked_peer_sets = NZUsize!(1);
+        let (mut p2p, oracle) = lookup::Network::new(context.child("network"), p2p);
+
+        let peers = |keep: &dyn Fn(usize) -> bool| -> Map<PublicKey, Address> {
+            let all = setup.validators.iter().zip(&network.validators).enumerate();
+            all.filter(|(j, _)| keep(*j))
+                .map(|(_, (key, v))| (key.clone(), Address::from(v.address)))
+                .try_collect()
+                .expect("keys are distinct")
+        };
+        let own = peers(&|j| setup.neighbors(index, j));
+        let everyone = peers(&|_| true);
+        let ids = AtomicU64::new(0);
+        let tracker = oracle.clone();
+        let connect = Box::new(move |merging: bool| {
+            tracing::info!(merging, "changing peers");
+            let peers = if merging { everyone.clone() } else { own.clone() };
+            let _ = tracker.clone().track(ids.fetch_add(1, Ordering::Relaxed), entry.peers(peers));
+        });
+
+        let quota = Quota::per_second(NZU32!(10_000));
+        let channels = (0..CHANNELS).map(|channel| p2p.register(channel, quota)).collect();
+        let mut validator = Validator::start(
+            context.child("validator"),
+            &setup,
+            signer,
+            "chimera",
+            channels,
+            oracle,
+            connect,
+            CacheRef::new(NZU16!(4096), NZUsize!(1024)),
+        );
+        let mut tasks = std::mem::take(&mut validator.handles);
+        tasks.push(p2p.start());
+
+        let app = Router::new()
+            .route("/status", get(async |State(v): State<Arc<Validator>>| Json(status(&v))))
+            .route("/transfer", post(transfer))
+            .route("/merge", post(merge))
+            .layer(DefaultBodyLimit::max(128 * 1024))
+            .with_state(Arc::new(validator));
+        let listener = tokio::net::TcpListener::bind(member.api)
+            .await
+            .with_context(|| format!("cannot serve the API on {}", member.api))?;
+        tracing::info!(index, peers = %member.address, api = %member.api, "running");
+        let api = std::pin::pin!(async { axum::serve(listener, app).await });
+        match futures::future::select(api, select_all(tasks)).await {
+            futures::future::Either::Left((result, _)) => {
+                result?;
+                bail!("the API stopped")
+            }
+            // Stopping is safer than running on without a part of the protocol.
+            futures::future::Either::Right(((result, _, _), _)) => {
+                bail!("a validator task stopped: {result:?}")
+            }
+        }
+    })
+}

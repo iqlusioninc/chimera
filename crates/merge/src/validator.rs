@@ -1,0 +1,239 @@
+//! Assembles one validator: the lane, and a Simplex engine per base chain it belongs to.
+use crate::{
+    base::{self, Actor, Base},
+    merger::{Host, MAX_PAYLOAD, Merger},
+    tx::{Asset, MAX_VALIDATORS, Request, Scheme, Transfer},
+};
+use chimera_lane::{Chain, Engine, EngineConfig, Graph};
+use commonware_consensus::{
+    simplex::{self, ForwardPolicy, SkipBudget, SkipPolicy, elector::RoundRobin},
+    types::{Epoch, ViewDelta},
+};
+use commonware_cryptography::{
+    Hasher as _, Sha256, Signer as _,
+    ed25519::{PrivateKey, PublicKey},
+    sha256::Digest,
+};
+use commonware_p2p::{Blocker, Receiver, Sender};
+use commonware_parallel::Sequential;
+use commonware_runtime::{Clock, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef};
+use commonware_utils::{
+    NZDuration, NZU64, NZUsize, TryCollect as _,
+    ordered::{BiMap, Set},
+};
+use rand::CryptoRng;
+use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
+
+/// Network channels every validator must register, numbered from zero.
+pub const CHANNELS: u64 = 9;
+/// Largest message on any channel, in bytes.
+pub const MAX_MESSAGE_SIZE: u32 = base::MAX_MESSAGE as u32 + 1024;
+const MAILBOX: NonZeroUsize = NZUsize!(1024);
+
+/// What all validators of both chains agree on.
+#[derive(Clone)]
+pub struct Setup {
+    /// Validators of both chains. Positions are the indices used by `graph`.
+    pub validators: Vec<PublicKey>,
+    /// Who belongs to which chain.
+    pub graph: Graph,
+    /// Initial balances on each chain.
+    pub accounts: [BTreeMap<PublicKey, u64>; 2],
+    /// Time a leader waits before offering a block. Must be well below one second.
+    pub block_time: Duration,
+    /// First round length of a merged block. Should exceed five network delays.
+    pub merge_timeout: Duration,
+    /// How long to wait for the partner's join before proposing to abort.
+    pub patience: Duration,
+}
+
+impl Setup {
+    /// Whether validators `i` and `j` share a chain, and so are always connected.
+    pub fn neighbors(&self, i: usize, j: usize) -> bool {
+        Chain::ALL.iter().any(|c| self.graph.is_member(*c, i) && self.graph.is_member(*c, j))
+    }
+
+    fn committee(&self, chain: Chain) -> BiMap<PublicKey, PublicKey> {
+        let members =
+            self.validators.iter().enumerate().filter(|(i, _)| self.graph.is_member(chain, *i));
+        let set: Set<PublicKey> =
+            members.map(|(_, key)| key.clone()).try_collect().expect("distinct keys");
+        assert!(set.len() <= MAX_VALIDATORS, "too many validators");
+        BiMap::from(set)
+    }
+
+    /// Commits to everything the chains start from, so that validators with different settings
+    /// cannot mistake each other's signatures.
+    fn digest(&self) -> Digest {
+        let mut hasher = Sha256::default();
+        hasher.update(&(self.validators.len() as u64).to_be_bytes());
+        for (i, key) in self.validators.iter().enumerate() {
+            let [a, b] = Chain::ALL.map(|c| self.graph.is_member(c, i) as u8);
+            hasher.update(key).update(&[a, b]);
+        }
+        for accounts in &self.accounts {
+            hasher.update(&(accounts.len() as u64).to_be_bytes());
+            for (key, balance) in accounts {
+                hasher.update(key).update(&balance.to_be_bytes());
+            }
+        }
+        hasher.finalize().1
+    }
+
+    fn namespace(&self, name: &[u8]) -> Vec<u8> {
+        [b"chimera-merge-", name, b"-", self.digest().as_ref()].concat()
+    }
+
+    fn chain_namespace(&self, chain: Chain) -> Vec<u8> {
+        self.namespace(match Asset::from(chain) {
+            Asset::A => b"chain-a",
+            Asset::B => b"chain-b",
+        })
+    }
+}
+
+/// One running validator.
+pub struct Validator {
+    /// Its lane application.
+    pub merger: Merger,
+    /// The base chains it validates.
+    pub bases: [Option<Base>; 2],
+    /// Its tasks. None of them ends while the validator is healthy.
+    pub handles: Vec<Handle<()>>,
+}
+
+impl Validator {
+    /// Starts validator `signer`. `network` holds [`CHANNELS`] channels in order, and `connect`
+    /// opens (`true`) and closes connections to the partner chain's validators.
+    ///
+    /// Storage lives under partitions that start with `name`.
+    ///
+    /// # Panics
+    ///
+    /// If the signer is not in `setup`, or the number of channels is wrong.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start<E, S, R, B>(
+        context: E,
+        setup: &Setup,
+        signer: PrivateKey,
+        name: &str,
+        network: Vec<(S, R)>,
+        blocker: B,
+        connect: Box<dyn Fn(bool) + Send>,
+        page_cache: CacheRef,
+    ) -> Self
+    where
+        E: Clock + CryptoRng + Spawner + Storage + Metrics,
+        S: Sender<Name = PublicKey>,
+        R: Receiver<Name = PublicKey>,
+        B: Blocker<Name = PublicKey>,
+    {
+        assert_eq!(network.len() as u64, CHANNELS);
+        let mut network = network.into_iter();
+        let mut channel = || network.next().expect("counted");
+        let public = signer.public_key();
+        let index = setup.validators.iter().position(|v| *v == public).expect("not a validator");
+        let genesis = setup.digest();
+        let verifiers =
+            Chain::ALL.map(|c| Scheme::verifier(&setup.chain_namespace(c), setup.committee(c)));
+        let clock = context.child("clock");
+        connect(false);
+        let host =
+            Host { now: Box::new(move || clock.current()), connect, patience: setup.patience };
+        let merger = Merger::new(host, verifiers, genesis);
+        let config = EngineConfig {
+            lane: chimera_lane::Config {
+                namespace: setup.namespace(b"lane"),
+                signer: signer.clone(),
+                validators: setup.validators.clone(),
+                graph: setup.graph.clone(),
+                genesis,
+                timeout: setup.merge_timeout,
+                max_timeout: setup.merge_timeout * 10,
+                retention: 100,
+            },
+            max_payload: MAX_PAYLOAD,
+            partition: format!("{name}-lane"),
+            page_cache: page_cache.clone(),
+            mailbox_size: MAILBOX,
+        };
+        let (engine, lane) = Engine::new(context.child("lane"), config, merger.clone());
+        let mut handles = vec![engine.start(channel())];
+
+        let bases = Chain::ALL.map(|chain| {
+            let [blocks, votes, certificates, resolver] = std::array::from_fn(|_| channel());
+            if !setup.graph.is_member(chain, index) {
+                // The partner's validators address everyone they are connected to.
+                for (_, receiver) in [blocks, votes, certificates, resolver] {
+                    handles.push(discard(context.child("discard"), receiver));
+                }
+                return None;
+            }
+            let label = ["chain_a", "chain_b"][chain.index()];
+            let context = context.child(label);
+            let config = base::Config {
+                chain,
+                balances: setup.accounts[chain.index()].clone(),
+                block_time: setup.block_time,
+                partition: format!("{name}-{label}-blocks"),
+                page_cache: page_cache.clone(),
+                mailbox_size: MAILBOX,
+            };
+            let (actor, base) =
+                Actor::new(context.child("blocks"), config, merger.clone(), lane.clone());
+            handles.push(actor.start(blocks));
+            let namespace = setup.chain_namespace(chain);
+            let config = simplex::Config {
+                scheme: Scheme::signer(&namespace, setup.committee(chain), signer.clone())
+                    .expect("is a member"),
+                elector: RoundRobin::<Sha256>::default(),
+                blocker: blocker.clone(),
+                automaton: base.clone(),
+                relay: base.clone(),
+                reporter: base.clone(),
+                partition: format!("{name}-{label}-votes"),
+                mailbox_size: MAILBOX,
+                epoch: Epoch::zero(),
+                floor: simplex::Floor::Genesis(base::genesis(chain)),
+                views_per_section: NZU64!(1024),
+                replay_buffer: NZUsize!(1 << 16),
+                write_buffer: NZUsize!(1 << 16),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
+                certification_timeout: Duration::from_secs(2),
+                timeout_retry: NZDuration!(Duration::from_secs(5)),
+                fetch_timeout: NZDuration!(Duration::from_secs(1)),
+                fetch_retry_delay: Duration::from_millis(100),
+                view_retention: ViewDelta::new(10),
+                skip: SkipPolicy::Enabled {
+                    timeout: Duration::from_secs(11),
+                    budget: SkipBudget::Participants,
+                },
+                page_cache: page_cache.clone(),
+                strategy: Sequential,
+                forward: ForwardPolicy::Disabled,
+                track_historical_votes: false,
+            };
+            let engine = simplex::Engine::new(context.child("consensus"), config);
+            handles.push(engine.start(votes, certificates, resolver));
+            Some(base)
+        });
+        Self { merger, bases, handles }
+    }
+
+    /// Queues a payment. Returns whether this validator belongs to the payment's chain.
+    pub fn transfer(&self, transfer: Transfer) -> bool {
+        let base = &self.bases[transfer.asset as usize];
+        base.as_ref().map(|base| base.transfer(transfer)).is_some()
+    }
+
+    /// Asks every chain this validator belongs to for a merged block.
+    pub fn request(&self, request: &Request) {
+        for base in self.bases.iter().flatten() {
+            base.request(request.clone());
+        }
+    }
+}
+
+fn discard(context: impl Spawner, mut receiver: impl Receiver) -> Handle<()> {
+    context.spawn(move |_| async move { while receiver.recv().await.is_ok() {} })
+}

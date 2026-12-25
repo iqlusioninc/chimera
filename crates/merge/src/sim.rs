@@ -1,31 +1,23 @@
 //! Runs every validator of both chains in one process, on a simulated network and clock.
 use crate::{
-    base::{self, Base, Gossip, State},
-    merger::{History, Host, MAX_PAYLOAD, Merger},
-    tx::{Asset, Request, Scheme, Transfer},
+    merger::History,
+    state::State,
+    tx::{Request, Transfer},
+    validator::{CHANNELS, MAX_MESSAGE_SIZE, Setup, Validator},
 };
-use chimera_lane::{Chain, Config, Engine, EngineConfig, Graph, Mailbox};
-use commonware_consensus::{
-    simplex::{self, ForwardPolicy, SkipBudget, SkipPolicy, elector::RoundRobin},
-    types::{Epoch, ViewDelta},
-};
+use chimera_lane::{Chain, Graph};
 use commonware_cryptography::{
-    Hasher as _, Sha256, Signer as _,
+    Signer as _,
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_p2p::{
     Manager as _,
     simulated::{self, Link, Network, Oracle},
 };
-use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock as _, Handle, Quota, Supervisor as _, buffer::paged::CacheRef, deterministic::Context,
+    Clock as _, Quota, Supervisor as _, buffer::paged::CacheRef, deterministic::Context,
 };
-use commonware_utils::{
-    NZDuration, NZU16, NZU32, NZU64, NZUsize, TryCollect as _,
-    ordered::{BiMap, Set},
-    probability,
-};
+use commonware_utils::{NZU16, NZU32, NZUsize, TryCollect as _, ordered::Set, probability};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -41,26 +33,13 @@ pub const VALIDATORS: usize = 8;
 type Sender = simulated::Sender<PublicKey, Context>;
 type Receiver = simulated::Receiver<PublicKey>;
 
-/// One running validator.
-pub struct Validator {
-    /// Its lane application.
-    pub merger: Merger,
-    /// The base chains it validates.
-    pub bases: [Option<Base>; 2],
-    _lane: Mailbox,
-    handles: Vec<Handle<()>>,
-}
-
 /// Two chains, their lane, and the network.
 pub struct World {
     context: Context,
     keys: Vec<PrivateKey>,
-    graph: Graph,
+    setup: Setup,
     oracle: Oracle<PublicKey, Context>,
-    accounts: [BTreeMap<PublicKey, u64>; 2],
-    gossip: [Gossip; 2],
     validators: Vec<Option<Validator>>,
-    patience: Duration,
     peer_sets: Arc<AtomicU64>,
     starts: u64,
 }
@@ -71,7 +50,7 @@ impl World {
         let keys: Vec<_> = (0..VALIDATORS as u64).map(PrivateKey::from_seed).collect();
         let peers: Vec<_> = keys.iter().map(|k| k.public_key()).collect();
         let config = simulated::Config {
-            max_size: 2 * MAX_PAYLOAD as u32,
+            max_size: MAX_MESSAGE_SIZE,
             max_peers_per_set: NZUsize!(VALIDATORS),
             disconnect_on_block: true,
             tracked_peer_sets: NZUsize!(1),
@@ -92,22 +71,19 @@ impl World {
         Self {
             context: context.child("world"),
             keys,
-            graph: Graph::new(0..7, 1..8).expect("valid overlap"),
+            setup: Setup {
+                validators: peers,
+                graph: Graph::new(0..7, 1..8).expect("valid overlap"),
+                accounts,
+                block_time: Duration::from_millis(100),
+                merge_timeout: Duration::from_millis(500),
+                patience: Duration::from_secs(10),
+            },
             oracle,
-            accounts,
-            gossip: Default::default(),
             validators: (0..VALIDATORS).map(|_| None).collect(),
-            patience: Duration::from_secs(10),
             peer_sets: Arc::new(AtomicU64::new(1)),
             starts: 0,
         }
-    }
-
-    fn committee(&self, chain: Chain) -> BiMap<PublicKey, PublicKey> {
-        let members = (0..VALIDATORS).filter(|&i| self.graph.is_member(chain, i));
-        let set: Set<PublicKey> =
-            members.map(|i| self.keys[i].public_key()).try_collect().expect("distinct keys");
-        BiMap::from(set)
     }
 
     async fn channel(&self, i: usize, channel: u64) -> (Sender, Receiver) {
@@ -116,7 +92,7 @@ impl World {
         control.register(channel, quota).await.expect("network is running")
     }
 
-    /// Starts or restarts a validator, with a lane engine and one Simplex engine per chain.
+    /// Starts or restarts a validator.
     pub async fn start(&mut self, i: usize) {
         self.starts += 1;
         let context = self
@@ -124,88 +100,20 @@ impl World {
             .child("validator")
             .with_attribute("index", i)
             .with_attribute("run", self.starts);
-        let page_cache = CacheRef::new(NZU16!(4096), NZUsize!(256));
-        let genesis = Sha256::hash(&[b"chimera-merge-lane"]);
-        let verifiers = Chain::ALL.map(|c| Scheme::verifier(&namespace(c), self.committee(c)));
-        let clock = context.child("clock");
-        let host = Host {
-            now: Box::new(move || clock.current()),
-            connect: self.connector(i),
-            patience: self.patience,
-        };
-        (host.connect)(false);
-        let merger = Merger::new(host, verifiers, genesis);
-        let config = EngineConfig {
-            lane: Config {
-                namespace: b"chimera-merge-lane".to_vec(),
-                signer: self.keys[i].clone(),
-                validators: self.keys.iter().map(|k| k.public_key()).collect(),
-                graph: self.graph.clone(),
-                genesis,
-                timeout: Duration::from_millis(500),
-                max_timeout: Duration::from_secs(5),
-                retention: 100,
-            },
-            max_payload: MAX_PAYLOAD,
-            partition: format!("lane-{i}"),
-            page_cache: page_cache.clone(),
-            mailbox_size: NZUsize!(1024),
-        };
-        let (engine, lane) = Engine::new(context.child("lane"), config, merger.clone());
-        let mut handles = vec![engine.start(self.channel(i, 0).await)];
-
-        let mut bases = [None, None];
-        for chain in Chain::ALL.into_iter().filter(|c| self.graph.is_member(*c, i)) {
-            let index = chain.index();
-            let base = Base::new(
-                chain,
-                self.accounts[index].clone(),
-                self.gossip[index].clone(),
-                merger.clone(),
-                lane.clone(),
-            );
-            let signer = self.keys[i].clone();
-            let config = simplex::Config {
-                scheme: Scheme::signer(&namespace(chain), self.committee(chain), signer)
-                    .expect("is a member"),
-                elector: RoundRobin::<Sha256>::default(),
-                blocker: self.oracle.control(self.keys[i].public_key()),
-                automaton: base.clone(),
-                relay: base.clone(),
-                reporter: base.clone(),
-                partition: format!("base-{index}-{i}"),
-                mailbox_size: NZUsize!(1024),
-                epoch: Epoch::zero(),
-                floor: simplex::Floor::Genesis(base::genesis(chain)),
-                views_per_section: NZU64!(1024),
-                replay_buffer: NZUsize!(1 << 16),
-                write_buffer: NZUsize!(1 << 16),
-                leader_timeout: NZDuration!(Duration::from_secs(1)),
-                certification_timeout: Duration::from_secs(2),
-                timeout_retry: NZDuration!(Duration::from_secs(5)),
-                fetch_timeout: NZDuration!(Duration::from_secs(1)),
-                fetch_retry_delay: Duration::from_millis(100),
-                view_retention: ViewDelta::new(10),
-                skip: SkipPolicy::Enabled {
-                    timeout: Duration::from_secs(11),
-                    budget: SkipBudget::Participants,
-                },
-                page_cache: page_cache.clone(),
-                strategy: Sequential,
-                forward: ForwardPolicy::Disabled,
-                track_historical_votes: false,
-            };
-            let label = ["base_a", "base_b"][index];
-            let engine = simplex::Engine::new(context.child(label), config);
-            let first = 1 + 3 * index as u64;
-            handles.push(engine.start(
-                self.channel(i, first).await,
-                self.channel(i, first + 1).await,
-                self.channel(i, first + 2).await,
-            ));
-            bases[index] = Some(base);
+        let mut network = Vec::new();
+        for channel in 0..CHANNELS {
+            network.push(self.channel(i, channel).await);
         }
-        self.validators[i] = Some(Validator { merger, bases, _lane: lane, handles });
+        self.validators[i] = Some(Validator::start(
+            context,
+            &self.setup,
+            self.keys[i].clone(),
+            &format!("validator-{i}"),
+            network,
+            self.oracle.control(self.keys[i].public_key()),
+            self.connector(i),
+            CacheRef::new(NZU16!(4096), NZUsize!(256)),
+        ));
     }
 
     /// Kills a validator. Its storage survives.
@@ -216,16 +124,15 @@ impl World {
         }
     }
 
-    /// Submits a payment to its chain.
+    /// Submits a payment through one validator of its chain.
     pub fn transfer(&self, transfer: Transfer) {
-        self.gossip[transfer.asset as usize].transfer(transfer);
+        let _ = self.validators.iter().flatten().any(|v| v.transfer(transfer.clone()));
     }
 
-    /// Asks both chains for a merged block.
+    /// Asks both chains for a merged block, through one validator that belongs to both.
     pub fn request(&self, request: &Request) {
-        for gossip in &self.gossip {
-            gossip.request(request.clone());
-        }
+        let shared = |v: &&Validator| v.bases.iter().all(Option::is_some);
+        self.validators.iter().flatten().find(shared).expect("one is running").request(request);
     }
 
     /// Whether any validator currently holds connections to the partner chain.
@@ -236,12 +143,10 @@ impl World {
     /// Lets validator `i` widen its peer set to both chains, and narrow it to its own.
     fn connector(&self, i: usize) -> Box<dyn Fn(bool) + Send> {
         let manager = self.oracle.control(self.keys[i].public_key()).manager();
-        let member = |chain, j| self.graph.is_member(chain, j);
-        let own = |j: &usize| Chain::ALL.iter().any(|c| member(*c, i) && member(*c, *j));
         let set = |peers: Vec<usize>| -> Set<PublicKey> {
             peers.iter().map(|&j| self.keys[j].public_key()).try_collect().expect("distinct keys")
         };
-        let narrow = set((0..VALIDATORS).filter(own).collect());
+        let narrow = set((0..VALIDATORS).filter(|&j| self.setup.neighbors(i, j)).collect());
         let wide = set((0..VALIDATORS).collect());
         let ids = self.peer_sets.clone();
         Box::new(move |merging| {
@@ -255,7 +160,7 @@ impl World {
         let running = self.validators.iter().flatten();
         running
             .filter_map(|v| {
-                Some((v.bases[chain.index()].as_ref()?.finalized()?, v.merger.history(chain)))
+                Some((v.bases[chain.index()].as_ref()?.finalized(), v.merger.history(chain)))
             })
             .collect()
     }
@@ -269,7 +174,7 @@ impl World {
         check: impl Fn(&State, &History) -> bool,
     ) -> bool {
         let members = (0..VALIDATORS)
-            .filter(|&i| self.graph.is_member(chain, i) && self.validators[i].is_some())
+            .filter(|&i| self.setup.graph.is_member(chain, i) && self.validators[i].is_some())
             .count();
         let end = self.context.current() + limit;
         while self.context.current() < end {
@@ -282,13 +187,4 @@ impl World {
         }
         false
     }
-}
-
-/// Signature namespace of a base chain's consensus.
-pub fn namespace(chain: Chain) -> Vec<u8> {
-    let name: &[u8] = match Asset::from(chain) {
-        Asset::A => b"chimera-merge-chain-a",
-        Asset::B => b"chimera-merge-chain-b",
-    };
-    name.to_vec()
 }

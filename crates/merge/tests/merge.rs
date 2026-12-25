@@ -1,9 +1,9 @@
 //! Two real Simplex chains producing merged blocks on request.
 use chimera_lane::Chain;
 use chimera_merge::{
-    base::State,
     merger::History,
     sim::World,
+    state::State,
     tx::{Asset, Op, Request, Transfer},
 };
 use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
@@ -200,4 +200,56 @@ fn a_program_needs_every_owner_and_both_chains() {
     let (from, to) = (u.pool.public_key(), u.carol.public_key());
     let one_sided = vec![Op::Move { asset: Asset::A, from, to, amount: 1 }];
     assert!(!Request::sign(one_sided, 0, &[&u.pool, &u.carol]).verify());
+}
+
+/// Power loss on every machine at once, at many points around a merge. Whatever was not made
+/// durable is gone, and the merge must still settle the same way on both chains.
+#[test]
+fn a_merge_survives_power_loss_everywhere() {
+    std::thread::scope(|scope| {
+        for first in 0..4 {
+            scope.spawn(move || (first..12).step_by(4).for_each(power_loss));
+        }
+    });
+}
+
+fn power_loss(seed: u64) {
+    let (before, checkpoint) =
+        deterministic::Runner::seeded(seed).start_and_recover(|context| async move {
+            let world = world(&context).await;
+            world.request(&arbitrage(110, 0));
+            context.sleep(Duration::from_millis(200 + 250 * seed)).await;
+            Chain::ALL.map(|chain| world.views(chain))
+        });
+    deterministic::Runner::from(checkpoint).start(|context| async move {
+        let world = world(&context).await;
+        // Validators that lost the request get it again, as a user would retry.
+        world.request(&arbitrage(110, 0));
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, settled(1)).await, "seed {seed} {chain:?}");
+            // Every block that anyone saw finalized can still be produced and executed.
+            let old = &before[chain.index()];
+            let top = old.iter().map(|(state, _)| state.height).max().unwrap_or(0);
+            assert!(world.wait(chain, LIMIT, |s, _| s.height > top).await, "seed {seed}");
+            for (_, history) in world.views(chain) {
+                assert_eq!(history, world.views(Chain::A)[0].1, "seed {seed}");
+                for (height, resolution) in old.iter().flat_map(|(_, h)| &h.resolutions) {
+                    assert_eq!(history.resolutions[height], *resolution, "seed {seed}");
+                }
+            }
+        }
+        assert_supply(&world);
+    });
+}
+
+#[test]
+fn an_impossible_payment_does_not_block_a_corrected_one() {
+    run(5, |context| async move {
+        let world = world(&context).await;
+        let (pool, carol) = (users().pool, users().carol.public_key());
+        world.transfer(Transfer::sign(&pool, Asset::A, &carol, 5000, 0));
+        context.sleep(Duration::from_secs(2)).await;
+        world.transfer(Transfer::sign(&pool, Asset::A, &carol, 5, 0));
+        assert!(world.wait(Chain::A, LIMIT, |s, _| s.balance(&carol) == 5).await);
+    });
 }

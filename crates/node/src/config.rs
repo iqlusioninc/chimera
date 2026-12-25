@@ -1,0 +1,184 @@
+//! Network files: one public description, and a private key per validator and user.
+use anyhow::{Context as _, Result, bail, ensure};
+use chimera_lane::{Chain, Graph};
+use chimera_merge::validator::Setup;
+use clap::Args;
+use commonware_codec::{DecodeExt, Encode as _};
+use commonware_cryptography::{
+    Signer as _,
+    ed25519::{PrivateKey, PublicKey},
+};
+use commonware_formatting::{from_hex, hex};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write as _,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    os::unix::fs::OpenOptionsExt as _,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Size and location of a new network.
+#[derive(Args, Clone, Debug)]
+pub struct Shape {
+    /// Validators that belong only to chain A.
+    #[arg(long, default_value_t = 1)]
+    pub only_a: usize,
+    /// Validators that belong to both chains.
+    #[arg(long, default_value_t = 6)]
+    pub shared: usize,
+    /// Validators that belong only to chain B.
+    #[arg(long, default_value_t = 1)]
+    pub only_b: usize,
+    /// First port. Each validator uses one for peers and one for its API.
+    #[arg(long, default_value_t = 9400)]
+    pub port: u16,
+}
+
+/// A validator, as everyone sees it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Member {
+    /// Public key in hex.
+    pub key: String,
+    /// "A", "B", or "AB".
+    pub chains: String,
+    /// Where peers connect.
+    pub address: SocketAddr,
+    /// Where the HTTP API listens. It has no access control, so keep it private.
+    pub api: SocketAddr,
+}
+
+/// Contents of `network.json`. Must be the same for every validator.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Network {
+    /// Validators of both chains.
+    pub validators: Vec<Member>,
+    /// Initial balances by chain and public key.
+    pub accounts: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Pace of each chain.
+    pub block_time_ms: u64,
+    /// First round length of a merged block.
+    pub merge_timeout_ms: u64,
+    /// Wait for the partner before aborting a merge.
+    pub patience_ms: u64,
+}
+
+pub fn parse<T: DecodeExt<()>>(text: &str) -> Result<T> {
+    let bytes = from_hex(text.trim()).context("not hex")?;
+    T::decode(bytes::Bytes::from(bytes)).map_err(|error| anyhow::anyhow!("malformed: {error}"))
+}
+
+impl Network {
+    /// Reads `network.json`.
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join("network.json");
+        let text = fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        serde_json::from_slice(&text).with_context(|| format!("invalid {}", path.display()))
+    }
+
+    /// Converts the file into protocol settings.
+    pub fn setup(&self) -> Result<Setup> {
+        let validators: Vec<PublicKey> =
+            self.validators.iter().map(|v| parse(&v.key)).collect::<Result<_>>()?;
+        let mut distinct = validators.clone();
+        distinct.sort();
+        distinct.dedup();
+        ensure!(distinct.len() == validators.len(), "a validator key is repeated");
+        let members = |chain: &str| {
+            let of = |v: &Member| v.chains.contains(chain);
+            (0..self.validators.len()).filter(|&i| of(&self.validators[i])).collect::<Vec<_>>()
+        };
+        let graph = Graph::new(members("A"), members("B")).context("unusable validator sets")?;
+        let mut accounts = [BTreeMap::new(), BTreeMap::new()];
+        for (chain, balances) in &self.accounts {
+            let index = match chain.as_str() {
+                "A" => Chain::A.index(),
+                "B" => Chain::B.index(),
+                other => bail!("unknown chain {other}"),
+            };
+            for (key, amount) in balances {
+                accounts[index].insert(parse(key)?, *amount);
+            }
+        }
+        ensure!(self.block_time_ms <= 500, "block_time_ms must be at most 500");
+        ensure!(self.merge_timeout_ms > 0, "merge_timeout_ms must be positive");
+        Ok(Setup {
+            validators,
+            graph,
+            accounts,
+            block_time: Duration::from_millis(self.block_time_ms),
+            merge_timeout: Duration::from_millis(self.merge_timeout_ms),
+            patience: Duration::from_millis(self.patience_ms),
+        })
+    }
+}
+
+/// Directory with a validator's key and storage.
+pub fn validator_dir(dir: &Path, index: usize) -> PathBuf {
+    dir.join(format!("validator-{index}"))
+}
+
+/// Reads a private key file.
+pub fn load_key(path: &Path) -> Result<PrivateKey> {
+    let text = fs::read_to_string(path).with_context(|| format!("no key at {}", path.display()))?;
+    parse(&text).with_context(|| format!("invalid key at {}", path.display()))
+}
+
+/// Path of a user's key.
+pub fn user_key(dir: &Path, name: &str) -> PathBuf {
+    dir.join("users").join(format!("{name}.key"))
+}
+
+fn new_key(path: &Path) -> Result<PublicKey> {
+    let seed: [u8; 32] = rand::random();
+    let key = PrivateKey::decode(bytes::Bytes::copy_from_slice(&seed)).expect("any seed is a key");
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    writeln!(file, "{}", hex(&key.encode()))?;
+    Ok(key.public_key())
+}
+
+/// Creates a network directory with fresh keys and four funded example users.
+pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
+    let count = shape.only_a + shape.shared + shape.only_b;
+    let last = usize::from(shape.port) + 2 * count;
+    ensure!(last <= usize::from(u16::MAX), "ports run past 65535");
+    let split = shape.only_a + shape.shared;
+    Graph::new(0..split, shape.only_a..count).context("unusable validator sets")?;
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::create_dir(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    fs::create_dir(dir.join("users"))?;
+
+    let local = |port: usize| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port as u16);
+    let mut validators = Vec::new();
+    for i in 0..count {
+        let home = validator_dir(dir, i);
+        fs::create_dir(&home)?;
+        let chains = [(i < split, "A"), (i >= shape.only_a, "B")];
+        validators.push(Member {
+            key: hex(&new_key(&home.join("key"))?.encode()),
+            chains: chains.iter().filter(|(member, _)| *member).map(|(_, name)| *name).collect(),
+            address: local(usize::from(shape.port) + 2 * i),
+            api: local(usize::from(shape.port) + 2 * i + 1),
+        });
+    }
+    let mut accounts = BTreeMap::from([("A", BTreeMap::new()), ("B", BTreeMap::new())]);
+    for (name, a, b) in [("pool", 1000, 0), ("maker", 0, 1000), ("carol", 0, 0), ("dave", 50, 0)] {
+        let key = hex(&new_key(&user_key(dir, name))?.encode());
+        for (chain, amount) in [("A", a), ("B", b)] {
+            accounts.entry(chain).or_default().insert(key.clone(), amount);
+        }
+    }
+    let network = Network {
+        validators,
+        accounts: accounts.into_iter().map(|(chain, list)| (chain.into(), list)).collect(),
+        block_time_ms: 200,
+        merge_timeout_ms: 500,
+        patience_ms: 5000,
+    };
+    fs::write(dir.join("network.json"), serde_json::to_vec_pretty(&network)?)?;
+    Ok(())
+}

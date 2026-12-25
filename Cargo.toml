@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/hpaxos", "crates/lane", "crates/merge"]
+members = ["crates/hpaxos", "crates/lane", "crates/merge", "crates/node"]
 resolver = "3"
 
 [workspace.package]
@@ -10,22 +10,33 @@ license = "Apache-2.0"
 repository = "https://github.com/iqlusioninc/chimera"
 
 [workspace.dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 bytes = "1"
 chimera-hpaxos = { path = "crates/hpaxos", version = "0.1.0" }
 chimera-lane = { path = "crates/lane", version = "0.1.0" }
+chimera-merge = { path = "crates/merge", version = "0.1.0" }
+clap = { version = "4", features = ["derive"] }
 commonware-actor = "2026.12.0"
 commonware-codec = "2026.12.0"
 commonware-consensus = "2026.12.0"
 commonware-cryptography = "2026.12.0"
+commonware-formatting = "2026.12.0"
 commonware-macros = "2026.12.0"
 commonware-p2p = "2026.12.0"
 commonware-parallel = "2026.12.0"
 commonware-runtime = "2026.12.0"
 commonware-storage = "2026.12.0"
+commonware-stream = "2026.12.0"
 commonware-utils = "2026.12.0"
 futures = "0.3"
 rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["net"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3", default-features = false, features = ["json"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

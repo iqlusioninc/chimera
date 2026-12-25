@@ -16,10 +16,14 @@ commonware-codec.workspace = true
 commonware-consensus.workspace = true
 commonware-cryptography.workspace = true
 commonware-p2p = { workspace = true, features = ["mocks"] }
+commonware-macros.workspace = true
 commonware-parallel.workspace = true
 commonware-runtime.workspace = true
+commonware-storage = { workspace = true, features = ["std"] }
 commonware-utils.workspace = true
+futures.workspace = true
 rand.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

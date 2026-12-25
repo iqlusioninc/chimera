@@ -16,12 +16,34 @@ effect on both chains or none does. The idea comes from Anoma's
 ## Try it
 
 ```sh
-cargo run -p chimera-merge
+cargo run -p chimera-node -- demo
 ```
 
-This runs eight validators and two real Simplex chains on a simulated network. Carol owns nothing.
-In one merged block she borrows on chain A, sells for chain B's asset, and repays on chain B. Then
-chain B loses its quorum, chain A releases its accounts by itself, and chain B returns and agrees.
+This starts eight validator processes that talk over authenticated, encrypted TCP on this machine.
+Carol owns nothing. In one merged block she borrows on chain A, sells for chain B's asset, and
+repays on chain B. The demo then kills three processes so that chain B loses its quorum, and chain
+A releases its accounts by itself. Chain B restarts and agrees. Finally it kills every process at
+once and merges again after the restart.
+
+`cargo run -p chimera-merge` plays a similar scenario on a simulated network and clock.
+
+### Run your own network
+
+```sh
+cargo install --path crates/node
+chimera-node init --dir net              # keys, network.json, four example users
+chimera-node run --dir net --index 0     # one terminal per validator, 0 to 7
+
+chimera-node status --dir net
+chimera-node transfer --dir net A 5 dave carol
+chimera-node merge --dir net \
+  "move A 100 pool maker" "move B 90 maker pool" "require B 50 pool"
+```
+
+`init` chooses the overlap with `--only-a`, `--shared` and `--only-b`. To use several machines,
+edit the addresses in `net/network.json`, then give each machine that file and only its own
+`validator-N` directory. This has only been tested on one machine. The HTTP API has no access
+control, so keep it on a private address.
 
 ## How a merged block happens
 
@@ -36,7 +58,8 @@ chain B loses its quorum, chain A releases its accounts by itself, and chain B r
 
 1. **Join.** The application sends the request to both chains. Each finalizes a join that locks the
    accounts the program touches and records their balances. Other accounts are unaffected.
-2. **Connect.** A finalized join makes validators connect to the other chain's validators.
+2. **Connect.** A finalized join makes validators connect to the other chain's validators. Shared
+   validators already link both chains, so the merge does not wait for the new connections.
 3. **Merge.** They decide one block containing both joins and their finalization certificates.
    Any validator can check and run it without holding the other chain's state.
 4. **Apply.** Each chain writes its half, unlocks, and disconnects.
@@ -76,6 +99,7 @@ Without failures a merged block takes four message delays: a proposal and three 
 | [`chimera-hpaxos`](crates/hpaxos) | Heterogeneous Paxos for two chains, as a pure state machine |
 | [`chimera-lane`](crates/lane) | The networked engine: signatures, leader rounds, catch-up, write-ahead log |
 | [`chimera-merge`](crates/merge) | Example application: joins, merged programs, aborts, on Simplex chains |
+| [`chimera-node`](crates/node) | Validator process with TCP networking, an HTTP API, and a command line |
 
 Any base consensus works if it produces finality certificates that the partner can check.
 
@@ -87,24 +111,38 @@ Any base consensus works if it produces finality certificates that the partner c
   a captured partner, plus a scripted attack that forges a partner quorum.
 - **Engine:** a dead partner that returns, 30% message loss, rolling restarts, an equivocating
   leader, and simultaneous power loss that discards everything not yet durable.
-- **Application:** forged joins, failing programs, aborts, and overlapping requests.
+- **Application:** forged joins, failing programs, aborts, overlapping requests, and power loss on
+  every machine at twelve points around a merge.
+- **Processes:** the demo above, with real sockets, disks and `SIGKILL`.
 
-Removing the freshness rule, the cross-chain check, a quorum member or the log sync each makes a
+Removing the freshness rule, the cross-chain check, a quorum member or either log sync each makes a
 test fail.
+
+## Proofs
+
+[`proofs`](proofs) contains machine-checked Lean 4 proofs about a model of the voting rules:
+
+- A chain within its own fault limit never decides two values, even if every validator that belongs
+  only to the partner, and every tolerated shared one, is faulty.
+- If both chains are within their limits and the cross-chain limit above also holds, both decide the
+  same value.
+
+The [proof README](proofs/README.md) lists the assumptions and what is not covered.
 
 ## Limitations
 
-- The protocol rules are tested but not formally verified.
+- The proofs cover agreement under the voting rules, not the Rust code, the engine, or the merge
+  protocol, and not progress. The Lean model was transcribed by hand.
 - Exactly two chains with fixed validator sets and one vote per validator.
 - Votes are individual Ed25519 signatures, with no aggregation.
 - Merged blocks run one at a time, and a request locks its accounts until it is settled. While a
   partner is down, that takes several rounds.
 - The leader chooses when to abort, so a faulty leader can abort a merge that would have succeeded.
-- Memory and the log grow while a partner is down, and the log is never pruned. A faulty validator
+- Logs are never pruned, and memory also grows while a partner is down. A faulty validator
   can also grow them by sending many valid messages.
 - A validator offline for longer than the retention window cannot catch up without a state sync,
   which does not exist yet.
-- In the example, base chain block bodies travel through process memory instead of the network.
+- A restarted validator replays its whole history, so restarts get slower as the chains grow.
 
 ## License
 

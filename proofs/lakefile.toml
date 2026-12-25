@@ -1,0 +1,5 @@
+name = "hpaxos"
+defaultTargets = ["HPaxos"]
+
+[[lean_lib]]
+name = "HPaxos"
