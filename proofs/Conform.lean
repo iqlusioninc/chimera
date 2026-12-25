@@ -1,0 +1,188 @@
+import HPaxos.Dag
+import Merge.Model
+
+/-!
+# Does the Rust code behave like the model?
+
+Replays traces written by the `trace` tests in `crates/hpaxos` and `crates/merge`. Each line is a
+tag, the input as numbers, `=`, and what the Rust code computed. The proofs do not use this file.
+-/
+
+open HPaxos (Chain Ballot)
+
+/-- Reads numbers off the front of a line. -/
+abbrev Parse := StateT (List Nat) Option
+
+def next : Parse Nat := do
+  match ← get with
+  | [] => failure
+  | x :: rest => set rest; return x
+
+def times {α : Type} (p : Parse α) : Nat → Parse (List α)
+  | 0 => return []
+  | k + 1 => do return (← p) :: (← times p k)
+
+/-- A length followed by that many items. -/
+def many {α : Type} (p : Parse α) : Parse (List α) := do times p (← next)
+
+def chain : Parse Chain := do return if (← next) == 0 then .A else .B
+
+def flag (b : Bool) : Nat := if b then 1 else 0
+
+def counted (l : List Nat) : List Nat := l.length :: l
+
+/-! ## Voting rules -/
+
+structure Voting where
+  graph : HPaxos.Graph
+  depth : Chain → Nat
+  node : HPaxos.Node
+
+def showBallot : Option Ballot → List Nat
+  | none => [0]
+  | some b => [1, b.round, b.value]
+
+def stepVoting (s : Voting) (tag : String) : Parse (Voting × List Nat) := do
+  if tag == "G" then
+    let n ← next
+    let a := (← next, ← next)
+    let b := (← next, ← next)
+    let graph : HPaxos.Graph := ⟨n, fun
+      | .A => fun i => decide (a.1 ≤ i ∧ i < a.2)
+      | .B => fun i => decide (b.1 ≤ i ∧ i < b.2)⟩
+    -- Computed once, because it is needed for every message.
+    let real := (graph.maxDepth .A, graph.maxDepth .B)
+    let real := if (← next) == 1 then (1, 1) else real
+    let depth : Chain → Nat := fun | .A => real.1 | .B => real.2
+    return (⟨graph, depth, .empty⟩, [real.1, real.2])
+  else
+    let id ← next
+    let signer ← next
+    let proposal := (← next) == 1
+    let ballot : Ballot := ⟨← next, ← next⟩
+    let m : HPaxos.Msg := ⟨id, signer, if proposal then some ballot else none, ← many next⟩
+    let known := s.node.dag.any (·.msg.id == id)
+    let node := s.node.insert s.graph s.depth m
+    let decided := showBallot node.decided.a ++ showBallot node.decided.b
+    let result := if known then [2] else
+      match node.dag.getLast? with
+      | some e =>
+        if node.dag.length == s.node.dag.length then [0] else
+        [1] ++ counted e.info.history.mergeSort ++ [e.info.ballot.round, e.info.ballot.value]
+          ++ counted e.info.caught.eraseDups.mergeSort
+          ++ [flag e.info.fresh.a, flag e.info.fresh.b, e.info.depth.a, e.info.depth.b]
+      | none => [0]
+    return ({ s with node }, result ++ decided)
+
+/-! ## Merges -/
+
+structure Chains where
+  n : Nat
+  state : Chain → Merge.State n
+  history : Chain → Merge.History n
+
+variable {n : Nat}
+
+def account : Parse (Fin n) := do
+  let i ← next
+  if h : i < n then return ⟨i, h⟩ else failure
+
+def op : Parse (Merge.Op n) := do
+  if (← next) == 0 then return .move (← chain) (← account) (← account) (← next)
+  else return .require (← chain) (← account) (← next)
+
+def request : Parse (Merge.Request n) := do
+  return ⟨← many op, ← next, ← many account⟩
+
+def join : Parse (Merge.Join n) := do
+  return ⟨← request, ← many (do return (← account, ← next))⟩
+
+def merged : Parse (Merge.Merged n) := do
+  if (← next) == 0 then return .execute (← join) (← join)
+  else return .abort (← chain) (← join)
+
+def transfer : Parse (Merge.Transfer n) := do
+  return ⟨← chain, ← account, ← account, ← next, ← next, (← next) == 1⟩
+
+def put {α : Type} (f : Chain → α) (c : Chain) (x : α) : Chain → α := fun c' =>
+  if c' = c then x else f c'
+
+def showState (s : Merge.State n) : List Nat :=
+  let all := List.finRange n
+  -- Nonces identify requests in the traces.
+  all.map s.balance ++ all.map (fun a => match s.lock a with | none => 0 | some id => id.2 + 1)
+    ++ [s.laneHeight, s.height] ++ all.map s.nonce
+
+def showView (v : Merge.View n) : List Nat :=
+  [Chain.A, .B].flatMap fun c => (List.finRange n).flatMap fun a =>
+    match v c a with | none => [0] | some x => [1, x]
+
+def stepMerge (s : Chains) (tag : String) : Parse (Chains × List Nat) := do
+  match tag with
+  | "S" =>
+    let n ← next
+    let a := (← times next n).toArray
+    let b := (← times next n).toArray
+    return (⟨n, fun | .A => .new fun i => a[i]! | .B => .new fun i => b[i]!, fun _ => .empty⟩, [])
+  | "J" =>
+    let c ← chain
+    let r ← request
+    return (s, match (s.state c).join c r with
+      | none => [0]
+      | some (_, j) => 1 :: counted (j.locked.flatMap fun p => [p.1.val, p.2]))
+  | "V" => return (s, [flag (← merged (n := s.n)).verify])
+  | "D" =>
+    let c ← chain
+    let m ← merged
+    let h := (s.history c).decided m
+    let id := (Merge.resolve m).request
+    let result := match h.resolutions.find? (·.1 == h.height) with
+      | none => [0]
+      | some (_, r) => match r.writes with
+        | none => [1]
+        | some w => 2 :: showView w
+    return ({ s with history := put s.history c h },
+      [h.height, flag (h.isSettled id h.height), flag (h.isSettled id (h.height - 1))] ++ result)
+  | "B" =>
+    let c ← chain
+    let b : Merge.Block s.n := ⟨← chain, ← next, ← many transfer, ← many join⟩
+    return match (s.state c).execute c (s.history c) b with
+      | none => (s, [0])
+      | some t =>
+        -- Look everything up once, so that long runs stay fast.
+        let balance := Array.ofFn t.balance
+        let lock := Array.ofFn t.lock
+        let nonce := Array.ofFn t.nonce
+        let t := { t with
+          balance := fun i => balance[i]!, lock := fun i => lock[i]!, nonce := fun i => nonce[i]! }
+        ({ s with state := put s.state c t }, 1 :: showState t)
+  | _ => failure
+
+/-- Replays one file. Returns the number of lines, or fails at the first difference. -/
+def replay {σ : Type} (path : String) (start : σ)
+    (step : σ → String → Parse (σ × List Nat)) : IO Nat := do
+  let mut state := start
+  let mut count := 0
+  for line in ← IO.FS.lines path do
+    count := count + 1
+    let bad {α : Type} (why : String) : IO α :=
+      throw <| IO.userError s!"{path}:{count}: {why}\n  {line}"
+    let [input, expected] := line.splitOn " =" | bad "malformed line"
+    let numbers (words : List String) := (words.filter (· ≠ "")).mapM String.toNat?
+    let tag :: words := input.splitOn " " | bad "no tag"
+    let some input := numbers words | bad "not a number"
+    let some expected := numbers (expected.splitOn " ") | bad "not a number"
+    let some ((state', result), []) := (step state tag).run input | bad "cannot parse"
+    unless result == expected do bad s!"the model computes {result}"
+    state := state'
+  return count
+
+def main (args : List String) : IO UInt32 := do
+  let [voting, merges] := args | throw <| IO.userError "usage: conform VOTING_TRACE MERGE_TRACE"
+  let a ← IO.asTask (prio := .dedicated)
+    (replay voting ⟨⟨0, fun _ _ => false⟩, fun _ => 1, .empty⟩ stepVoting)
+  let b ← replay merges ⟨0, fun _ => .new fun _ => 0, fun _ => .empty⟩ stepMerge
+  let a ← IO.ofExcept a.get
+  if a < 1000 || b < 1000 then throw <| IO.userError s!"traces are too short: {a} and {b} lines"
+  IO.println s!"The model matches the Rust code on {a} voting steps and {b} merge steps."
+  return 0

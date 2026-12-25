@@ -63,7 +63,7 @@ pub struct Info<D> {
     pub caught: Bits,
     /// For each chain, whether this is a first vote (cast before seeing any other vote in its
     /// ballot) that may count toward deciding its value.
-    fresh: [bool; 2],
+    pub(crate) fresh: [bool; 2],
     /// Votes only: quorum rounds this message completes for each chain. Zero proves nothing.
     pub depth: [u8; 2],
 }

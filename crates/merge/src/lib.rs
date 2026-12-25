@@ -24,5 +24,7 @@ pub mod base;
 pub mod merger;
 pub mod sim;
 pub mod state;
+#[cfg(test)]
+mod trace;
 pub mod tx;
 pub mod validator;

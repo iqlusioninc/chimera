@@ -20,13 +20,16 @@
 //!
 //! The depth rule is an independent implementation of the idea in Isaac Sheff's
 //! [reworked HPaxos](https://github.com/isheff/HPaxos-NRounds-Public), specialized to two chains
-//! with one vote per validator. That specialization is tested here but not formally verified.
+//! with one vote per validator. Agreement is proven for a Lean model of it in the repository's
+//! `proofs` directory, and tests compare that model with this code.
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
 mod acceptor;
 mod bits;
 mod dag;
 mod graph;
+#[cfg(test)]
+mod trace;
 
 pub use acceptor::{Acceptor, Draft};
 pub use bits::Bits;

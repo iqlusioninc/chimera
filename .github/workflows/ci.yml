@@ -33,3 +33,5 @@ jobs:
           "$RUNNER_TEMP/elan-init" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - run: proofs/check.sh
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: proofs/compare.sh

@@ -111,8 +111,8 @@ impl Inner {
     }
 }
 
-/// Whether a chain's quorum finalized the join. Depends only on the validator sets.
-fn verify_claim(claim: &Claim, verifiers: &[Scheme; 2]) -> bool {
+/// Whether the claim contains a well-formed join, whoever finalized it.
+pub(crate) fn verify_join(claim: &Claim) -> bool {
     let chain = claim.chain();
     let accounts = |join: &crate::tx::Join| {
         let footprint = join.request.footprint();
@@ -120,20 +120,31 @@ fn verify_claim(claim: &Claim, verifiers: &[Scheme; 2]) -> bool {
         own.eq(join.locked.iter().map(|(account, _)| account.clone()))
     };
     claim.join().is_some_and(|join| join.request.verify() && accounts(join))
-        && claim.tip() == Some(claim.finalization.proposal.payload)
-        && claim.finalization.verify(&mut rand::rng(), &verifiers[chain as usize], &Sequential)
 }
 
-fn verify_merge(merge: &Merge, verifiers: &[Scheme; 2]) -> bool {
+/// Whether a chain's quorum finalized the join. Depends only on the validator sets.
+fn verify_claim(claim: &Claim, verifiers: &[Scheme; 2]) -> bool {
+    let verifier = &verifiers[claim.chain() as usize];
+    verify_join(claim)
+        && claim.tip() == Some(claim.finalization.proposal.payload)
+        && claim.finalization.verify(&mut rand::rng(), verifier, &Sequential)
+}
+
+/// Whether a merge is well-formed and `valid` accepts its claims.
+pub(crate) fn verify_merge_with(merge: &Merge, valid: impl Fn(&Claim) -> bool) -> bool {
     match merge {
         Merge::Execute { a, b } => {
             a.request == b.request
                 && (a.chain(), b.chain()) == (Asset::A, Asset::B)
-                && verify_claim(a, verifiers)
-                && verify_claim(b, verifiers)
+                && valid(a)
+                && valid(b)
         }
-        Merge::Abort(claim) => verify_claim(claim, verifiers),
+        Merge::Abort(claim) => valid(claim),
     }
+}
+
+fn verify_merge(merge: &Merge, verifiers: &[Scheme; 2]) -> bool {
+    verify_merge_with(merge, |claim| verify_claim(claim, verifiers))
 }
 
 /// Runs a verified merge. Pure, so every validator of both chains gets the same result without
@@ -220,7 +231,7 @@ impl Application for Merger {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         state::State,
@@ -237,7 +248,7 @@ mod tests {
     };
 
     /// Four validators per chain, so a quorum is three.
-    fn schemes(chain: Asset) -> Vec<Scheme> {
+    pub(crate) fn schemes(chain: Asset) -> Vec<Scheme> {
         let base = 10 * chain as u64;
         let keys: Vec<_> = (base..base + 4).map(PrivateKey::from_seed).collect();
         let set: Set<_> = keys.iter().map(|k| k.public_key()).try_collect().unwrap();
@@ -247,7 +258,7 @@ mod tests {
             .collect()
     }
 
-    fn certify(block: &Block, signers: &[Scheme]) -> Finalization<Scheme, Digest> {
+    pub(crate) fn certify(block: &Block, signers: &[Scheme]) -> Finalization<Scheme, Digest> {
         let round = Round::new(Epoch::zero(), ConsensusView::new(5));
         let proposal = Proposal::new(round, ConsensusView::new(4), block.digest());
         let votes: Vec<_> =
