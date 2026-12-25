@@ -1,5 +1,12 @@
 name = "hpaxos"
-defaultTargets = ["HPaxos"]
+defaultTargets = ["HPaxos", "Merge"]
 
 [[lean_lib]]
 name = "HPaxos"
+
+[[lean_lib]]
+name = "Merge"
+
+[[lean_exe]]
+name = "conform"
+root = "Conform"

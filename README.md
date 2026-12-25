@@ -120,19 +120,25 @@ test fail.
 
 ## Proofs
 
-[`proofs`](proofs) contains machine-checked Lean 4 proofs about a model of the voting rules:
+[`proofs`](proofs) contains machine-checked Lean 4 proofs about models of the voting rules and of merges:
 
 - A chain within its own fault limit never decides two values, even if every validator that belongs
   only to the partner, and every tolerated shared one, is faulty.
 - If both chains are within their limits and the cross-chain limit above also holds, both decide the
   same value.
+- A merge then has exactly the effect of running its program once over the real balances of both
+  chains. If a step fails, neither chain changes.
+- A chain's asset is never created or destroyed by payments or merges, even if the partner lies.
+- Only accounts whose owners signed are locked, and settling a request always unlocks them.
 
-The [proof README](proofs/README.md) lists the assumptions and what is not covered.
+CI also replays random runs of the Rust code through the models and fails on any difference. The
+[proof README](proofs/README.md) lists the assumptions and what is not covered.
 
 ## Limitations
 
-- The proofs cover agreement under the voting rules, not the Rust code, the engine, or the merge
-  protocol, and not progress. The Lean model was transcribed by hand.
+- The proofs are about Lean models, not the Rust code itself. CI compares the two on random inputs,
+  which can miss differences. The engine, storage and networking are not modeled.
+- Progress is not proven: nothing shows that a merge is eventually decided.
 - Exactly two chains with fixed validator sets and one vote per validator.
 - Votes are individual Ed25519 signatures, with no aggregation.
 - Merged blocks run one at a time, and a request locks its accounts until it is settled. While a

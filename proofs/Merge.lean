@@ -1,0 +1,13 @@
+import Merge.Main
+import Merge.Examples
+
+-- The build prints the axioms behind each result. Only Lean's standard ones may appear.
+#print axioms Merge.merge_is_atomic
+#print axioms Merge.abort_only_unlocks
+#print axioms Merge.supply_conserved
+#print axioms Merge.locks_are_live
+#print axioms Merge.can_abort_alone
+#print axioms Merge.lagging_agrees
+#print axioms Merge.lanes_agree
+#print axioms Merge.Examples.good_merge
+#print axioms Merge.Examples.forged_claim_mints

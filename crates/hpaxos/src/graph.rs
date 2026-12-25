@@ -148,6 +148,11 @@ impl Graph {
         self.max_depth[chain.index()]
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_max_depth(self, max_depth: [u8; 2]) -> Self {
+        Self { max_depth, ..self }
+    }
+
     fn compute_max_depth(&self, chain: Chain) -> u8 {
         // Look for faults that disconnect the partner while `chain` still trusts itself. Only
         // how many are shared or partner-only matters, and partner-only faults are free.
