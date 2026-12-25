@@ -1,0 +1,39 @@
+[workspace]
+members = ["crates/hpaxos", "crates/lane", "crates/merge"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/iqlusioninc/chimera"
+
+[workspace.dependencies]
+bytes = "1"
+chimera-hpaxos = { path = "crates/hpaxos", version = "0.1.0" }
+chimera-lane = { path = "crates/lane", version = "0.1.0" }
+commonware-actor = "2026.12.0"
+commonware-codec = "2026.12.0"
+commonware-consensus = "2026.12.0"
+commonware-cryptography = "2026.12.0"
+commonware-macros = "2026.12.0"
+commonware-p2p = "2026.12.0"
+commonware-parallel = "2026.12.0"
+commonware-runtime = "2026.12.0"
+commonware-storage = "2026.12.0"
+commonware-utils = "2026.12.0"
+futures = "0.3"
+rand = "0.10"
+tracing = "0.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+# Simulations run real signatures and thousands of schedules.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.chimera-hpaxos]
+opt-level = 2

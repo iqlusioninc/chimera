@@ -1,0 +1,542 @@
+use crate::wire::{Content, Have, Key, MAX_REFS, Packet, Signed, block_digest};
+use bytes::Bytes;
+use chimera_hpaxos::{Acceptor, Ballot, Body, Chain, Draft, Graph, InsertError, Message};
+use commonware_cryptography::{
+    Signer as _,
+    ed25519::{PrivateKey, PublicKey},
+    sha256::Digest,
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::{Duration, SystemTime},
+};
+use tracing::{debug, info, warn};
+
+/// Messages from one signer that may wait for missing references, per instance.
+const MAX_PENDING_PER_SIGNER: usize = 256;
+
+/// The replicated application above the lane.
+pub trait Application: Send + 'static {
+    /// Whether a payload is well formed. Must depend on the arguments alone, since validators
+    /// that disagree here cannot exchange votes. Reject invalid state changes on execution.
+    fn verify(&self, key: &Key, payload: &[u8]) -> bool;
+
+    /// Builds the next block's payload, or returns `None` when there is nothing to do.
+    fn propose(&mut self, key: &Key) -> Option<Bytes>;
+
+    /// Accepts an item for a future block. Returns whether it was new and valid.
+    fn submit(&mut self, item: Bytes) -> bool;
+
+    /// Items still waiting for a block. Peers may have missed them, so they are sent again
+    /// every round. Return a few at a time.
+    fn pending(&self) -> Vec<Bytes>;
+
+    /// Applies a chain's next block. Called in height order for each chain this validator
+    /// belongs to, and again from height 1 after a restart.
+    fn decided(&mut self, block: Decided);
+}
+
+/// A block decided by one chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decided {
+    /// The chain that decided.
+    pub chain: Chain,
+    /// Height and parent.
+    pub key: Key,
+    /// Digest of the block.
+    pub digest: Digest,
+    /// Block contents.
+    pub payload: Bytes,
+    /// Whether the partner chain is still bound to the same block, given the faults exposed when
+    /// this node decided. Validators can see different evidence, so use it to alert operators and
+    /// never to change how a block executes.
+    pub partner_bound: bool,
+}
+
+/// Lane parameters. All but `signer` must match across validators.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Separates this lane's signatures from every other use of the keys.
+    pub namespace: Vec<u8>,
+    /// This validator's key.
+    pub signer: PrivateKey,
+    /// Validators of both chains. Positions are the indices used by `graph`.
+    pub validators: Vec<PublicKey>,
+    /// Who belongs to which chain.
+    pub graph: Graph,
+    /// Parent of the first block.
+    pub genesis: Digest,
+    /// Length of the first leader round. Should exceed five network delays.
+    pub timeout: Duration,
+    /// Upper bound on the round length, which doubles each round. Also the idle sync interval.
+    pub max_timeout: Duration,
+    /// Finished heights kept in memory to help slow peers.
+    pub retention: u64,
+}
+
+/// Who receives a packet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Every other validator.
+    All,
+    /// One validator.
+    One(PublicKey),
+}
+
+/// Effects to carry out, in field order.
+#[derive(Debug, Default)]
+pub struct Output {
+    /// Append these to the log.
+    pub records: Vec<Signed>,
+    /// Make the log durable before sending anything.
+    pub sync: bool,
+    /// Then send these.
+    pub packets: Vec<(Target, Packet)>,
+}
+
+struct Instance {
+    acceptor: Acceptor<Digest>,
+    /// Signed form of every message the acceptor knows.
+    signed: HashMap<Digest, Signed>,
+    /// Authentic messages waiting for references or for a later round.
+    waiting: BTreeMap<Digest, Signed>,
+    round: u64,
+    /// When the round ends. `None` while the instance is idle.
+    deadline: Option<SystemTime>,
+    /// Highest round each validator reported.
+    reported: Vec<u64>,
+    /// Round of this validator's last proposal.
+    proposed: Option<u64>,
+}
+
+impl Instance {
+    fn has(&self, id: &Digest) -> bool {
+        self.signed.contains_key(id) || self.waiting.contains_key(id)
+    }
+}
+
+/// One validator's lane state.
+pub struct Node<A> {
+    config: Config,
+    me: usize,
+    app: A,
+    instances: BTreeMap<Key, Instance>,
+    /// Next undecided instance of each chain this validator belongs to.
+    cursors: [Option<Key>; 2],
+    heartbeat: SystemTime,
+    output: Output,
+}
+
+impl<A: Application> Node<A> {
+    /// Rebuilds a node from its log, which is empty on first start.
+    ///
+    /// # Panics
+    ///
+    /// If the signer is not a validator, or the log is not from this node.
+    pub fn new(config: Config, app: A, log: Vec<Signed>, now: SystemTime) -> Self {
+        let public = config.signer.public_key();
+        let me = config.validators.iter().position(|v| *v == public).expect("not a validator");
+        assert!(config.graph.is_acceptor(me), "validator belongs to neither chain");
+        let first = Key { height: 1, parent: config.genesis };
+        let cursors = Chain::ALL.map(|c| config.graph.is_member(c, me).then_some(first));
+        let mut node = Self {
+            config,
+            me,
+            app,
+            instances: BTreeMap::new(),
+            cursors,
+            heartbeat: now,
+            output: Output::default(),
+        };
+        node.open(first);
+        for signed in log {
+            let key = signed.key;
+            // Finished instances may have been dropped again during replay.
+            if let Some(instance) = node.instances.get_mut(&key) {
+                let message = to_message(&signed);
+                if let Content::Proposal { round, .. } = signed.content {
+                    instance.round = instance.round.max(round);
+                    if signed.signer as usize == me {
+                        instance.proposed = instance.proposed.max(Some(round));
+                    }
+                }
+                instance.signed.insert(message.id, signed);
+                // A vote drafted here is either next in the log or was never sent.
+                let _ = instance.acceptor.receive(message).expect("log out of order");
+                node.advance(key);
+            }
+        }
+        for key in node.instances.keys().copied().collect::<Vec<_>>() {
+            let draft = node.instances[&key].acceptor.poll();
+            node.vote(key, draft);
+            node.advance(key);
+        }
+        node
+    }
+
+    /// The application.
+    pub fn app(&self) -> &A {
+        &self.app
+    }
+
+    /// Effects since the last call.
+    pub fn take_output(&mut self) -> Output {
+        std::mem::take(&mut self.output)
+    }
+
+    /// Height and parent of the next block `chain` has to decide, if this validator is in it.
+    pub fn cursor(&self, chain: Chain) -> Option<Key> {
+        self.cursors[chain.index()]
+    }
+
+    /// Accepts an item from a local user.
+    pub fn submit(&mut self, item: Bytes, now: SystemTime) -> bool {
+        let new = self.app.submit(item.clone());
+        if new {
+            self.broadcast(Packet::Submit(item));
+            self.tick(now);
+        }
+        new
+    }
+
+    /// Handles a packet from an authenticated peer.
+    pub fn receive(&mut self, from: &PublicKey, packet: Packet, now: SystemTime) {
+        let Some(peer) = self.config.validators.iter().position(|v| v == from) else { return };
+        match packet {
+            Packet::Message(signed) => self.on_message(from, signed),
+            Packet::Have(have) => self.on_have(from, peer, have, now),
+            Packet::Request(key, ids) => {
+                if let Some(instance) = self.instances.get(&key) {
+                    for signed in ids.iter().filter_map(|id| instance.signed.get(id)) {
+                        let packet = Packet::Message(signed.clone());
+                        self.output.packets.push((Target::One(from.clone()), packet));
+                    }
+                }
+            }
+            Packet::Submit(item) => {
+                let _ = self.app.submit(item);
+            }
+        }
+        self.tick(now);
+    }
+
+    /// When [`Self::tick`] must be called next.
+    pub fn next_tick(&self) -> SystemTime {
+        self.active()
+            .iter()
+            .filter_map(|key| self.instances[key].deadline)
+            .fold(self.heartbeat, SystemTime::min)
+    }
+
+    /// Starts and expires leader rounds.
+    pub fn tick(&mut self, now: SystemTime) {
+        if self.heartbeat <= now {
+            self.heartbeat = now + self.config.max_timeout;
+            for key in self.active() {
+                self.announce(key, Target::All, false);
+            }
+        }
+        for key in self.active() {
+            let work = !self.app.pending().is_empty();
+            let instance = &self.instances[&key];
+            match instance.deadline {
+                Some(deadline) if deadline <= now => self.enter(key, instance.round + 1, now),
+                None if work || !instance.signed.is_empty() || !instance.waiting.is_empty() => {
+                    self.enter(key, instance.round, now);
+                }
+                _ => self.propose(key),
+            }
+        }
+    }
+
+    /// The instances this validator's own chains are working on.
+    fn active(&self) -> Vec<Key> {
+        let mut keys: Vec<Key> = self.cursors.iter().flatten().copied().collect();
+        keys.dedup();
+        keys
+    }
+
+    fn open(&mut self, key: Key) {
+        let (me, graph, n) = (self.me, &self.config.graph, self.config.validators.len());
+        self.instances.entry(key).or_insert_with(|| Instance {
+            acceptor: Acceptor::new(me, graph.clone()),
+            signed: HashMap::new(),
+            waiting: BTreeMap::new(),
+            round: 0,
+            deadline: None,
+            reported: vec![0; n],
+            proposed: None,
+        });
+    }
+
+    fn leader(&self, height: u64, round: u64) -> usize {
+        (height.wrapping_add(round) % self.config.validators.len() as u64) as usize
+    }
+
+    fn enter(&mut self, key: Key, round: u64, now: SystemTime) {
+        let length = 1u32
+            .checked_shl(round.min(31) as u32)
+            .and_then(|factor| self.config.timeout.checked_mul(factor))
+            .map_or(self.config.max_timeout, |t| t.min(self.config.max_timeout));
+        let me = self.me;
+        let instance = self.instances.get_mut(&key).expect("open instance");
+        debug!(height = key.height, round, "entering round");
+        instance.round = round;
+        instance.reported[me] = round;
+        instance.deadline = Some(now + length);
+        if round > 0 {
+            self.announce(key, Target::All, false);
+            for item in self.app.pending() {
+                self.broadcast(Packet::Submit(item));
+            }
+        }
+        self.settle(key);
+        self.propose(key);
+    }
+
+    fn announce(&mut self, key: Key, target: Target, reply: bool) {
+        let instance = &self.instances[&key];
+        let mut tips = instance.acceptor.proposal_refs();
+        tips.truncate(MAX_REFS);
+        let have = Have { key, round: instance.round, tips, reply };
+        self.output.packets.push((target, Packet::Have(have)));
+    }
+
+    fn broadcast(&mut self, packet: Packet) {
+        self.output.packets.push((Target::All, packet));
+    }
+
+    fn request(&mut self, to: &PublicKey, key: Key, mut ids: Vec<Digest>) {
+        ids.sort_unstable();
+        ids.dedup();
+        ids.truncate(MAX_REFS);
+        if !ids.is_empty() {
+            self.output.packets.push((Target::One(to.clone()), Packet::Request(key, ids)));
+        }
+    }
+
+    /// References of `messages` that this node has never received.
+    fn unknown_refs<'a>(
+        instance: &Instance,
+        messages: impl Iterator<Item = &'a Signed>,
+    ) -> Vec<Digest> {
+        messages.flat_map(|m| &m.refs).filter(|r| !instance.has(r)).copied().collect()
+    }
+
+    fn on_message(&mut self, from: &PublicKey, signed: Signed) {
+        let key = signed.key;
+        let Some(instance) = self.instances.get(&key) else { return };
+        let id = signed.id();
+        if instance.has(&id) {
+            return;
+        }
+        let signer = signed.signer as usize;
+        let Some(public) = self.config.validators.get(signer) else { return };
+        if !signed.verify(&self.config.namespace, public) {
+            warn!(?from, "bad signature");
+            return;
+        }
+        if let Content::Proposal { round, payload } = &signed.content
+            && (self.leader(key.height, *round) != signer || !self.app.verify(&key, payload))
+        {
+            debug!(signer, round, "rejected proposal");
+            return;
+        }
+        let queued = instance.waiting.values().filter(|m| m.signer == signed.signer).count();
+        if queued >= MAX_PENDING_PER_SIGNER {
+            return;
+        }
+        self.instances.get_mut(&key).expect("checked").waiting.insert(id, signed);
+        self.settle(key);
+        if let Some(instance) = self.instances.get(&key) {
+            let missing = Self::unknown_refs(instance, instance.waiting.get(&id).into_iter());
+            self.request(from, key, missing);
+        }
+    }
+
+    fn on_have(&mut self, from: &PublicKey, peer: usize, have: Have, now: SystemTime) {
+        let key = have.key;
+        let Some(instance) = self.instances.get_mut(&key) else { return };
+        instance.reported[peer] = instance.reported[peer].max(have.round);
+        let round = joint_round(&self.config.graph, &instance.reported);
+        let jump = (round > instance.round).then_some(round);
+
+        // Ask again for every gap, since earlier requests or replies may have been lost.
+        let instance = &self.instances[&key];
+        let mut wanted = Self::unknown_refs(instance, instance.waiting.values());
+        wanted.extend(have.tips.iter().filter(|tip| !instance.has(tip)));
+        self.request(from, key, wanted);
+        let instance = &self.instances[&key];
+        let behind = have.round < instance.round
+            || instance.acceptor.proposal_refs().iter().any(|t| !have.tips.contains(t));
+        if behind && !have.reply {
+            self.announce(key, Target::One(from.clone()), true);
+        }
+        if let Some(round) = jump {
+            self.enter(key, round, now);
+        }
+    }
+
+    /// Adds every waiting message whose references are known, voting as needed.
+    fn settle(&mut self, key: Key) {
+        loop {
+            let Some(instance) = self.instances.get_mut(&key) else { return };
+            let round = instance.round;
+            let ready = instance.waiting.iter().find(|(_, m)| {
+                m.refs.iter().all(|r| instance.signed.contains_key(r))
+                    && !matches!(m.content, Content::Proposal { round: r, .. } if r > round)
+            });
+            let Some(id) = ready.map(|(id, _)| *id) else { break };
+            let signed = instance.waiting.remove(&id).expect("just found");
+            match instance.acceptor.receive(to_message(&signed)) {
+                Ok(draft) => {
+                    instance.signed.insert(id, signed.clone());
+                    self.output.records.push(signed);
+                    self.vote(key, draft);
+                }
+                Err(InsertError::Invalid(why)) => debug!(signer = signed.signer, why, "invalid"),
+                Err(InsertError::Missing(_)) => unreachable!("references checked"),
+            }
+        }
+        self.advance(key);
+    }
+
+    /// Signs, records and queues a vote. The engine makes it durable before it is sent.
+    fn vote(&mut self, key: Key, mut draft: Option<Draft<Digest>>) {
+        while let Some(Draft { refs }) = draft {
+            draft = self.publish(key, Content::Vote, refs);
+        }
+    }
+
+    fn publish(&mut self, key: Key, content: Content, refs: Vec<Digest>) -> Option<Draft<Digest>> {
+        let Config { namespace, signer, .. } = &self.config;
+        let signed = Signed::sign(namespace, signer, self.me as u32, key, content, refs);
+        let message = to_message(&signed);
+        let instance = self.instances.get_mut(&key).expect("open instance");
+        instance.signed.insert(message.id, signed.clone());
+        let draft = instance.acceptor.sent(message).expect("own message is valid");
+        self.output.records.push(signed.clone());
+        self.output.sync = true;
+        self.broadcast(Packet::Message(signed));
+        draft
+    }
+
+    fn propose(&mut self, key: Key) {
+        let Some(instance) = self.instances.get(&key) else { return };
+        let round = instance.round;
+        if self.leader(key.height, round) != self.me || instance.proposed >= Some(round) {
+            return;
+        }
+        let dag = instance.acceptor.dag();
+        let open: Vec<Chain> =
+            Chain::ALL.into_iter().filter(|c| dag.decision(*c).is_none()).collect();
+        let Some(target) = open.get(round as usize % open.len().max(1)) else { return };
+        let payload_of = |value: Digest| {
+            dag.messages().iter().find_map(|m| match m.body {
+                Body::Proposal(ballot) if ballot.value == value => payload(&instance.signed[&m.id]),
+                _ => None,
+            })
+        };
+        let payload = match dag.required_value(*target) {
+            Some(value) => payload_of(value),
+            None => self
+                .app
+                .propose(&key)
+                .or_else(|| dag.highest_ballot().and_then(|ballot| payload_of(ballot.value))),
+        };
+        let Some(payload) = payload else { return };
+        let ballot = Ballot { round, value: block_digest(&key, &payload) };
+        let refs = instance.acceptor.proposal_refs();
+        if dag.evaluate(self.me, Body::Proposal(ballot), &refs).is_err() {
+            return; // Something at least as high is already known.
+        }
+        self.instances.get_mut(&key).expect("checked").proposed = Some(round);
+        let draft = self.publish(key, Content::Proposal { round, payload }, refs);
+        self.vote(key, draft);
+        self.advance(key);
+    }
+
+    /// Hands new decisions to the application and opens the next height.
+    fn advance(&mut self, key: Key) {
+        let Some(instance) = self.instances.get(&key) else { return };
+        let dag = instance.acceptor.dag();
+        let mut blocks = Vec::new();
+        for chain in Chain::ALL {
+            if self.cursors[chain.index()] == Some(key)
+                && let Some(outcome) = dag.decision(chain)
+            {
+                let ballot = Body::Proposal(outcome.ballot);
+                let proposal = dag.messages().iter().find(|m| m.body == ballot);
+                let id = proposal.expect("decision has a proposal").id;
+                blocks.push(Decided {
+                    chain,
+                    key,
+                    digest: outcome.ballot.value,
+                    payload: payload(&instance.signed[&id]).expect("is a proposal"),
+                    partner_bound: outcome.partner_bound,
+                });
+            }
+        }
+        if blocks.is_empty() {
+            return;
+        }
+        for block in blocks {
+            info!(chain = ?block.chain, height = key.height, block = ?block.digest, "decided");
+            let next = Key { height: key.height + 1, parent: block.digest };
+            self.cursors[block.chain.index()] = Some(next);
+            self.open(next);
+            self.app.decided(block);
+        }
+        let low = self.active().iter().map(|k| k.height).min().unwrap_or(0);
+        let retention = self.config.retention;
+        self.instances.retain(|k, instance| {
+            let done = Chain::ALL.iter().all(|c| instance.acceptor.dag().decision(*c).is_some());
+            !done || k.height.saturating_add(retention) >= low
+        });
+        for next in self.active().into_iter().filter(|k| k.height > key.height) {
+            if self.instances[&next].signed.is_empty() {
+                // Catch up at once if peers are already further along.
+                self.announce(next, Target::All, false);
+            } else {
+                // The partner chain may have finished this height already.
+                self.advance(next);
+            }
+        }
+    }
+}
+
+fn payload(signed: &Signed) -> Option<Bytes> {
+    match &signed.content {
+        Content::Proposal { payload, .. } => Some(payload.clone()),
+        Content::Vote => None,
+    }
+}
+
+fn to_message(signed: &Signed) -> Message<Digest> {
+    let body = match &signed.content {
+        Content::Proposal { round, payload } => {
+            Body::Proposal(Ballot { round: *round, value: block_digest(&signed.key, payload) })
+        }
+        Content::Vote => Body::Vote,
+    };
+    Message { id: signed.id(), signer: signed.signer as usize, body, refs: signed.refs.clone() }
+}
+
+/// Highest round that more validators than either chain's fault limit have reached.
+///
+/// Requiring both chains keeps a captured partner from dragging a healthy chain through rounds.
+/// A dead partner does not block it, because honest shared validators report for both.
+fn joint_round(graph: &Graph, reported: &[u64]) -> u64 {
+    Chain::ALL
+        .into_iter()
+        .map(|chain| {
+            let mut rounds: Vec<u64> = (0..reported.len())
+                .filter(|&i| graph.is_member(chain, i))
+                .map(|i| reported[i])
+                .collect();
+            rounds.sort_unstable_by(|a, b| b.cmp(a));
+            rounds[graph.faults(chain)]
+        })
+        .min()
+        .expect("two chains")
+}
