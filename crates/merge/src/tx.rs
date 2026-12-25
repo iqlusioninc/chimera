@@ -15,7 +15,8 @@ pub type Scheme = ed25519::Scheme<PublicKey>;
 
 /// Most validators in one base chain.
 pub const MAX_VALIDATORS: usize = 128;
-const MAX_ITEMS: usize = 256;
+/// Most entries of each kind in a block, and most blocks in a claim.
+pub const MAX_ITEMS: usize = 256;
 const MAX_OPS: usize = 64;
 
 /// A chain's native asset, or the chain itself.
@@ -218,18 +219,35 @@ record!(
 );
 
 record!(
+    /// A block without its transactions, enough to link it to its parent.
+    Header {
+        /// The chain.
+        chain: Asset = (),
+        /// Digest of the block below.
+        parent: Digest = (),
+        /// Merged blocks up to this lane height have been applied.
+        lane_height: u64 = (),
+        /// Digest of the transactions.
+        body: Digest = (),
+    }
+);
+
+record!(
     /// Proves that a base chain finalized a join.
     Claim {
         /// The request.
         request: Digest = (),
-        /// Consecutive blocks, oldest first. The first contains the join.
-        blocks: Vec<Block> = (RangeCfg::from(1..=MAX_ITEMS), ()),
+        /// The block that contains the join.
+        block: Block = (),
+        /// The blocks after it, oldest first, up to the certified one.
+        headers: Vec<Header> = (RangeCfg::from(..=MAX_ITEMS), ()),
         /// Certificate for the last block, which finalizes all of them.
         finalization: Finalization<Scheme, Digest> = MAX_VALIDATORS,
     }
 );
 
 /// The contents of a merged block.
+#[allow(clippy::large_enum_variant)] // Short-lived.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Merge {
     /// Both chains joined, so run the program.
@@ -380,21 +398,46 @@ impl Request {
     }
 }
 
-impl Block {
+impl Header {
     /// Digest that identifies the block.
     pub fn digest(&self) -> Digest {
         Sha256::hash(&[b"chimera-merge-block", self.encode().as_ref()])
     }
 }
 
+impl Block {
+    /// The block without its transactions.
+    pub fn header(&self) -> Header {
+        let body = (self.transfers.clone(), self.joins.clone()).encode();
+        Header {
+            chain: self.chain,
+            parent: self.parent,
+            lane_height: self.lane_height,
+            body: Sha256::hash(&[b"chimera-merge-body", body.as_ref()]),
+        }
+    }
+
+    /// Digest that identifies the block.
+    pub fn digest(&self) -> Digest {
+        self.header().digest()
+    }
+}
+
 impl Claim {
     /// The chain that joined.
     pub fn chain(&self) -> Asset {
-        self.blocks[0].chain
+        self.block.chain
     }
 
     /// The proven join.
     pub fn join(&self) -> Option<&Join> {
-        self.blocks[0].joins.iter().find(|j| j.request.id() == self.request)
+        self.block.joins.iter().find(|j| j.request.id() == self.request)
+    }
+
+    /// Digest of the last block, if every block builds on the one before.
+    pub fn tip(&self) -> Option<Digest> {
+        self.headers.iter().try_fold(self.block.digest(), |below, header| {
+            (header.chain == self.block.chain && header.parent == below).then(|| header.digest())
+        })
     }
 }

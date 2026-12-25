@@ -17,9 +17,12 @@
 //! Only chain A's quorum can certify A's balances, and programs cannot create assets. A captured
 //! partner can lie about its own accounts but cannot mint the other chain's asset.
 //!
-//! This is a demonstration. Block bodies of the base chains are shared through process memory.
+//! [`Validator`](validator::Validator) runs on any Commonware runtime and network. [`sim`] runs
+//! a whole network in one process, and the `chimera-node` crate runs real ones.
 
 pub mod base;
 pub mod merger;
 pub mod sim;
+pub mod state;
 pub mod tx;
+pub mod validator;

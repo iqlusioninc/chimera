@@ -90,6 +90,11 @@ impl Merger {
         self.lock().histories[chain.index()].clone()
     }
 
+    /// Reads the merged blocks decided by `chain` without copying them.
+    pub(crate) fn with_history<T>(&self, chain: Chain, read: impl FnOnce(&History) -> T) -> T {
+        read(&self.lock().histories[chain.index()])
+    }
+
     /// Whether the partner's validators should currently be connected.
     pub fn connected(&self) -> bool {
         self.lock().connected
@@ -108,7 +113,6 @@ impl Inner {
 
 /// Whether a chain's quorum finalized the join. Depends only on the validator sets.
 fn verify_claim(claim: &Claim, verifiers: &[Scheme; 2]) -> bool {
-    let Some(last) = claim.blocks.last() else { return false };
     let chain = claim.chain();
     let accounts = |join: &crate::tx::Join| {
         let footprint = join.request.footprint();
@@ -116,9 +120,7 @@ fn verify_claim(claim: &Claim, verifiers: &[Scheme; 2]) -> bool {
         own.eq(join.locked.iter().map(|(account, _)| account.clone()))
     };
     claim.join().is_some_and(|join| join.request.verify() && accounts(join))
-        && claim.blocks.iter().all(|b| b.chain == chain)
-        && claim.blocks.windows(2).all(|pair| pair[1].parent == pair[0].digest())
-        && claim.finalization.proposal.payload == last.digest()
+        && claim.tip() == Some(claim.finalization.proposal.payload)
         && claim.finalization.verify(&mut rand::rng(), &verifiers[chain as usize], &Sequential)
 }
 
@@ -221,7 +223,7 @@ impl Application for Merger {
 mod tests {
     use super::*;
     use crate::{
-        base::State,
+        state::State,
         tx::{Block, Op, Request},
     };
     use commonware_consensus::{
@@ -281,7 +283,7 @@ mod tests {
     fn claim(chain: Asset, request: &Request) -> Claim {
         let block = block(chain, request);
         let finalization = certify(&block, &schemes(chain)[..3]);
-        Claim { request: request.id(), blocks: vec![block], finalization }
+        Claim { request: request.id(), block, headers: vec![], finalization }
     }
 
     #[test]
@@ -298,25 +300,31 @@ mod tests {
         assert!(!ok(&execute(&a, &claim(Asset::B, &request(1)))), "different requests");
 
         let mut richer = a.clone();
-        richer.blocks[0].joins[0].locked[0].1 += 1;
+        richer.block.joins[0].locked[0].1 += 1;
         assert!(!ok(&execute(&richer, &b)), "balance changed after finalization");
 
         // Even a real quorum cannot sign for the other chain.
         let mut forged = a.clone();
-        forged.finalization = certify(&forged.blocks[0], &schemes(Asset::B)[..3]);
+        forged.finalization = certify(&forged.block, &schemes(Asset::B)[..3]);
         assert!(!ok(&execute(&forged, &b)), "A's join certified by B's validators");
 
         // A certified join must lock exactly the chain's side of the footprint.
         let mut partial = block(Asset::A, &request(0));
         partial.joins[0].locked.pop();
         let finalization = certify(&partial, &schemes(Asset::A)[..3]);
-        let partial = Claim { request: a.request, blocks: vec![partial], finalization };
+        let partial = Claim { request: a.request, block: partial, headers: vec![], finalization };
         assert!(!ok(&execute(&partial, &b)), "missing account");
 
-        let mut unrelated = a.clone();
-        let child = Block { joins: vec![], ..block(Asset::A, &request(0)) };
-        unrelated.finalization = certify(&child, &schemes(Asset::A)[..3]);
-        unrelated.blocks.push(child);
-        assert!(!ok(&execute(&unrelated, &b)), "certified block does not extend the join");
+        // A later certificate proves the join only through an unbroken chain of headers.
+        let later = |parent| {
+            let child = Block { joins: vec![], parent, ..block(Asset::A, &request(0)) };
+            let finalization = certify(&child, &schemes(Asset::A)[..3]);
+            Claim { headers: vec![child.header()], finalization, ..a.clone() }
+        };
+        assert!(ok(&execute(&later(a.block.digest()), &b)));
+        assert!(!ok(&execute(&later(a.block.parent), &b)), "does not extend the join");
+        let mut gap = later(a.block.digest());
+        gap.headers.clear();
+        assert!(!ok(&execute(&gap, &b)), "certificate for a block that is not shown");
     }
 }
