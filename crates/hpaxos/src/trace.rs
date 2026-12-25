@@ -1,6 +1,6 @@
-//! Records random runs, including malformed and equivocating messages. `proofs/check.sh` replays
+//! Records random runs, including malformed and equivocating messages. `proofs/compare.sh` replays
 //! the record through the Lean model, so that the model and this crate cannot drift apart.
-use crate::{Ballot, Body, Chain, Dag, Graph, Info, Message};
+use crate::{Acceptor, Ballot, Body, Chain, Dag, Graph, Info, Message};
 use std::fmt::Write as _;
 
 struct Rng(u64);
@@ -46,14 +46,7 @@ impl Recorder {
     }
 
     fn insert(&mut self, message: Message<u64>) {
-        let (proposal, ballot) = match message.body {
-            Body::Proposal(ballot) => (1, ballot),
-            Body::Vote => (0, Ballot { round: 0, value: 0 }),
-        };
-        let mut line = vec![message.id, message.signer as u64, proposal];
-        line.extend([ballot.round, ballot.value, message.refs.len() as u64]);
-        line.extend(&message.refs);
-        write!(self.text, "M {} =", numbers(&line)).unwrap();
+        write!(self.text, "M {} =", describe(&message)).unwrap();
 
         let id = message.id;
         let mut result = vec![];
@@ -99,6 +92,17 @@ impl Recorder {
             self.coverage.decided[chain.index()] += usize::from(decided);
         }
     }
+}
+
+fn describe(message: &Message<u64>) -> String {
+    let (proposal, ballot) = match message.body {
+        Body::Proposal(ballot) => (1, ballot),
+        Body::Vote => (0, Ballot { round: 0, value: 0 }),
+    };
+    let mut line = vec![message.id, message.signer as u64, proposal];
+    line.extend([ballot.round, ballot.value, message.refs.len() as u64]);
+    line.extend(&message.refs);
+    numbers(&line)
 }
 
 fn numbers(list: &[u64]) -> String {
@@ -197,5 +201,73 @@ fn trace() {
     assert!(least.iter().all(|n| *n >= 25), "the traces miss cases: {c:?}");
     if let Some(dir) = std::env::var_os("CHIMERA_TRACE_DIR") {
         std::fs::write(std::path::Path::new(&dir).join("voting"), recorder.text).unwrap();
+    }
+}
+
+/// Records which votes an acceptor asks for. `trace` covers how it reads messages.
+#[test]
+fn trace_acceptors() {
+    let shapes = [([0, 4], [1, 5]), ([0, 4], [0, 4]), ([0, 5], [1, 7]), ([0, 2], [0, 5])];
+    let mut text = String::new();
+    let (mut first, mut again, mut withheld, mut rejected, mut repeated) = (0, 0, 0, 0, 0);
+    for seed in 0..1000 {
+        let mut r = Rng(seed);
+        let (a, b) = shapes[r.below(shapes.len())];
+        let n = a[1].max(b[1]);
+        let me = r.below(n);
+        writeln!(text, "A {n} {} {} {} {} {me} =", a[0], a[1], b[0], b[1]).unwrap();
+        let mut acceptor = Acceptor::new(me, Graph::new(a[0]..a[1], b[0]..b[1]).unwrap());
+        let faulty = (0..r.below(3)).map(|_| r.below(n)).collect();
+        // Sometimes a vote of its own arrives from elsewhere, as when it replays a log.
+        let active = (0..n).filter(|i| *i != me || r.below(4) == 0).collect();
+        let cast = Cast { n, faulty, active };
+        let mut votes = 0;
+        for step in 0..45 {
+            // Not casting a vote at once is what a crash looks like.
+            let message = match acceptor.poll() {
+                Some(draft) if r.below(5) > 0 => {
+                    if votes == 0 {
+                        first += 1
+                    } else {
+                        again += 1
+                    }
+                    votes += 1;
+                    let id = (r.below(1 << 20) as u64) << 6 | step;
+                    Message { id, signer: me, body: Body::Vote, refs: draft.refs }
+                }
+                _ => random_message(&mut r, acceptor.dag(), &cast, step),
+            };
+            write!(text, "R {} =", describe(&message)).unwrap();
+            let known = acceptor.dag().contains(&message.id);
+            let received = acceptor.receive(message);
+            let result = match &received {
+                _ if known => 2,
+                Ok(_) => 1,
+                Err(_) => 0,
+            };
+            rejected += usize::from(result == 0);
+            repeated += usize::from(known);
+            let tips = acceptor.proposal_refs();
+            let mut line = vec![result, tips.len() as u64];
+            line.extend(tips);
+            let draft = acceptor.poll();
+            if result == 1 {
+                assert_eq!(received.unwrap(), draft);
+                withheld += usize::from(draft.is_none());
+            }
+            match draft {
+                Some(draft) => {
+                    line.extend([1, draft.refs.len() as u64]);
+                    line.extend(draft.refs);
+                }
+                None => line.push(0),
+            }
+            writeln!(text, " {}", numbers(&line)).unwrap();
+        }
+    }
+    let least = [first, again, withheld, rejected, repeated];
+    assert!(least.iter().all(|n| *n >= 25), "the traces miss cases: {least:?}");
+    if let Some(dir) = std::env::var_os("CHIMERA_TRACE_DIR") {
+        std::fs::write(std::path::Path::new(&dir).join("acceptors"), text).unwrap();
     }
 }
