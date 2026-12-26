@@ -140,6 +140,12 @@ where
         if output.sync {
             journal = journal.commit().await?;
         }
+        for (peer, positions) in output.stored {
+            for position in positions {
+                let packet = Packet::Message(journal.read(position).await?);
+                let _ = sender.send(Recipients::One(peer.clone()), packet.encode(), true);
+            }
+        }
         for (target, packet) in output.packets {
             let recipients = match target {
                 Target::All => Recipients::All,

@@ -3,7 +3,8 @@
 //! `cargo run --release -p chimera-merge --example load -- costs` times single packets.
 //! `... -- run <merges at once> <seconds> <mode> <directory>` runs
 //! eight validators in real time, with real signatures and disks and a simulated network. Modes:
-//! `none`, `restart` (validator 5 is away for the second quarter of the time), or a flood by
+//! `none`, `restart` (validator 5 is away for the second quarter of the time), `return` (the same
+//! while validator 1 is silent), or a flood by
 //! validator 1, which then does nothing else: `silent`, `submissions`,
 //! `resubmissions` (of a real claim), `summaries`, `requests`.
 use bytes::Bytes;
@@ -201,7 +202,7 @@ fn costs() {
     let key = Key { height: 1, parent: genesis };
     let have = |tips: usize| {
         let tips = (0..tips).map(|i| Sha256::hash(&[&i.to_be_bytes()])).collect();
-        Packet::Have(Have { key, round: 0, tips, reply: false }).encode()
+        Packet::Have(Have { key, round: 0, tips, heights: [0; 2], reply: false }).encode()
     };
     time("summary: empty", &mut node(), vec![have(0); 2000]);
     time("summary: 4096 unknown tips", &mut node(), vec![have(4096); 200]);
@@ -344,6 +345,7 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
         let traffic = TrafficLog::default();
         let quota = Quota::per_second(NZU32!(10_000));
         let flooding = attack != "none" && attack != "restart";
+        let restart = attack == "restart" || attack == "return";
         let received = Arc::new(AtomicU64::new(0));
         let start = async |i: usize| {
             let control = oracle.control(peers[i].clone());
@@ -402,13 +404,13 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
             }
             seen = history.height;
             let quarter = Duration::from_secs(seconds) / 4;
-            if attack == "restart" && !left && begin.elapsed() > quarter {
+            if restart && !left && begin.elapsed() > quarter {
                 left = true;
                 for handle in traveler.take().unwrap().handles {
                     handle.abort();
                     let _ = handle.await;
                 }
-            } else if attack == "restart" && traveler.is_none() && begin.elapsed() > quarter * 2 {
+            } else if restart && traveler.is_none() && begin.elapsed() > quarter * 2 {
                 back = Some((Instant::now(), seen));
                 traveler = Some(start(TRAVELER).await);
             }
@@ -511,10 +513,14 @@ async fn flood(
                 let Ok(Merge::Execute { a, .. }) = Merge::decode(payload) else { continue };
                 Packet::Submit(a.encode()).encode()
             }
-            ("summaries", Some(m)) => {
-                Packet::Have(Have { key: m.key, round: 0, tips: tips.clone(), reply: false })
-                    .encode()
-            }
+            ("summaries", Some(m)) => Packet::Have(Have {
+                key: m.key,
+                round: 0,
+                tips: tips.clone(),
+                heights: [0; 2],
+                reply: false,
+            })
+            .encode(),
             ("requests", Some(m)) => Packet::Request(m.key, vec![m.id(); 4096]).encode(),
             _ => continue,
         };

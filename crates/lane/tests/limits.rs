@@ -194,7 +194,8 @@ fn each_peer_gets_a_limited_share() {
     let mut node = node(vec![]);
     deliver(&mut node, &large);
     let request = Packet::Request(key(), vec![large.id(); 100]);
-    let summary = Packet::Have(Have { key: key(), round: 0, tips: vec![], reply: false });
+    let summary =
+        Packet::Have(Have { key: key(), round: 0, tips: vec![], heights: [0; 2], reply: false });
     let sent = |node: &mut Node<App>, from: usize, packet: &Packet, times: usize, now| {
         for _ in 0..times {
             node.receive(&peer(from), packet.clone(), now);
@@ -218,7 +219,7 @@ fn each_peer_gets_a_limited_share() {
     assert_eq!(sent(&mut node, 5, &summary, 1, START), 0);
     // This one asks for so much that the bytes run out before the number of summaries does.
     let tips = (0..4096u32).map(|i| Sha256::hash(&[&i.to_be_bytes()])).collect();
-    let long = Packet::Have(Have { key: key(), round: 0, tips, reply: true });
+    let long = Packet::Have(Have { key: key(), round: 0, tips, heights: [0; 2], reply: true });
     let answers = sent(&mut node, 6, &long, 1000, START);
     assert!((200..400).contains(&answers), "{answers}");
 }
@@ -230,7 +231,7 @@ fn an_ignored_peer_cannot_make_a_leader_miss_its_turn() {
     node.receive(&peer(3), Packet::Submit(Bytes::from_static(b"invalid")), START);
     // Validator 0 leads round 7 of the first height, and waits a while before it proposes.
     for i in 1..8 {
-        let summary = Have { key: key(), round: 7, tips: vec![], reply: true };
+        let summary = Have { key: key(), round: 7, tips: vec![], heights: [0; 2], reply: true };
         node.receive(&peer(i), Packet::Have(summary), START);
     }
     let turn = node.next_tick();
@@ -240,4 +241,73 @@ fn an_ignored_peer_cannot_make_a_leader_miss_its_turn() {
         node.receive(&from, Packet::Submit(Bytes::new()), late);
         assert_eq!(node.next_tick(), turn, "still has to propose");
     }
+}
+
+/// A summary from a peer whose chains are at these heights.
+fn at(heights: u64) -> Packet {
+    let heights = [heights; 2];
+    Packet::Have(Have { key: key(), round: 0, tips: vec![], heights, reply: true })
+}
+
+/// Whom the node asked for whole blocks since the last call.
+fn asked(node: &mut Node<App>) -> Vec<Target> {
+    let packets = node.take_output().packets.into_iter();
+    packets.filter(|(_, p)| matches!(p, Packet::Fetch(1))).map(|(to, _)| to).collect()
+}
+
+#[test]
+fn peers_that_claim_to_be_ahead_are_asked_in_turn() {
+    let mut node = node(vec![]);
+    node.receive(&peer(3), at(2), START);
+    assert_eq!(asked(&mut node), [], "one block behind is normal");
+    for _ in 0..1000 {
+        node.receive(&peer(3), at(u64::MAX), START);
+    }
+    assert_eq!(asked(&mut node), [Target::One(peer(3))], "one at a time");
+    // It never sends a block, so others get their turn.
+    node.receive(&peer(4), at(3), START);
+    node.receive(&peer(7), at(3), START);
+    for expected in [4, 3, 4] {
+        assert_eq!(asked(&mut node), []);
+        while node.next_tick() < START + Duration::from_secs(1) {
+            node.tick(node.next_tick());
+        }
+        let due = node.next_tick();
+        node.tick(due);
+        let asked = asked(&mut node);
+        assert_eq!(asked, [Target::One(peer(expected))], "validator 7 is only in chain B");
+    }
+}
+
+#[test]
+fn a_fetched_conflict_is_not_requested_again() {
+    let [low, high] = proposals();
+    let vote = vote(2, &[&high]);
+    let mut node = node(vec![]);
+    node.receive(&peer(3), at(5), START);
+    let _ = node.take_output();
+    for message in [&low, &high, &vote] {
+        node.receive(&peer(3), Packet::Message(message.clone()), START);
+    }
+    let output = node.take_output();
+    assert!(output.records.contains(&high) && output.records.contains(&vote));
+    let requests = output.packets.iter().filter(|(_, p)| matches!(p, Packet::Request(..)));
+    assert_eq!(requests.count(), 0);
+}
+
+#[test]
+fn whole_blocks_count_toward_the_limit_on_answers() {
+    let payload = Bytes::from(vec![7; 1 << 18]);
+    let large = sign(1, Content::Proposal { round: 0, payload }, &[]);
+    let mut node = node(vec![]);
+    assert_eq!(deliver(&mut node, &large).len(), 2, "the proposal and a vote");
+    let mut ask = |from: usize, height: u64| {
+        for _ in 0..100 {
+            node.receive(&peer(from), Packet::Fetch(height), START);
+        }
+        node.take_output().stored
+    };
+    let answers = ask(3, 1);
+    assert_eq!(answers, vec![(peer(3), vec![0, 1]); 16], "4 MiB");
+    assert!(ask(4, 2).iter().all(|(_, positions)| positions.is_empty()), "nothing there yet");
 }
