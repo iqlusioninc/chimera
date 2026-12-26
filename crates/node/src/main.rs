@@ -57,17 +57,30 @@ enum Command {
         /// Receiving user.
         to: String,
     },
-    /// Request a merged block that runs a program over both chains, and wait for the result.
+    /// Run a program and wait for the result. If it needs both chains, they produce a merged block.
     Merge {
         /// Network directory.
         #[arg(long)]
         dir: PathBuf,
-        /// Steps in order: "move A 100 pool carol" or "require B 10 maker".
+        /// Steps in order. "A" is a chain or its asset, and "B@A" is asset B on chain A:
+        ///
+        /// "move A 100 pool carol", "require B@A 10 maker", "cross A 100 to B maker",
+        /// "swap A@B 100 for 84 maker", "flash A 80 maker", "borrow A 80 for 100 dave",
+        /// "repay A 80 for 100 dave", "liquidate A 80 for 100 dave maker", "price A 0.84 oracle"
         #[arg(required = true)]
         ops: Vec<String>,
     },
     /// Start a network of processes, merge, kill validators, and recover.
     Demo {
+        /// Directory for the network. It must not exist. Defaults to a new temporary directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// First port to use.
+        #[arg(long, default_value_t = 9400)]
+        port: u16,
+    },
+    /// Start a network of processes, and liquidate a loan on one chain with a swap on the other.
+    Liquidation {
         /// Directory for the network. It must not exist. Defaults to a new temporary directory.
         #[arg(long)]
         dir: Option<PathBuf>,
@@ -89,7 +102,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Run { dir, index, listen } => run::run(&dir, index, listen),
-        Command::Status { dir } => client::Client::open(&dir)?.print_status(),
+        Command::Status { dir } => client::Client::open(&dir)?.print_status(None),
         Command::Transfer { dir, asset, amount, from, to } => {
             client::Client::open(&dir)?.transfer(asset.0, amount, &from, &to)
         }
@@ -100,5 +113,6 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Demo { dir, port } => demo::demo(dir, port),
+        Command::Liquidation { dir, port } => demo::liquidation(dir, port),
     }
 }

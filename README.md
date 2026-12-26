@@ -25,13 +25,19 @@ repays on chain B. The demo then kills three processes so that chain B loses its
 A releases its accounts by itself. Chain B restarts and agrees. Finally it kills every process at
 once and merges again after the restart.
 
+```sh
+cargo run -p chimera-node -- liquidation
+```
+
+This one liquidates a loan on chain A with a swap pool on chain B, see [below](#a-liquidation-across-chains).
+
 `cargo run -p chimera-merge` plays a similar scenario on a simulated network and clock.
 
 ### Run your own network
 
 ```sh
 cargo install --path crates/node
-chimera-node init --dir net              # keys, network.json, four example users
+chimera-node init --dir net              # keys, network.json, example users
 chimera-node run --dir net --index 0     # one terminal per validator, 0 to 7
 
 chimera-node status --dir net
@@ -39,6 +45,9 @@ chimera-node transfer --dir net A 5 dave carol
 chimera-node merge --dir net \
   "move A 100 pool maker" "move B 90 maker pool" "require B 50 pool"
 ```
+
+`chimera-node merge --help` lists all steps. A program that needs only one chain runs there without a
+merge.
 
 `init` chooses the overlap with `--only-a`, `--shared` and `--only-b`. To use several machines,
 edit the addresses in `net/network.json`, then give each machine that file and only its own
@@ -67,6 +76,35 @@ control, so keep it on a private address.
 If one chain never joins, the merged block is an **abort** that unlocks the other. A chain needs
 only its own quorum to decide this.
 
+## A liquidation across chains
+
+Each chain can hold the other's asset, and has a swap pool and a lending market. The market lends the
+partner's asset against the chain's own, at a price that the chain's oracle sets. Say a loan on
+chain A owes 80 B against 100 A, whose value has dropped to 84 B. Only chain B has a pool that buys A. A
+searcher who owns nothing signs this program:
+
+| Step | Chain | What happens |
+| --- | --- | --- |
+| `flash A 80 searcher` | A | The market lends 80 B until the end of the program |
+| `liquidate A 80 for 100 borrower searcher` | A | They repay the loan and buy its collateral, 100 A |
+| `cross A 100 to B searcher` | A → B | The collateral leaves for chain B |
+| `swap A@B 100 for 84 searcher` | B | The pool pays 84 B for it |
+| `cross B 84 to A searcher` | B → A | The money comes back |
+| `require B@A 83 searcher` | A | Fails everything unless at least 3 B are left as profit |
+
+At the end the market takes back its 80 B, and the searcher keeps 4 B. No chain could accept its part
+alone: chain A would never get its loan back, and nobody on chain B would have any A to sell.
+
+- **Who has to agree:** everyone whose balance the program touches, here only the searcher. The rules of
+  the market and the pool allow the rest. The borrower cannot stop a liquidation, but it works only if the
+  debt is over 80% of the collateral's value, and takes at most 5% more than it repays.
+- **What is locked:** the searcher's balances, that loan, and everything the market and the pool share,
+  such as their reserves and the price. Other loans, and payments between users, go on.
+- **If it does not work out:** if the loan is healthy, someone else was faster, or the swap pays too
+  little, no step takes effect. If chain B does not answer, chain A aborts and unlocks the loan.
+- **Assets on the other chain:** each chain counts how much of its asset is away, and never takes back
+  more. Whoever holds an asset on the other chain trusts that chain with it.
+
 ## Guarantees
 
 For chains of `nA` and `nB` validators, each tolerates `f = (n - 1) / 3` faults of its own.
@@ -88,7 +126,9 @@ The last row sets how much the validator sets must overlap. With 100 validators 
 
 Beyond that limit the chains can disagree about whether a merge happened, although neither forks.
 A captured chain can also lie about its own accounts, so a counterparty can be paid in worthless
-units of the captured chain's asset. It cannot create the other chain's asset.
+units of the captured chain's asset. This includes a lending market or pool that holds that asset. It can
+also take what the other chain's users keep there. But it can never bring back more of the other chain's
+asset than went there, so it cannot create any.
 
 Without failures a merged block takes four message delays: a proposal and three rounds of votes.
 
@@ -98,7 +138,7 @@ Without failures a merged block takes four message delays: a proposal and three 
 | --- | --- |
 | [`chimera-hpaxos`](crates/hpaxos) | Heterogeneous Paxos for two chains, as a pure state machine |
 | [`chimera-lane`](crates/lane) | The networked engine: signatures, leader rounds, catch-up, write-ahead log |
-| [`chimera-merge`](crates/merge) | Example application: joins, merged programs, aborts, on Simplex chains |
+| [`chimera-merge`](crates/merge) | Example application on Simplex chains: joins, merged programs, aborts, swaps and loans |
 | [`chimera-node`](crates/node) | Validator process with TCP networking, an HTTP API, and a command line |
 
 Any base consensus works if it produces finality certificates that the partner can check.
@@ -122,7 +162,10 @@ Any base consensus works if it produces finality certificates that the partner c
   removed, and a chain that returns after the other one has moved on.
 - **Application:** forged joins, failing programs, aborts, overlapping requests, and power loss on
   every machine at twelve points around a merge.
-- **Processes:** the demo above, with real sockets, disks and `SIGKILL`.
+- **Contracts:** random programs that must conserve both assets, a partner that lies about what it holds,
+  and the liquidation above with a healthy loan, two competing searchers, a dead partner, and power loss at
+  twelve points.
+- **Processes:** both demos above, with real sockets, disks and `SIGKILL`.
 
 Removing the freshness rule, the cross-chain check, a quorum member or either log sync each makes a
 test fail.
@@ -143,6 +186,9 @@ validator restarts, of leader rounds and of merges:
   chains. If a step fails, neither chain changes.
 - A chain's asset is never created or destroyed by payments or merges, even if the partner lies.
 - Only accounts whose owners signed are locked, and settling a request always unlocks them.
+
+The merge proofs cover payments of a chain's own asset, not the contracts, assets on the other chain, or
+programs that run on one chain. Those are only tested.
 
 CI also replays random runs of the Rust code through the models and fails on any difference. The
 [proof README](proofs/README.md) lists the assumptions and what is not covered.
@@ -238,12 +284,20 @@ after 0.3 s instead of 1.8 s.
 - Votes are individual Ed25519 signatures, with no aggregation.
 - Merged blocks run one at a time, and a request locks its accounts until it is settled. While a
   partner is down, that takes several rounds.
+- Two programs that use the same pool or market never run at the same time, since each locks it. A program
+  that fails costs nothing, so anyone can keep a pool, or the oracle's price, locked with useless requests.
+  Fees, and running many programs under one lock, would fix this. Neither is implemented.
+- Validators see a program before it runs and choose the order, so they can take a searcher's profit.
+- Loans carry no interest, and nobody covers a loss if collateral becomes worth less than the debt. One
+  key sets the price. Pools and markets are fixed when a network starts, and nobody can add to them.
+- The amount that crosses back must be known when signing. If the swap pays more, the rest stays on the
+  other chain.
 - The leader chooses when to abort, so a faulty leader can abort a merge that would have succeeded.
 - Logs and memory grow while a partner is down. A faulty validator can also grow them by sending many
   valid messages.
 - Every validator keeps the whole state in memory and hashes all of it at each checkpoint, which takes
   about 50 ms for a million accounts. States over 1 GiB cannot be synced. The state includes the ids
-  of all merge requests so far, so it only grows.
+  of all merges and single-chain programs so far, so it only grows.
 - A state download that takes longer than about two checkpoint intervals starts over, because peers
   only keep the last two states.
 - A state sync does not bring back what a validator signed. One that lost its data must not return

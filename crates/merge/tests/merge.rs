@@ -1,6 +1,7 @@
 //! Two real Simplex chains producing merged blocks on request.
 use chimera_lane::Chain;
 use chimera_merge::{
+    market::Slot,
     merger::History,
     sim::World,
     state::State,
@@ -44,6 +45,7 @@ async fn world(context: &Context) -> World {
 fn arbitrage(price: u64, nonce: u64) -> Request {
     let u = users();
     let step = |asset, from: &PrivateKey, to: &PrivateKey, amount| Op::Move {
+        chain: asset,
         asset,
         from: from.public_key(),
         to: to.public_key(),
@@ -144,7 +146,9 @@ fn only_locked_accounts_wait_for_a_dead_partner() {
         let (pool, shop) = (u.pool.public_key(), PrivateKey::from_seed(104).public_key());
         world.transfer(Transfer::sign(&u.pool, Asset::A, &shop, 1, 1));
         world.transfer(Transfer::sign(&bystander, Asset::A, &shop, 2, 0));
-        let during = |s: &State, _: &History| s.balance(&shop) == 2 && s.locks.contains_key(&pool);
+        let locked = Slot::Native(pool);
+        let during =
+            |s: &State, _: &History| s.balance(&shop) == 2 && s.locks.contains_key(&locked);
         assert!(world.wait(Chain::A, LIMIT, during).await);
         // A decides to abort with its own quorum.
         assert!(world.wait(Chain::A, LIMIT, settled(1)).await);
@@ -189,7 +193,7 @@ fn a_program_needs_every_owner_and_both_chains() {
     let mut request = arbitrage(110, 0);
     assert!(request.verify());
     let mut state = State::default();
-    state.balances.insert(u.pool.public_key(), 1000);
+    state.balances.insert(Slot::Native(u.pool.public_key()), 1000);
     assert!(state.clone().join(Asset::A, &request).is_some());
 
     request.signatures.swap(0, 1);
@@ -198,7 +202,7 @@ fn a_program_needs_every_owner_and_both_chains() {
     altered.nonce = 9;
     assert!(!altered.verify(), "signatures cover the terms");
     let (from, to) = (u.pool.public_key(), u.carol.public_key());
-    let one_sided = vec![Op::Move { asset: Asset::A, from, to, amount: 1 }];
+    let one_sided = vec![Op::Move { chain: Asset::A, asset: Asset::A, from, to, amount: 1 }];
     assert!(!Request::sign(one_sided, 0, &[&u.pool, &u.carol]).verify());
 }
 

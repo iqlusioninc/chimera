@@ -1,7 +1,10 @@
 //! Network files: one public description, and a private key per validator and user.
 use anyhow::{Context as _, Result, bail, ensure};
 use chimera_lane::{Chain, Graph};
-use chimera_merge::validator::Setup;
+use chimera_merge::{
+    market::{Contracts, genesis},
+    validator::Setup,
+};
 use clap::Args;
 use commonware_codec::{DecodeExt, Encode as _};
 use commonware_cryptography::{
@@ -50,6 +53,22 @@ pub struct Member {
     pub api: SocketAddr,
 }
 
+/// What a chain starts with besides its users' balances of its own asset.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Market {
+    /// Balances of the partner's asset, by public key.
+    pub bridged: BTreeMap<String, u64>,
+    /// What the swap pool has of assets A and B.
+    pub reserves: [u64; 2],
+    /// What the lending market can lend, in the partner's asset.
+    pub cash: u64,
+    /// Price of the lending market's collateral, in millionths.
+    pub price: u64,
+    /// Public key of the user who may change the price.
+    pub oracle: Option<String>,
+}
+
 /// Contents of `network.json`. Must be the same for every validator.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Network {
@@ -57,6 +76,9 @@ pub struct Network {
     pub validators: Vec<Member>,
     /// Initial balances by chain and public key.
     pub accounts: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Swap pools and lending markets by chain.
+    #[serde(default)]
+    pub markets: BTreeMap<String, Market>,
     /// Pace of each chain.
     pub block_time_ms: u64,
     /// First round length of a merged block.
@@ -71,6 +93,14 @@ pub struct Network {
 pub fn parse<T: DecodeExt<()>>(text: &str) -> Result<T> {
     let bytes = from_hex(text.trim()).context("not hex")?;
     T::decode(bytes::Bytes::from(bytes)).map_err(|error| anyhow::anyhow!("malformed: {error}"))
+}
+
+fn index(chain: &str) -> Result<usize> {
+    match chain {
+        "A" => Ok(Chain::A.index()),
+        "B" => Ok(Chain::B.index()),
+        other => bail!("unknown chain {other}"),
+    }
 }
 
 impl Network {
@@ -96,15 +126,22 @@ impl Network {
         let graph = Graph::new(members("A"), members("B")).context("unusable validator sets")?;
         let mut accounts = [BTreeMap::new(), BTreeMap::new()];
         for (chain, balances) in &self.accounts {
-            let index = match chain.as_str() {
-                "A" => Chain::A.index(),
-                "B" => Chain::B.index(),
-                other => bail!("unknown chain {other}"),
-            };
             for (key, amount) in balances {
-                accounts[index].insert(parse(key)?, *amount);
+                accounts[index(chain)?].insert(parse(key)?, *amount);
             }
         }
+        let mut contracts = [Contracts::default(), Contracts::default()];
+        for (chain, market) in &self.markets {
+            let bridged = market.bridged.iter().map(|(key, amount)| Ok((parse(key)?, *amount)));
+            contracts[index(chain)?] = Contracts {
+                bridged: bridged.collect::<Result<_>>()?,
+                reserves: market.reserves,
+                cash: market.cash,
+                price: market.price,
+                oracle: market.oracle.as_deref().map(parse).transpose()?,
+            };
+        }
+        ensure!(genesis(&accounts, &contracts).is_some(), "too much of an asset");
         ensure!(self.block_time_ms <= 500, "block_time_ms must be at most 500");
         ensure!(self.merge_timeout_ms > 0, "merge_timeout_ms must be positive");
         ensure!(self.checkpoint_blocks > 0, "checkpoint_blocks must be positive");
@@ -112,6 +149,7 @@ impl Network {
             validators,
             graph,
             accounts,
+            contracts,
             block_time: Duration::from_millis(self.block_time_ms),
             merge_timeout: Duration::from_millis(self.merge_timeout_ms),
             patience: Duration::from_millis(self.patience_ms),
@@ -144,7 +182,8 @@ fn new_key(path: &Path) -> Result<PublicKey> {
     Ok(key.public_key())
 }
 
-/// Creates a network directory with fresh keys and four funded example users.
+/// Creates a network directory with fresh keys, example users, a lending market on chain A and a swap
+/// pool on chain B.
 pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
     let count = shape.only_a + shape.shared + shape.only_b;
     let last = usize::from(shape.port) + 2 * count;
@@ -171,15 +210,31 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
         });
     }
     let mut accounts = BTreeMap::from([("A", BTreeMap::new()), ("B", BTreeMap::new())]);
-    for (name, a, b) in [("pool", 1000, 0), ("maker", 0, 1000), ("carol", 0, 0), ("dave", 50, 0)] {
+    let users = [
+        ("pool", 1000, 0),
+        ("maker", 0, 1000),
+        ("carol", 0, 0),
+        ("dave", 50, 0),
+        ("borrower", 100, 0),
+        ("searcher", 0, 0),
+        ("oracle", 0, 0),
+    ];
+    let mut oracle = None;
+    for (name, a, b) in users {
         let key = hex(&new_key(&user_key(dir, name))?.encode());
         for (chain, amount) in [("A", a), ("B", b)] {
             accounts.entry(chain).or_default().insert(key.clone(), amount);
         }
+        if name == "oracle" {
+            oracle = Some(key);
+        }
     }
+    let lending = Market { cash: 1000, price: 1_100_000, oracle, ..Market::default() };
+    let pool = Market { reserves: [100_000, 84_400], ..Market::default() };
     let network = Network {
         validators,
         accounts: accounts.into_iter().map(|(chain, list)| (chain.into(), list)).collect(),
+        markets: [("A", lending), ("B", pool)].map(|(chain, m)| (chain.into(), m)).into(),
         block_time_ms: 200,
         merge_timeout_ms: 500,
         patience_ms: 5000,

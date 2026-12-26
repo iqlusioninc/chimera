@@ -73,6 +73,7 @@ fn swap(first: u64, pairs: u64, nonce: u64) -> Request {
         (first..first + pairs).map(|i| [Asset::A, Asset::B].map(|c| user(c, i))).collect();
     let ops = users.iter().flat_map(|[a, b]| {
         let step = |asset, from: &PrivateKey, to: &PrivateKey| Op::Move {
+            chain: asset,
             asset,
             from: from.public_key(),
             to: to.public_key(),
@@ -98,14 +99,14 @@ fn schemes(namespace: &[u8], n: u64) -> Vec<Scheme> {
 /// A claim for `requests[0]`, from a block that joins all of them. The certificate is only valid
 /// for `namespace`.
 fn claim(namespace: &[u8], requests: &[Request], users: u64) -> Claim {
-    let mut state = State::default();
-    state.balances = balances(users);
+    let mut state = State::new(balances(users));
     let block = Block {
         chain: Asset::A,
         parent: Sha256::hash(&[b"parent"]),
         height: 1,
         lane_height: 0,
         transfers: vec![],
+        calls: vec![],
         joins: requests.iter().map(|r| state.join(Asset::A, r).unwrap()).collect(),
         state: None,
     };
@@ -356,6 +357,7 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
             validators: peers.clone(),
             graph: Graph::new(0..7, 1..8).unwrap(),
             accounts: [0, 1].map(|_| balances(merges)),
+            contracts: Default::default(),
             block_time: Duration::from_millis(200),
             merge_timeout: Duration::from_millis(500),
             patience: Duration::from_secs(5),

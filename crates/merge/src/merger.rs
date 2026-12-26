@@ -138,12 +138,12 @@ impl Inner {
 /// Whether the claim contains a well-formed join, whoever finalized it.
 pub(crate) fn verify_join(claim: &Claim) -> bool {
     let chain = claim.chain();
-    let accounts = |join: &crate::tx::Join| {
+    let complete = |join: &crate::tx::Join| {
         let footprint = join.request.footprint();
-        let own = footprint.into_iter().filter(|(asset, _)| *asset == chain).map(|(_, a)| a);
-        own.eq(join.locked.iter().map(|(account, _)| account.clone()))
+        let own = footprint.into_iter().filter(|(other, _)| *other == chain).map(|(_, slot)| slot);
+        own.eq(join.locked.iter().map(|(slot, _)| slot.clone()))
     };
-    claim.join().is_some_and(|join| accounts(join) && join.request.verify())
+    claim.join().is_some_and(|join| complete(join) && join.request.verify())
 }
 
 /// Whether a chain's quorum finalized the join. Depends only on the validator sets.
@@ -275,6 +275,7 @@ impl Application for Merger {
 pub(crate) mod tests {
     use super::*;
     use crate::{
+        market::Slot,
         state::State,
         tx::{Block, Op, Request},
     };
@@ -310,6 +311,7 @@ pub(crate) mod tests {
     pub(crate) fn request(nonce: u64) -> Request {
         let (x, y) = (PrivateKey::from_seed(50), PrivateKey::from_seed(51));
         let step = |asset, from: &PrivateKey, to: &PrivateKey| Op::Move {
+            chain: asset,
             asset,
             from: from.public_key(),
             to: to.public_key(),
@@ -321,7 +323,7 @@ pub(crate) mod tests {
     fn block(chain: Asset, request: &Request) -> Block {
         let mut state = State::default();
         for seed in [50, 51] {
-            state.balances.insert(PrivateKey::from_seed(seed).public_key(), 10);
+            state.balances.insert(Slot::Native(PrivateKey::from_seed(seed).public_key()), 10);
         }
         Block {
             chain,
@@ -329,6 +331,7 @@ pub(crate) mod tests {
             height: 1,
             lane_height: 0,
             transfers: vec![],
+            calls: vec![],
             joins: vec![state.join(chain, request).unwrap()],
             state: None,
         }

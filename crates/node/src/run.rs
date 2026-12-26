@@ -3,13 +3,14 @@ use crate::config::{self, Network, parse};
 use anyhow::{Context as _, Result, bail, ensure};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Path as UrlPath, State},
     http::StatusCode,
     routing::{get, post},
 };
 use chimera_lane::Chain;
 use chimera_merge::{
-    tx::{Request, Transfer},
+    market::Slot,
+    tx::{Asset, Request, Transfer},
     validator::{CHANNELS, MAX_MESSAGE_SIZE, Validator},
 };
 use commonware_codec::Encode as _;
@@ -29,7 +30,7 @@ use commonware_utils::{NZU16, NZU32, NZUsize, TryCollect as _, ordered::Map};
 use futures::future::select_all;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
     path::Path,
     sync::{
@@ -59,16 +60,37 @@ pub struct ChainStatus {
     pub synced_height: u64,
     /// Accounts by public key.
     pub accounts: BTreeMap<String, Account>,
+    /// The chain's swap pool and lending market.
+    pub market: Market,
     /// Whether each settled merge request took effect, by request id. Can lack those before the
     /// last state sync.
     pub merges: BTreeMap<String, bool>,
 }
 
+/// A swap pool and a lending market.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Market {
+    /// What the swap pool has of assets A and B.
+    pub reserves: [u64; 2],
+    /// What can be borrowed, in the partner's asset.
+    pub cash: u64,
+    /// Price of the collateral, in millionths.
+    pub price: u64,
+    /// Units of the chain's own asset that are on the partner chain.
+    pub abroad: u64,
+}
+
 /// One account.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
-    /// Balance.
+    /// Balance of the chain's own asset.
     pub balance: u64,
+    /// Balance of the partner's asset.
+    pub bridged: u64,
+    /// Own asset pledged to the lending market.
+    pub collateral: u64,
+    /// What it owes the lending market.
+    pub debt: u64,
     /// Nonce of the next payment.
     pub nonce: u64,
     /// Whether a merge has locked it.
@@ -82,9 +104,19 @@ fn status(validator: &Validator) -> Status {
         let state = base.finalized();
         let account = |key: &PublicKey| Account {
             balance: state.balance(key),
+            bridged: state.get(&Slot::Bridged(key.clone())),
+            collateral: state.get(&Slot::Collateral(key.clone())),
+            debt: state.get(&Slot::Debt(key.clone())),
             nonce: state.nonce(key),
-            locked: state.locks.contains_key(key),
+            locked: state.locks.keys().any(|slot| slot.user() == Some(key)),
         };
+        let market = Market {
+            reserves: [Asset::A, Asset::B].map(|asset| state.get(&Slot::Reserve(asset))),
+            cash: state.get(&Slot::Cash),
+            price: state.get(&Slot::Price),
+            abroad: state.get(&Slot::Abroad),
+        };
+        let users: BTreeSet<_> = state.balances.keys().filter_map(Slot::user).collect();
         let history = validator.merger.history(chain);
         // Report only merges whose effect is already in the accounts.
         let applied = history.resolutions.range(..=state.lane_height);
@@ -92,7 +124,8 @@ fn status(validator: &Validator) -> Status {
             height: state.height,
             merged_height: state.lane_height,
             synced_height: base.synced(),
-            accounts: state.balances.keys().map(|k| (hex(&k.encode()), account(k))).collect(),
+            accounts: users.into_iter().map(|k| (hex(&k.encode()), account(k))).collect(),
+            market,
             merges: applied.map(|(_, r)| (hex(&r.request), r.writes.is_some())).collect(),
         };
         chains.insert(["A", "B"][chain.index()].to_string(), status);
@@ -113,13 +146,26 @@ async fn transfer(State(validator): State<Arc<Validator>>, body: String) -> Repl
 
 async fn merge(State(validator): State<Arc<Validator>>, body: String) -> Reply {
     match parse::<Request>(&body) {
-        Ok(request) if request.verify() => {
+        Ok(request)
+            if request.verify()
+                || request.local().is_some_and(|chain| request.verify_local(chain)) =>
+        {
             validator.request(&request);
             (StatusCode::ACCEPTED, "queued")
         }
-        Ok(_) => (StatusCode::BAD_REQUEST, "needs both chains and every owner's signature"),
+        Ok(_) => (StatusCode::BAD_REQUEST, "not signed by everyone who has to agree"),
         Err(_) => (StatusCode::BAD_REQUEST, "malformed"),
     }
+}
+
+/// Whether a chain of this validator joined or ran a request, in a finalized block.
+async fn done(
+    State(validator): State<Arc<Validator>>,
+    UrlPath(request): UrlPath<String>,
+) -> Result<Json<bool>, StatusCode> {
+    let request = parse(&request).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut bases = validator.bases.iter().flatten();
+    Ok(Json(bases.any(|base| base.finalized().done(&request))))
 }
 
 fn is_local(ip: IpAddr) -> bool {
@@ -210,6 +256,7 @@ pub fn run(dir: &Path, index: usize, listen: Option<SocketAddr>) -> Result<()> {
             .route("/status", get(async |State(v): State<Arc<Validator>>| Json(status(&v))))
             .route("/transfer", post(transfer))
             .route("/merge", post(merge))
+            .route("/done/{request}", get(done))
             .layer(DefaultBodyLimit::max(128 * 1024))
             .with_state(Arc::new(validator));
         let listener = tokio::net::TcpListener::bind(member.api)

@@ -1,4 +1,5 @@
 //! Merge requests, base chain blocks, and what goes into a merged block.
+use crate::market::{self, Slot};
 use bytes::{BufMut, Bytes};
 use chimera_lane::Chain;
 use commonware_codec::{Buf, Encode, EncodeSize, Error, RangeCfg, Read, ReadExt, Write};
@@ -18,6 +19,8 @@ pub const MAX_VALIDATORS: usize = 128;
 /// Most entries of each kind in a block, and most blocks in a claim.
 pub const MAX_ITEMS: usize = 256;
 const MAX_OPS: usize = 64;
+/// Most slots of one chain that a program can touch.
+const MAX_SLOTS: usize = 6 * MAX_OPS;
 
 /// A chain's native asset, or the chain itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -26,6 +29,16 @@ pub enum Asset {
     A,
     /// Native to chain B.
     B,
+}
+
+impl Asset {
+    /// The partner chain, or its asset.
+    pub fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
 }
 
 impl From<Chain> for Asset {
@@ -101,12 +114,45 @@ record!(
     }
 );
 
-/// One step of a merged program. It sees the effects of the steps before it on both chains.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Op {
-    /// Moves an asset between accounts on its own chain.
-    Move {
-        /// The asset.
+macro_rules! ops {
+    ($($(#[$meta:meta])* $name:ident = $tag:literal {
+        $($(#[$doc:meta])* $field:ident: $ty:ty,)*
+    })*) => {
+        /// One step of a program. It sees the effects of the steps before it, on both chains.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum Op { $($(#[$meta])* $name { $($(#[$doc])* $field: $ty,)* },)* }
+        impl Write for Op {
+            fn write(&self, buf: &mut impl BufMut) {
+                match self {
+                    $(Self::$name { $($field,)* } => { $tag.write(buf); $($field.write(buf);)* })*
+                }
+            }
+        }
+        impl EncodeSize for Op {
+            fn encode_size(&self) -> usize {
+                1 + match self {
+                    $(Self::$name { $($field,)* } => 0 $(+ $field.encode_size())*,)*
+                }
+            }
+        }
+        impl Read for Op {
+            type Cfg = ();
+            fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+                match u8::read(buf)? {
+                    $($tag => Ok(Self::$name { $($field: <$ty>::read(buf)?,)* }),)*
+                    tag => Err(Error::InvalidEnum(tag)),
+                }
+            }
+        }
+    };
+}
+
+ops! {
+    /// Pays from one user to another on the same chain.
+    Move = 0u8 {
+        /// The chain.
+        chain: Asset,
+        /// The asset, which may be the partner's.
         asset: Asset,
         /// Payer.
         from: PublicKey,
@@ -114,82 +160,168 @@ pub enum Op {
         to: PublicKey,
         /// Amount.
         amount: u64,
-    },
-    /// Fails the whole program unless the account holds at least this much.
-    Require {
+    }
+    /// Fails the whole program unless the user has at least this much.
+    Require = 1u8 {
+        /// The chain.
+        chain: Asset,
         /// The asset.
         asset: Asset,
-        /// Account to check.
+        /// User to check.
         account: PublicKey,
         /// Smallest acceptable balance.
         at_least: u64,
-    },
+    }
+    /// Takes an asset to the other chain.
+    Cross = 2u8 {
+        /// The asset. If it leaves its own chain, that chain keeps track of how much is away.
+        asset: Asset,
+        /// The chain it goes to.
+        to: Asset,
+        /// Payer, on the chain it comes from.
+        from: PublicKey,
+        /// Payee, on the chain it goes to.
+        payee: PublicKey,
+        /// Amount.
+        amount: u64,
+    }
+    /// Exchanges one asset for the other with a chain's swap pool.
+    Swap = 3u8 {
+        /// The chain.
+        chain: Asset,
+        /// Who trades.
+        account: PublicKey,
+        /// The asset paid.
+        pays: Asset,
+        /// How much of it.
+        amount: u64,
+        /// Least amount of the other asset to accept.
+        at_least: u64,
+    }
+    /// Borrows from a chain's lending market without collateral. The program returns it at the
+    /// end by itself, or fails.
+    Flash = 4u8 {
+        /// The chain.
+        chain: Asset,
+        /// Who gets it and has to have it at the end.
+        account: PublicKey,
+        /// Amount of the partner chain's asset.
+        amount: u64,
+    }
+    /// Pledges the chain's asset and borrows the partner's.
+    Borrow = 5u8 {
+        /// The chain.
+        chain: Asset,
+        /// Who borrows.
+        account: PublicKey,
+        /// Amount to borrow.
+        amount: u64,
+        /// Collateral to add.
+        collateral: u64,
+    }
+    /// Pays back a loan and takes out collateral.
+    Repay = 6u8 {
+        /// The chain.
+        chain: Asset,
+        /// Who borrowed.
+        account: PublicKey,
+        /// Amount to pay back.
+        amount: u64,
+        /// Collateral to take out.
+        collateral: u64,
+    }
+    /// Pays back someone's loan that has too little collateral, in exchange for some of it. The
+    /// borrower does not have to agree.
+    Liquidate = 7u8 {
+        /// The chain.
+        chain: Asset,
+        /// Whose loan it is.
+        borrower: PublicKey,
+        /// Who pays, and gets the collateral.
+        account: PublicKey,
+        /// Amount to pay back.
+        repay: u64,
+        /// Collateral to get. Worth at most 5% more than what is paid back.
+        seize: u64,
+    }
+    /// Sets the price of a chain's collateral. Not possible in a merged block, since the partner
+    /// does not know who the oracle is.
+    SetPrice = 8u8 {
+        /// The chain.
+        chain: Asset,
+        /// The chain's oracle, who has to sign.
+        oracle: PublicKey,
+        /// See [`PRICE_SCALE`](crate::market::PRICE_SCALE).
+        price: u64,
+    }
 }
 
-impl Write for Op {
-    fn write(&self, buf: &mut impl BufMut) {
+impl Op {
+    /// The slots it reads or changes.
+    fn touches(&self) -> Vec<(Asset, Slot)> {
+        let of = |chain: &Asset, slots: Vec<Slot>| slots.into_iter().map(|s| (*chain, s)).collect();
+        let loan = |chain: &Asset, borrower: &PublicKey, account: &PublicKey| {
+            let (borrower, account) = (borrower.clone(), account.clone());
+            of(
+                chain,
+                vec![
+                    Slot::Native(account.clone()),
+                    Slot::Bridged(account),
+                    Slot::Cash,
+                    Slot::Collateral(borrower.clone()),
+                    Slot::Debt(borrower),
+                    Slot::Price,
+                ],
+            )
+        };
         match self {
-            Self::Move { asset, from, to, amount } => {
-                0u8.write(buf);
-                asset.write(buf);
-                from.write(buf);
-                to.write(buf);
-                amount.write(buf);
+            Self::Move { chain, asset, from, to, .. } => {
+                of(chain, [from, to].map(|user| Slot::balance(*chain, *asset, user)).into())
             }
-            Self::Require { asset, account, at_least } => {
-                1u8.write(buf);
-                asset.write(buf);
-                account.write(buf);
-                at_least.write(buf);
+            Self::Require { chain, asset, account, .. } => {
+                of(chain, vec![Slot::balance(*chain, *asset, account)])
             }
+            Self::Cross { asset, to, from, payee, .. } => {
+                let source = to.other();
+                vec![
+                    (source, Slot::balance(source, *asset, from)),
+                    (*to, Slot::balance(*to, *asset, payee)),
+                    (*asset, Slot::Abroad),
+                ]
+            }
+            Self::Swap { chain, account, .. } => of(
+                chain,
+                vec![
+                    Slot::Native(account.clone()),
+                    Slot::Bridged(account.clone()),
+                    Slot::Reserve(Asset::A),
+                    Slot::Reserve(Asset::B),
+                ],
+            ),
+            Self::Flash { chain, account, .. } => {
+                of(chain, vec![Slot::Bridged(account.clone()), Slot::Cash])
+            }
+            Self::Borrow { chain, account, .. } | Self::Repay { chain, account, .. } => {
+                loan(chain, account, account)
+            }
+            Self::Liquidate { chain, borrower, account, .. } => loan(chain, borrower, account),
+            Self::SetPrice { chain, .. } => of(chain, vec![Slot::Price]),
         }
     }
 }
 
-impl EncodeSize for Op {
-    fn encode_size(&self) -> usize {
-        match self {
-            Self::Move { from, to, amount, .. } => {
-                2 + from.encode_size() + to.encode_size() + amount.encode_size()
-            }
-            Self::Require { account, at_least, .. } => {
-                2 + account.encode_size() + at_least.encode_size()
-            }
-        }
-    }
-}
-
-impl Read for Op {
-    type Cfg = ();
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
-        match u8::read(buf)? {
-            0 => Ok(Self::Move {
-                asset: Asset::read(buf)?,
-                from: PublicKey::read(buf)?,
-                to: PublicKey::read(buf)?,
-                amount: u64::read(buf)?,
-            }),
-            1 => Ok(Self::Require {
-                asset: Asset::read(buf)?,
-                account: PublicKey::read(buf)?,
-                at_least: u64::read(buf)?,
-            }),
-            tag => Err(Error::InvalidEnum(tag)),
-        }
-    }
-}
-
-/// Balances of the accounts a program touches, on both chains.
-pub type View = BTreeMap<(Asset, PublicKey), u64>;
+/// The slots that a program touches, on both chains.
+pub type View = BTreeMap<(Asset, Slot), u64>;
 
 record!(
-    /// Asks both chains for a merged block that runs one program over their combined state.
+    /// Asks both chains for a merged block that runs one program over their combined state, or
+    /// asks one chain to run a program that needs no other.
     Request {
         /// Steps, in order.
         ops: Vec<Op> = (RangeCfg::from(1..=MAX_OPS), ()),
         /// Makes otherwise equal requests distinct.
         nonce: u64 = (),
-        /// Signatures of every account the program touches, in account order.
+        /// Signatures of every user whose balance the program touches, in the order of their keys.
         signatures: Vec<Signature> = (RangeCfg::from(..=2 * MAX_OPS), ()),
     }
 );
@@ -199,8 +331,8 @@ record!(
     Join {
         /// The request.
         request: Request = (),
-        /// This chain's accounts and their balances at the lock, in account order.
-        locked: Vec<(PublicKey, u64)> = (RangeCfg::from(1..=2 * MAX_OPS), ((), ())),
+        /// What the program touches on this chain and its values at the lock, in order.
+        locked: Vec<(Slot, u64)> = (RangeCfg::from(1..=MAX_SLOTS), ((), ())),
     }
 );
 
@@ -217,6 +349,8 @@ record!(
         lane_height: u64 = (),
         /// Payments.
         transfers: Vec<Transfer> = (RangeCfg::from(..=MAX_ITEMS), ()),
+        /// Programs that only concern this chain. They run right away.
+        calls: Vec<Request> = (RangeCfg::from(..=MAX_ITEMS), ()),
         /// New commitments to merges.
         joins: Vec<Join> = (RangeCfg::from(..=MAX_ITEMS), ()),
         /// Commits to all accounts after this block, in every so many blocks.
@@ -329,7 +463,7 @@ impl Transfer {
 }
 
 impl Request {
-    /// Signs a request with the key of every account it touches.
+    /// Signs a request with the keys of everyone who has to agree.
     ///
     /// # Panics
     ///
@@ -338,7 +472,7 @@ impl Request {
         let mut request = Self { ops, nonce, signatures: Vec::new() };
         let terms = request.terms();
         for owner in request.owners() {
-            let key = keys.iter().find(|k| k.public_key() == owner).expect("a key per account");
+            let key = keys.iter().find(|k| k.public_key() == owner).expect("a key per user");
             request.signatures.push(key.sign(NAMESPACE, &terms));
         }
         request
@@ -353,58 +487,59 @@ impl Request {
         Sha256::hash(&[&self.terms()])
     }
 
-    /// Accounts the program can touch, in order. Nothing else is locked.
-    pub fn footprint(&self) -> Vec<(Asset, PublicKey)> {
-        let mut accounts = Vec::new();
-        for op in &self.ops {
-            match op {
-                Op::Move { asset, from, to, .. } => {
-                    accounts.push((*asset, from.clone()));
-                    accounts.push((*asset, to.clone()));
-                }
-                Op::Require { asset, account, .. } => accounts.push((*asset, account.clone())),
-            }
-        }
-        accounts.sort();
-        accounts.dedup();
-        accounts
+    /// The slots the program can touch, in order. Nothing else is locked.
+    pub fn footprint(&self) -> Vec<(Asset, Slot)> {
+        let mut slots: Vec<_> = self.ops.iter().flat_map(Op::touches).collect();
+        slots.sort();
+        slots.dedup();
+        slots
     }
 
-    fn owners(&self) -> Vec<PublicKey> {
-        let mut owners: Vec<_> = self.footprint().into_iter().map(|(_, owner)| owner).collect();
+    /// Everyone who has to agree: those whose balances the program touches, and the oracle if it
+    /// sets a price. In the order of their keys.
+    pub fn owners(&self) -> Vec<PublicKey> {
+        let footprint = self.footprint();
+        let users = footprint.iter().filter_map(|(_, slot)| slot.owner());
+        let mut owners: Vec<_> = users.chain(self.oracles()).cloned().collect();
         owners.sort();
         owners.dedup();
         owners
     }
 
-    /// Whether the program touches both chains and every owner agreed to have their accounts
-    /// locked and changed.
-    pub fn verify(&self) -> bool {
-        let footprint = self.footprint();
+    fn signed(&self) -> bool {
         let (owners, terms) = (self.owners(), self.terms());
-        [Asset::A, Asset::B].iter().all(|x| footprint.iter().any(|(asset, _)| asset == x))
-            && owners.len() == self.signatures.len()
+        owners.len() == self.signatures.len()
             && owners.iter().zip(&self.signatures).all(|(o, s)| o.verify(NAMESPACE, &terms, s))
     }
 
-    /// Runs the program. Returns the new balances, or `None` if any step fails.
-    pub fn execute(&self, mut view: View) -> Option<View> {
-        for op in &self.ops {
-            match op {
-                Op::Move { asset, from, to, amount } => {
-                    let payer = view.get_mut(&(*asset, from.clone()))?;
-                    *payer = payer.checked_sub(*amount)?;
-                    let payee = view.get_mut(&(*asset, to.clone()))?;
-                    *payee = payee.checked_add(*amount)?;
-                }
-                Op::Require { asset, account, at_least } => {
-                    if view.get(&(*asset, account.clone()))? < at_least {
-                        return None;
-                    }
-                }
-            }
-        }
-        Some(view)
+    /// The oracles that the program names.
+    pub(crate) fn oracles(&self) -> impl Iterator<Item = &PublicKey> {
+        self.ops.iter().filter_map(|op| match op {
+            Op::SetPrice { oracle, .. } => Some(oracle),
+            _ => None,
+        })
+    }
+
+    /// The chain that can run the program by itself, if there is one.
+    pub fn local(&self) -> Option<Asset> {
+        let footprint = self.footprint();
+        let (chain, _) = footprint.first()?;
+        footprint.iter().all(|(other, _)| other == chain).then_some(*chain)
+    }
+
+    /// Whether the program touches both chains and everyone who has to agree signed it.
+    pub fn verify(&self) -> bool {
+        self.local().is_none() && self.oracles().next().is_none() && self.signed()
+    }
+
+    /// Whether the program only touches this chain and everyone who has to agree signed it.
+    pub fn verify_local(&self, chain: Asset) -> bool {
+        self.local() == Some(chain) && self.signed()
+    }
+
+    /// Runs the program. Returns the new values, or `None` if any step fails.
+    pub fn execute(&self, view: View) -> Option<View> {
+        market::execute(&self.ops, view)
     }
 }
 
@@ -418,7 +553,7 @@ impl Header {
 impl Block {
     /// The block without its transactions.
     pub fn header(&self) -> Header {
-        let body = (self.transfers.clone(), self.joins.clone()).encode();
+        let body = (self.transfers.clone(), self.calls.clone(), self.joins.clone()).encode();
         Header {
             chain: self.chain,
             parent: self.parent,

@@ -43,6 +43,7 @@ fn main() {
         // Carol owns nothing. She borrows 100 A, sells it for 110 B, and repays with 105 B.
         // Neither chain could accept its half alone.
         let step = |asset, from: &PrivateKey, to: &PrivateKey, amount| Op::Move {
+            chain: asset,
             asset,
             from: id(from),
             to: id(to),

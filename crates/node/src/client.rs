@@ -1,10 +1,13 @@
 //! Signs transactions and talks to validators over their HTTP API.
 use crate::{
     config::{self, Network},
-    run::{Account, ChainStatus, Status},
+    run::{Account, ChainStatus, Market, Status},
 };
 use anyhow::{Context as _, Result, bail, ensure};
-use chimera_merge::tx::{Asset, Op, Request, Transfer};
+use chimera_merge::{
+    market::PRICE_SCALE,
+    tx::{Asset, Op, Request, Transfer},
+};
 use commonware_codec::Encode;
 use commonware_cryptography::{
     Signer as _,
@@ -17,6 +20,9 @@ use std::{
     str::FromStr,
     time::{Duration, Instant},
 };
+
+/// How long to wait for a program that runs on one chain. If it fails, nobody reports that.
+const LOCAL_LIMIT: Duration = Duration::from_secs(20);
 
 /// An asset on the command line.
 #[derive(Clone, Copy, Debug)]
@@ -125,68 +131,131 @@ impl Client {
         self.post(asset, "/transfer", &transfer)
     }
 
-    fn op(&self, text: &str) -> Result<(Op, Vec<String>)> {
+    fn op(&self, text: &str) -> Result<Op> {
         let words: Vec<&str> = text.split_whitespace().collect();
         let asset = |word: &str| word.parse::<AssetArg>().map(|a| a.0).map_err(anyhow::Error::msg);
-        match words[..] {
-            ["move", a, amount, from, to] => {
-                let (payer, payee) = (self.public(from)?, self.public(to)?);
-                let amount = amount.parse()?;
-                let op = Op::Move { asset: asset(a)?, from: payer, to: payee, amount };
-                Ok((op, vec![from.into(), to.into()]))
+        // "B" is asset B on its own chain, and "B@A" is asset B on chain A.
+        let place = |word: &str| match word.split_once('@') {
+            Some((what, chain)) => Ok::<_, anyhow::Error>((asset(what)?, asset(chain)?)),
+            None => Ok((asset(word)?, asset(word)?)),
+        };
+        Ok(match words[..] {
+            ["move", what, amount, from, to] => {
+                let ((asset, chain), from, to) =
+                    (place(what)?, self.public(from)?, self.public(to)?);
+                Op::Move { chain, asset, from, to, amount: amount.parse()? }
             }
-            ["require", a, at_least, user] => {
-                let at_least = at_least.parse()?;
-                let op = Op::Require { asset: asset(a)?, account: self.public(user)?, at_least };
-                Ok((op, vec![user.into()]))
+            ["require", what, at_least, user] => {
+                let ((asset, chain), account) = (place(what)?, self.public(user)?);
+                Op::Require { chain, asset, account, at_least: at_least.parse()? }
+            }
+            ["cross", what, amount, "to", to, user] => {
+                let (from, payee) = (self.public(user)?, self.public(user)?);
+                Op::Cross {
+                    asset: asset(what)?,
+                    to: asset(to)?,
+                    from,
+                    payee,
+                    amount: amount.parse()?,
+                }
+            }
+            ["swap", what, amount, "for", at_least, user] => {
+                let ((pays, chain), account) = (place(what)?, self.public(user)?);
+                let (amount, at_least) = (amount.parse()?, at_least.parse()?);
+                Op::Swap { chain, account, pays, amount, at_least }
+            }
+            ["flash", chain, amount, user] => {
+                let account = self.public(user)?;
+                Op::Flash { chain: asset(chain)?, account, amount: amount.parse()? }
+            }
+            ["borrow", chain, amount, "for", collateral, user] => {
+                let (amount, collateral) = (amount.parse()?, collateral.parse()?);
+                Op::Borrow { chain: asset(chain)?, account: self.public(user)?, amount, collateral }
+            }
+            ["repay", chain, amount, "for", collateral, user] => {
+                let (amount, collateral) = (amount.parse()?, collateral.parse()?);
+                Op::Repay { chain: asset(chain)?, account: self.public(user)?, amount, collateral }
+            }
+            ["liquidate", chain, repay, "for", seize, borrower, user] => {
+                let (borrower, account) = (self.public(borrower)?, self.public(user)?);
+                let (repay, seize) = (repay.parse()?, seize.parse()?);
+                Op::Liquidate { chain: asset(chain)?, borrower, account, repay, seize }
+            }
+            ["price", chain, price, user] => {
+                let price: f64 = price.parse()?;
+                ensure!((0.0..=1e9).contains(&price), "the price is out of range");
+                let price = (price * PRICE_SCALE as f64).round() as u64;
+                Op::SetPrice { chain: asset(chain)?, oracle: self.public(user)?, price }
             }
             _ => bail!("cannot parse step {text:?}"),
-        }
+        })
     }
 
-    /// Requests a merged block from both chains. Returns the request's id.
-    pub fn merge<T: AsRef<str>>(&self, ops: &[T]) -> Result<String> {
-        let mut steps = Vec::new();
-        let mut signers = Vec::new();
-        for text in ops {
-            let (op, users) = self.op(text.as_ref())?;
-            steps.push(op);
-            for user in users {
-                signers.push(self.key(&user)?);
-            }
+    /// Requests a merged block from both chains, or asks one chain to run a program that does not
+    /// need the other.
+    pub fn merge<T: AsRef<str>>(&self, ops: &[T]) -> Result<Request> {
+        let steps = ops.iter().map(|text| self.op(text.as_ref())).collect::<Result<_>>()?;
+        // Signs only for those who have to agree.
+        let request =
+            Request::sign(steps, rand::random(), &self.users.values().collect::<Vec<_>>());
+        if let Some(chain) = request.local() {
+            self.post(chain, "/merge", &request)?;
+            return Ok(request);
         }
-        let request = Request::sign(steps, rand::random(), &signers);
-        ensure!(request.verify(), "the program must touch both chains");
+        ensure!(request.verify(), "only a single chain's program can set a price");
         // Either chain may be down. The other one then aborts the merge.
         let results = [Asset::A, Asset::B].map(|chain| self.post(chain, "/merge", &request));
         if results.iter().all(Result::is_err) {
             results.into_iter().collect::<Result<Vec<_>>>()?;
         }
-        Ok(hex(&request.id()))
+        Ok(request)
     }
 
-    /// Waits until every reachable validator applied a merge, and describes the result.
-    pub fn outcome(&self, request: &str, limit: Duration) -> Result<String> {
+    /// Whether a validator says that one of its chains joined or ran a request.
+    fn done(&self, index: usize, id: &str) -> Result<bool> {
+        let url = format!("http://{}/done/{id}", self.network.validators[index].api);
+        Ok(self.agent.get(url).call()?.body_mut().read_json()?)
+    }
+
+    /// Waits until every reachable validator applied a request, and describes the result.
+    pub fn outcome(&self, request: &Request, limit: Duration) -> Result<String> {
+        let id = hex(&request.id());
+        if let Some(chain) = request.local() {
+            // Validators drop programs that fail, and do not record them.
+            let members: Vec<usize> = (0..self.network.validators.len())
+                .filter(|i| self.network.validators[*i].chains.contains(name(chain)))
+                .collect();
+            let ran = wait(limit.min(LOCAL_LIMIT), || {
+                let answers: Vec<_> =
+                    members.iter().filter_map(|i| self.done(*i, &id).ok()).collect();
+                !answers.is_empty() && answers.iter().all(|done| *done)
+            });
+            return Ok(match ran {
+                Ok(()) => format!("The program took effect on chain {}.", name(chain)),
+                Err(_) => "The program did not run. A step probably failed.".into(),
+            });
+        }
         let mut results = Vec::new();
         wait(limit, || {
             let views = [self.views(Asset::A), self.views(Asset::B)].concat();
-            results = views.iter().map(|v| v.merges.get(request).copied()).collect();
+            results = views.iter().map(|v| v.merges.get(&id).copied()).collect();
             !results.is_empty() && results.iter().all(Option::is_some)
         })
-        .with_context(|| format!("merge {request} is not settled everywhere: {results:?}"))?;
+        .with_context(|| format!("merge {id} is not settled everywhere: {results:?}"))?;
         let executed = results.iter().filter(|r| **r == Some(true)).count();
         match executed {
             0 => Ok("The merge had no effect: a step failed or it was aborted.".into()),
             n if n == results.len() => Ok("The merge took effect on both chains.".into()),
-            _ => bail!("validators disagree about merge {request}: {results:?}"),
+            _ => bail!("validators disagree about merge {id}: {results:?}"),
         }
     }
 
-    /// Prints every validator's view.
-    pub fn print_status(&self) -> Result<()> {
+    /// Prints one validator's view, or everyone's.
+    pub fn print_status(&self, only: Option<usize>) -> Result<()> {
         let names: BTreeMap<String, &String> =
             self.users.iter().map(|(user, key)| (hex(&key.public_key().encode()), user)).collect();
-        for index in 0..self.network.validators.len() {
+        let all = 0..self.network.validators.len();
+        for index in all.filter(|index| only.is_none_or(|one| one == *index)) {
             let Ok(status) = self.status(index) else {
                 println!("validator {index}: not reachable");
                 continue;
@@ -200,12 +269,28 @@ impl Client {
                     .map(|(key, account)| {
                         let user = names.get(key).map_or(&key[..8], |user| user.as_str());
                         let locked = if account.locked { " (locked)" } else { "" };
-                        format!("{user} {}{locked}", account.balance)
+                        let mut text = format!("{user} {}", account.balance);
+                        let partner = if chain == "A" { "B" } else { "A" };
+                        for (amount, what) in [
+                            (account.bridged, partner),
+                            (account.collateral, "pledged"),
+                            (account.debt, "owed"),
+                        ] {
+                            if amount > 0 {
+                                text += &format!(" + {amount} {what}");
+                            }
+                        }
+                        text + locked
                     })
                     .collect();
                 let (height, merged) = (view.height, view.merged_height);
                 println!("  chain {chain}: height {height}, merged blocks {merged}");
                 println!("    {}", accounts.join(", "));
+                let Market { reserves: [a, b], cash, price, abroad } = view.market;
+                let price = price as f64 / PRICE_SCALE as f64;
+                println!(
+                    "    pool {a} A and {b} B, lends {cash} at price {price}, {abroad} abroad"
+                );
             }
         }
         Ok(())

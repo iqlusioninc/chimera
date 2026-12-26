@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use chimera_merge::tx::Asset;
+use commonware_formatting::hex;
 use std::{
     fs::OpenOptions,
     path::{Path, PathBuf},
@@ -67,8 +68,20 @@ impl Drop for Processes {
     }
 }
 
-/// Runs the scenario in `dir`.
+/// What a demo does with its network.
+type Scenario = fn(&Path, &mut Processes) -> Result<()>;
+
+/// Merges, kills validators, and recovers.
 pub fn demo(dir: Option<PathBuf>, port: u16) -> Result<()> {
+    play(dir, port, scenario)
+}
+
+/// Liquidates a loan on chain A with the swap pool on chain B.
+pub fn liquidation(dir: Option<PathBuf>, port: u16) -> Result<()> {
+    play(dir, port, liquidate)
+}
+
+fn play(dir: Option<PathBuf>, port: u16, scenario: Scenario) -> Result<()> {
     let dir = dir.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("chimera-demo-{}", std::process::id()))
     });
@@ -128,7 +141,7 @@ fn scenario(dir: &Path, processes: &mut Processes) -> Result<()> {
         .context("a bystander was held up")?;
     say("chain A locked the merge's accounts, and other payments still go through");
     let released = || {
-        client.views(Asset::A).iter().all(|v| v.merges.get(&request) == Some(&false))
+        client.views(Asset::A).iter().all(|v| v.merges.get(&hex(&request.id())) == Some(&false))
             && client.account(Asset::A, "pool").is_ok_and(|a| !a.locked)
     };
     wait(LIMIT, released).context("chain A did not abort")?;
@@ -158,7 +171,7 @@ fn scenario(dir: &Path, processes: &mut Processes) -> Result<()> {
     ensure!(client.account(Asset::B, "carol")?.balance == 10, "balances survived the crash");
     show(&client, "at the end")?;
     for asset in [Asset::A, Asset::B] {
-        let supply = if asset == Asset::A { 1050 } else { 1000 };
+        let supply = if asset == Asset::A { 1150 } else { 1000 };
         for view in client.views(asset) {
             let total: u64 = view.accounts.values().map(|a| a.balance).sum();
             ensure!(total == supply, "asset {asset:?} was created or destroyed");
@@ -171,9 +184,78 @@ fn scenario(dir: &Path, processes: &mut Processes) -> Result<()> {
 
 fn show(client: &Client, label: &str) -> Result<()> {
     println!("         balances {label}:");
-    for user in client.users.keys() {
+    for user in ["pool", "maker", "carol", "dave"] {
         let [a, b] = [Asset::A, Asset::B].map(|asset| client.account(asset, user));
         println!("           {user:5}  A {:4}  B {:4}", a?.balance, b?.balance);
     }
     Ok(())
+}
+
+fn liquidate(dir: &Path, processes: &mut Processes) -> Result<()> {
+    let start = Instant::now();
+    let say = |text: &str| println!("[{:5.1}s] {text}", start.elapsed().as_secs_f64());
+    for i in 0..8 {
+        processes.start(i)?;
+    }
+    let client = Client::open(dir)?;
+    let ready = || {
+        let statuses = client.statuses();
+        statuses.len() == 8 && statuses.iter().all(|(_, s)| s.chains.values().all(|c| c.height > 2))
+    };
+    wait(LIMIT, ready).context("the chains did not start")?;
+    say("chain A has a lending market, and chain B a swap pool with 100000 A and 84400 B");
+    let supply = supplies(&client)?;
+
+    let run = |steps: &[&str]| -> Result<bool> {
+        steps.iter().for_each(|step| println!("           {step}"));
+        let result = client.outcome(&client.merge(steps)?, LIMIT)?;
+        say(&result);
+        Ok(result.contains("took effect"))
+    };
+    say("the borrower pledges 100 A, worth 110 B, and takes a loan");
+    ensure!(run(&["borrow A 80 for 100 borrower"])?, "the loan must work");
+
+    let liquidation = [
+        "flash A 80 searcher",
+        "liquidate A 80 for 100 borrower searcher",
+        "cross A 100 to B searcher",
+        "swap A@B 100 for 84 searcher",
+        "cross B 84 to A searcher",
+        "require B@A 83 searcher",
+    ];
+    say("a searcher who owns nothing asks for a merged block, but the loan is healthy");
+    ensure!(!run(&liquidation)?, "a healthy loan was liquidated");
+    say("the oracle lowers the price, so the collateral is worth only 84 B");
+    ensure!(run(&["price A 0.84 oracle"])?, "the price must change");
+    say("the searcher tries again");
+    ensure!(run(&liquidation)?, "the liquidation must work");
+
+    let (borrower, searcher) =
+        (client.account(Asset::A, "borrower")?, client.account(Asset::A, "searcher")?);
+    ensure!((borrower.debt, borrower.collateral) == (0, 0), "the loan is closed");
+    ensure!((searcher.balance, searcher.bridged) == (0, 4), "the searcher's profit is 4 B");
+    ensure!(supplies(&client)? == supply, "assets were created or destroyed");
+    client.print_status(Some(1))?;
+    processes.check()?;
+    say("the loan is repaid and the searcher keeps 4 B. Stopping the validators");
+    Ok(())
+}
+
+/// How much of assets A and B exists. Fails if the chains disagree about what crossed over.
+fn supplies(client: &Client) -> Result<[u64; 2]> {
+    let view = |asset| {
+        let views = client.views(asset);
+        views.into_iter().max_by_key(|v| v.height).context("no validator answered")
+    };
+    let views = [view(Asset::A)?, view(Asset::B)?];
+    let mut supply = [0; 2];
+    for home in 0..2 {
+        let (own, partner) = (&views[home], &views[1 - home]);
+        let there: u64 = partner.accounts.values().map(|a| a.bridged).sum();
+        let abroad = there + partner.market.reserves[home] + partner.market.cash;
+        ensure!(abroad == own.market.abroad, "the chains disagree about what crossed over");
+        let here: u64 = own.accounts.values().map(|a| a.balance + a.collateral).sum();
+        supply[home] = here + own.market.reserves[home] + abroad;
+    }
+    Ok(supply)
 }
