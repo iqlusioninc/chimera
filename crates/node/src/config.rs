@@ -63,6 +63,9 @@ pub struct Network {
     pub merge_timeout_ms: u64,
     /// Wait for the partner before aborting a merge.
     pub patience_ms: u64,
+    /// Base chain blocks from one state commitment to the next. Validators that miss more than
+    /// twice as many skip them with a state sync.
+    pub checkpoint_blocks: u64,
 }
 
 pub fn parse<T: DecodeExt<()>>(text: &str) -> Result<T> {
@@ -104,6 +107,7 @@ impl Network {
         }
         ensure!(self.block_time_ms <= 500, "block_time_ms must be at most 500");
         ensure!(self.merge_timeout_ms > 0, "merge_timeout_ms must be positive");
+        ensure!(self.checkpoint_blocks > 0, "checkpoint_blocks must be positive");
         Ok(Setup {
             validators,
             graph,
@@ -111,6 +115,7 @@ impl Network {
             block_time: Duration::from_millis(self.block_time_ms),
             merge_timeout: Duration::from_millis(self.merge_timeout_ms),
             patience: Duration::from_millis(self.patience_ms),
+            checkpoint: self.checkpoint_blocks,
         })
     }
 }
@@ -178,6 +183,7 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
         block_time_ms: 200,
         merge_timeout_ms: 500,
         patience_ms: 5000,
+        checkpoint_blocks: 256,
     };
     fs::write(dir.join("network.json"), serde_json::to_vec_pretty(&network)?)?;
     Ok(())

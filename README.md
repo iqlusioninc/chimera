@@ -115,6 +115,8 @@ Any base consensus works if it produces finality certificates that the partner c
   competing or 3000 chained proposals, conflicting messages during restarts, a validator that ran
   ahead alone, an equivocating leader, and simultaneous power loss that discards everything not yet
   durable.
+- **State sync:** a validator that was away or is new, crashes at 24 points of a sync, peers that offer
+  forged or outdated states or send wrong chunks, and blocks that commit to a wrong state.
 - **Application:** forged joins, failing programs, aborts, overlapping requests, and power loss on
   every machine at twelve points around a merge.
 - **Processes:** the demo above, with real sockets, disks and `SIGKILL`.
@@ -177,7 +179,21 @@ its height on. The peer reads the messages from its log, so it does not matter h
 validator was away. It checks them like any others. If a peer does not help within one round
 length, the next one gets its turn.
 
-In the load test above, a validator was offline for 10 seconds:
+If a validator misses more than 512 blocks of a base chain, which takes a few minutes, it syncs the
+state instead:
+
+1. Every 256th block commits to all accounts after it. A certificate for that block or a later one
+   proves them, so nobody has to be trusted.
+2. The validator collects offers and picks the state that most peers have. It downloads chunks from
+   several of them, checking each one.
+3. It records the state on disk, then tells the lane to continue after the merged blocks that the
+   state includes. The lane logs this before it votes again.
+
+A validator that starts for the first time does the same. `checkpoint_blocks` in `network.json` sets
+the interval, and `/status` shows the height of the last sync. A validator that makes no progress
+for five seconds also tries a state sync.
+
+In the load test above, a validator was offline for 10 seconds, too short for a state sync:
 
 | Merges at once | Others | Blocks missed | Caught up after |
 | ---: | --- | ---: | ---: |
@@ -202,10 +218,18 @@ In the load test above, a validator was offline for 10 seconds:
 - Merged blocks run one at a time, and a request locks its accounts until it is settled. While a
   partner is down, that takes several rounds.
 - The leader chooses when to abort, so a faulty leader can abort a merge that would have succeeded.
-- Logs are never pruned, and memory also grows while a partner is down. A faulty validator
+- Logs are never pruned, even after a state sync, and memory also grows while a partner is down. A faulty validator
   can also grow them by sending many valid messages.
-- A returning validator fetches and checks every merged block it missed, because there is no state
-  sync. The longer it was away, the longer that takes.
+- Every validator keeps the whole state in memory and hashes all of it at each checkpoint, which takes
+  about 50 ms for a million accounts. States over 1 GiB cannot be synced. The state includes the ids
+  of all merge requests so far, so it only grows.
+- A state download that takes longer than about two checkpoint intervals starts over, because peers
+  only keep the last two states.
+- A state sync does not bring back what a validator signed. One that lost its data must not return
+  with the same key.
+- After a state sync, a validator does not know the results of the merges it skipped, and cannot
+  send the skipped blocks to others.
+- Only the lane limits floods. The base chains answer every request for blocks or states.
 - Never run a validator from an old backup of its data, or on two machines at once. It could
   contradict its earlier votes, and others would then treat it as faulty.
 - A restarted validator replays its whole history, so restarts get slower as the chains grow.

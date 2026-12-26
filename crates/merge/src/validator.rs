@@ -45,6 +45,9 @@ pub struct Setup {
     pub merge_timeout: Duration,
     /// How long to wait for the partner's join before proposing to abort.
     pub patience: Duration,
+    /// Base chain blocks from one state commitment to the next. Must be positive. Validators that
+    /// miss more than twice as many skip them with a state sync.
+    pub checkpoint: u64,
 }
 
 impl Setup {
@@ -77,6 +80,7 @@ impl Setup {
                 hasher.update(key).update(&balance.to_be_bytes());
             }
         }
+        hasher.update(&self.checkpoint.to_be_bytes());
         hasher.finalize().1
     }
 
@@ -175,6 +179,7 @@ impl Validator {
                 chain,
                 balances: setup.accounts[chain.index()].clone(),
                 block_time: setup.block_time,
+                checkpoint: setup.checkpoint,
                 partition: format!("{name}-{label}-blocks"),
                 page_cache: page_cache.clone(),
                 mailbox_size: MAILBOX,

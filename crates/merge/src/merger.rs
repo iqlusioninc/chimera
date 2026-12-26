@@ -2,11 +2,12 @@
 use crate::tx::{Asset, Claim, Merge, Scheme, View};
 use bytes::Bytes;
 use chimera_lane::{Application, Chain, Decided, Key, Submission};
-use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, RangeCfg};
+use commonware_consensus::simplex::types::Finalization;
 use commonware_cryptography::sha256::Digest;
 use commonware_parallel::Sequential;
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
@@ -28,7 +29,8 @@ pub struct Resolution {
 pub struct History {
     /// Last decided height.
     pub height: u64,
-    tip: Digest,
+    /// Merged blocks by height. Those before a state sync are missing.
+    tips: BTreeMap<u64, Digest>,
     /// Effects by height. A repeated request has no effect and no entry.
     pub resolutions: BTreeMap<u64, Resolution>,
     /// Height that settled each request.
@@ -39,6 +41,11 @@ impl History {
     /// Whether the request was settled at or below `height`.
     pub fn settled(&self, request: &Digest, height: u64) -> bool {
         self.settled.get(request).is_some_and(|h| *h <= height)
+    }
+
+    /// The merged block at this height, or what the first one builds on at height 0.
+    pub(crate) fn tip(&self, height: u64) -> Option<Digest> {
+        self.tips.get(&height).copied()
     }
 }
 
@@ -72,7 +79,7 @@ impl Merger {
     pub fn new(host: Host, verifiers: [Scheme; 2], genesis: Digest) -> Self {
         let history = History {
             height: 0,
-            tip: genesis,
+            tips: BTreeMap::from([(0, genesis)]),
             resolutions: BTreeMap::new(),
             settled: HashMap::new(),
         };
@@ -93,6 +100,16 @@ impl Merger {
     /// Reads the merged blocks decided by `chain` without copying them.
     pub(crate) fn with_history<T>(&self, chain: Chain, read: impl FnOnce(&History) -> T) -> T {
         read(&self.lock().histories[chain.index()])
+    }
+
+    /// Whether a quorum of `chain` signed this certificate.
+    pub(crate) fn certified(
+        &self,
+        chain: Chain,
+        finalization: &Finalization<Scheme, Digest>,
+    ) -> bool {
+        let verifier = self.lock().verifiers[chain.index()].clone();
+        finalization.verify(&mut rand::rng(), &verifier, &Sequential)
     }
 
     /// Whether the partner's validators should currently be connected.
@@ -173,7 +190,7 @@ impl Application for Merger {
 
     fn propose(&mut self, key: &Key) -> Option<Bytes> {
         let inner = self.lock();
-        let history = inner.histories.iter().find(|h| h.tip == key.parent)?;
+        let history = inner.histories.iter().find(|h| h.tip(h.height) == Some(key.parent))?;
         let now = (inner.host.now)();
         let mut abort = None;
         for ((request, asset), (claim, since)) in &inner.claims {
@@ -222,13 +239,27 @@ impl Application for Merger {
         let height = block.key.height;
         let history = &mut inner.histories[block.chain.index()];
         history.height = height;
-        history.tip = block.digest;
+        history.tips.insert(height, block.digest);
         let request = resolution.request;
         if let Entry::Vacant(entry) = history.settled.entry(request) {
             entry.insert(height);
             history.resolutions.insert(height, resolution);
         }
         inner.claims.retain(|(r, _), _| *r != request);
+        inner.update_connection();
+    }
+
+    fn restore(&mut self, chain: Chain, next: &Key, state: Bytes) {
+        let settled = BTreeSet::<Digest>::decode_cfg(state, &(RangeCfg::from(..), ()))
+            .expect("encoded by this validator");
+        let mut inner = self.lock();
+        inner.claims.retain(|(request, _), _| !settled.contains(request));
+        let history = &mut inner.histories[chain.index()];
+        history.height = next.height - 1;
+        history.tips = BTreeMap::from([(history.height, next.parent)]);
+        // The exact height no longer matters to anyone.
+        let old = settled.into_iter().map(|request| (request, 0));
+        history.settled = old.chain(std::mem::take(&mut history.settled)).collect();
         inner.update_connection();
     }
 }
@@ -241,7 +272,7 @@ pub(crate) mod tests {
         tx::{Block, Op, Request},
     };
     use commonware_consensus::{
-        simplex::types::{Finalization, Finalize, Proposal},
+        simplex::types::{Finalize, Proposal},
         types::{Epoch, Round, View as ConsensusView},
     };
     use commonware_cryptography::{Hasher as _, Sha256, Signer as _, ed25519::PrivateKey};
@@ -269,7 +300,7 @@ pub(crate) mod tests {
         Finalization::from_finalizes(&signers[0], non_empty![@votes.iter()], &Sequential).unwrap()
     }
 
-    fn request(nonce: u64) -> Request {
+    pub(crate) fn request(nonce: u64) -> Request {
         let (x, y) = (PrivateKey::from_seed(50), PrivateKey::from_seed(51));
         let step = |asset, from: &PrivateKey, to: &PrivateKey| Op::Move {
             asset,
@@ -288,13 +319,15 @@ pub(crate) mod tests {
         Block {
             chain,
             parent: Sha256::hash(&[b"parent"]),
+            height: 1,
             lane_height: 0,
             transfers: vec![],
             joins: vec![state.join(chain, request).unwrap()],
+            state: None,
         }
     }
 
-    fn claim(chain: Asset, request: &Request) -> Claim {
+    pub(crate) fn claim(chain: Asset, request: &Request) -> Claim {
         let block = block(chain, request);
         let finalization = certify(&block, &schemes(chain)[..3]);
         Claim { request: request.id(), block, headers: vec![], finalization }

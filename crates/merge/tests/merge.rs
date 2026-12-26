@@ -253,3 +253,118 @@ fn an_impossible_payment_does_not_block_a_corrected_one() {
         assert!(world.wait(Chain::A, LIMIT, |s, _| s.balance(&carol) == 5).await);
     });
 }
+
+/// Payments that keep blocks different from each other, and a merge every few seconds.
+async fn busy(context: &Context, world: &World, nonces: std::ops::Range<u64>) {
+    let u = users();
+    let dave = PrivateKey::from_seed(103).public_key();
+    for nonce in nonces {
+        world.request(&arbitrage(110, nonce));
+        for chain in Chain::ALL {
+            let done = |s: &State, _: &History| s.lane_height > nonce && s.locks.is_empty();
+            let up = world.views(chain);
+            assert!(!up.is_empty());
+            for _ in 0..900 {
+                if world.views(chain).iter().any(|(s, h)| done(s, h)) {
+                    break;
+                }
+                context.sleep(Duration::from_millis(100)).await;
+            }
+        }
+        world.transfer(Transfer::sign(&u.pool, Asset::A, &dave, 1, nonce));
+        context.sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// A validator that was away for long continues from a proven state instead of old blocks, as does
+/// one that was never there. Both take part from then on, also after a restart.
+#[test]
+fn validators_that_are_far_behind_sync_the_state() {
+    run(6, |context| async move {
+        let mut world = world(&context).await;
+        world.stop(7).await;
+        busy(&context, &world, 0..1).await;
+        world.stop(5).await;
+        busy(&context, &world, 1..5).await;
+        // Without lane messages, only a state sync can bring validator 5 up to date.
+        world.start_without_lane(5).await;
+        let merged =
+            |height| move |s: &State, h: &History| s.lane_height >= height && h.height >= height;
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, merged(5)).await);
+            assert!(world.synced(5, chain) > 0 && world.synced(2, chain) == 0);
+        }
+        let views = world.views(Chain::A); // Of validators 0 to 6.
+        let known = |i: usize| views[i].1.resolutions.keys().copied().collect::<Vec<_>>();
+        assert!(known(5).iter().all(|height| *height <= 1), "skipped the others");
+        assert_eq!(known(2), [1, 2, 3, 4, 5]);
+        world.stop(5).await;
+        world.start(5).await;
+        // Validator 7 missed nearly everything. With 4 gone, B needs both that synced.
+        world.start(7).await;
+        assert!(world.wait(Chain::B, LIMIT, merged(5)).await);
+        assert!(world.synced(7, Chain::B) > 0);
+        world.stop(4).await;
+        world.stop(3).await;
+        busy(&context, &world, 5..7).await;
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, merged(7)).await, "{chain:?}");
+        }
+        // What they skipped is in their logs, so they come back without it.
+        for i in [5, 7] {
+            world.stop(i).await;
+            world.start(i).await;
+        }
+        busy(&context, &world, 7..8).await;
+        for i in [3, 4] {
+            world.start(i).await;
+        }
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, merged(8)).await, "{chain:?}");
+            let views = world.views(chain);
+            let top = views.iter().map(|(s, _)| s.height).max().unwrap();
+            assert!(world.wait(chain, LIMIT, |s, _| s.height > top).await);
+            let dave = PrivateKey::from_seed(103).public_key();
+            let expected = if chain == Chain::A { 8 } else { 0 };
+            assert!(world.wait(chain, LIMIT, |s, _| s.balance(&dave) == expected).await);
+        }
+        assert_supply(&world);
+    });
+}
+
+/// The process dies at many points of a state sync. Base chain and lane have separate logs, so
+/// one may already have moved on while the other has not.
+#[test]
+fn a_state_sync_survives_crashes() {
+    std::thread::scope(|scope| {
+        for first in 0..6 {
+            scope.spawn(move || (first..24).step_by(6).for_each(crash_during_sync));
+        }
+    });
+}
+
+fn crash_during_sync(seed: u64) {
+    run(seed, |context| async move {
+        let mut world = world(&context).await;
+        world.stop(5).await;
+        busy(&context, &world, 0..4).await;
+        // Usually takes about a second.
+        world.start_without_lane(5).await;
+        context.sleep(Duration::from_millis(300 + 50 * seed)).await;
+        world.stop(5).await;
+        world.start_without_lane(5).await;
+        for chain in Chain::ALL {
+            let caught_up = |s: &State, h: &History| s.lane_height >= 4 && h.height >= 4;
+            assert!(world.wait(chain, LIMIT, caught_up).await, "seed {seed} {chain:?}");
+            assert!(world.synced(5, chain) > 0);
+        }
+        // Two others leave, so both chains need validator 5.
+        world.stop(5).await;
+        world.start(5).await;
+        for i in [3, 4] {
+            world.stop(i).await;
+        }
+        busy(&context, &world, 4..5).await;
+        assert_supply(&world);
+    });
+}

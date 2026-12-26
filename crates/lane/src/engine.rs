@@ -1,8 +1,9 @@
 use crate::{
     node::{Application, Config, Node, Target},
-    wire::{Packet, Signed},
+    wire::{Key, Packet, Record},
 };
 use bytes::Bytes;
+use chimera_hpaxos::Chain;
 use commonware_actor::{
     Feedback,
     mailbox::{self, Policy},
@@ -40,9 +41,12 @@ pub struct EngineConfig {
     pub mailbox_size: NonZeroUsize,
 }
 
-struct Submit(Bytes);
+enum Command {
+    Submit(Bytes),
+    Skip(Chain, Key, Bytes),
+}
 
-impl Policy for Submit {
+impl Policy for Command {
     type Overflow = VecDeque<Self>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
@@ -52,12 +56,17 @@ impl Policy for Submit {
 
 /// Submits items to a running [`Engine`]. The engine stops when every mailbox is dropped.
 #[derive(Clone)]
-pub struct Mailbox(mailbox::Sender<Submit>);
+pub struct Mailbox(mailbox::Sender<Command>);
 
 impl Mailbox {
     /// Queues an item for a future lane block and gossips it to the other validators.
     pub fn submit(&self, item: Bytes) -> Feedback {
-        self.0.enqueue(Submit(item))
+        self.0.enqueue(Command::Submit(item))
+    }
+
+    /// Continues `chain` at `next`, if it is not that far yet. See [`Node::skip`].
+    pub fn skip(&self, chain: Chain, next: Key, state: Bytes) -> Feedback {
+        self.0.enqueue(Command::Skip(chain, next, state))
     }
 }
 
@@ -66,7 +75,7 @@ pub struct Engine<E, A> {
     context: E,
     config: EngineConfig,
     app: A,
-    mailbox: mailbox::Receiver<Submit>,
+    mailbox: mailbox::Receiver<Command>,
 }
 
 impl<E, A> Engine<E, A>
@@ -100,7 +109,7 @@ async fn run<E, A>(
     context: E,
     config: EngineConfig,
     app: A,
-    mut mailbox: mailbox::Receiver<Submit>,
+    mut mailbox: mailbox::Receiver<Command>,
     (mut sender, mut receiver): (impl Sender<Name = PublicKey>, impl Receiver<Name = PublicKey>),
 ) -> Result<(), JournalError>
 where
@@ -108,7 +117,7 @@ where
     A: Application,
 {
     const BUFFER: NonZeroUsize = NonZeroUsize::new(1 << 16).unwrap();
-    let mut journal = variable::Journal::<_, Signed>::init(
+    let mut journal = variable::Journal::<_, Record>::init(
         context.child("journal"),
         variable::Config {
             partition: config.partition,
@@ -142,8 +151,10 @@ where
         }
         for (peer, positions) in output.stored {
             for position in positions {
-                let packet = Packet::Message(journal.read(position).await?);
-                let _ = sender.send(Recipients::One(peer.clone()), packet.encode(), true);
+                if let Record::Message(signed) = journal.read(position).await? {
+                    let packet = Packet::Message(signed).encode();
+                    let _ = sender.send(Recipients::One(peer.clone()), packet, true);
+                }
             }
         }
         for (target, packet) in output.packets {
@@ -156,10 +167,15 @@ where
         }
         select! {
             _ = context.sleep_until(node.next_tick()) => node.tick(context.current()),
-            item = mailbox.recv() => {
-                let Some(Submit(item)) = item else { return Ok(()) };
-                if item.len() > config.max_payload || !node.submit(item, context.current()) {
-                    debug!("submission rejected");
+            command = mailbox.recv() => match command {
+                None => return Ok(()),
+                Some(Command::Submit(item)) => {
+                    if item.len() > config.max_payload || !node.submit(item, context.current()) {
+                        debug!("submission rejected");
+                    }
+                }
+                Some(Command::Skip(chain, next, state)) => {
+                    node.skip(chain, next, state, context.current());
                 }
             },
             packet = receiver.recv() => {

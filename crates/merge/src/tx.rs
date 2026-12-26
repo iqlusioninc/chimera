@@ -81,6 +81,8 @@ macro_rules! record {
     };
 }
 
+pub(crate) use record;
+
 record!(
     /// An ordinary payment within one base chain.
     Transfer {
@@ -209,12 +211,16 @@ record!(
         chain: Asset = (),
         /// Digest of the block below.
         parent: Digest = (),
+        /// Number of blocks up to this one.
+        height: u64 = (),
         /// Merged blocks up to this lane height have been applied.
         lane_height: u64 = (),
         /// Payments.
         transfers: Vec<Transfer> = (RangeCfg::from(..=MAX_ITEMS), ()),
         /// New commitments to merges.
         joins: Vec<Join> = (RangeCfg::from(..=MAX_ITEMS), ()),
+        /// Commits to all accounts after this block, in every so many blocks.
+        state: Option<Digest> = (),
     }
 );
 
@@ -225,10 +231,14 @@ record!(
         chain: Asset = (),
         /// Digest of the block below.
         parent: Digest = (),
+        /// Number of blocks up to this one.
+        height: u64 = (),
         /// Merged blocks up to this lane height have been applied.
         lane_height: u64 = (),
         /// Digest of the transactions.
         body: Digest = (),
+        /// Commits to all accounts after this block, in every so many blocks.
+        state: Option<Digest> = (),
     }
 );
 
@@ -412,8 +422,10 @@ impl Block {
         Header {
             chain: self.chain,
             parent: self.parent,
+            height: self.height,
             lane_height: self.lane_height,
             body: Sha256::hash(&[b"chimera-merge-body", body.as_ref()]),
+            state: self.state,
         }
     }
 

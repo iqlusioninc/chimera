@@ -1,13 +1,18 @@
 //! Accounts of a base chain and how blocks change them.
 use crate::{
     merger::History,
+    sync,
     tx::{Asset, Block, Join, Request, Transfer},
+};
+use bytes::BufMut;
+use commonware_codec::{
+    Buf, EncodeSize, Error, FixedSize as _, RangeCfg, Read, ReadExt as _, Write,
 };
 use commonware_cryptography::{ed25519::PublicKey, sha256::Digest};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Accounts after some block.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
     /// Balances.
     pub balances: BTreeMap<PublicKey, u64>,
@@ -19,6 +24,69 @@ pub struct State {
     pub height: u64,
     joined: BTreeSet<Digest>,
     nonces: BTreeMap<PublicKey, u64>,
+    /// The merged block at `lane_height`.
+    pub(crate) lane_tip: Digest,
+    /// Requests that those merged blocks settled.
+    pub(crate) settled: BTreeSet<Digest>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            balances: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            lane_height: 0,
+            height: 0,
+            joined: BTreeSet::new(),
+            nonces: BTreeMap::new(),
+            lane_tip: Digest::from([0; Digest::SIZE]),
+            settled: BTreeSet::new(),
+        }
+    }
+}
+
+impl Write for State {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.balances.write(buf);
+        self.locks.write(buf);
+        self.lane_height.write(buf);
+        self.height.write(buf);
+        self.joined.write(buf);
+        self.nonces.write(buf);
+        self.lane_tip.write(buf);
+        self.settled.write(buf);
+    }
+}
+
+impl EncodeSize for State {
+    fn encode_size(&self) -> usize {
+        self.balances.encode_size()
+            + self.locks.encode_size()
+            + self.lane_height.encode_size()
+            + self.height.encode_size()
+            + self.joined.encode_size()
+            + self.nonces.encode_size()
+            + self.lane_tip.encode_size()
+            + self.settled.encode_size()
+    }
+}
+
+/// Only for states that a quorum vouched for, so it sets no limits.
+impl Read for State {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        let any = RangeCfg::from(..);
+        Ok(Self {
+            balances: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
+            locks: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
+            lane_height: u64::read(buf)?,
+            height: u64::read(buf)?,
+            joined: BTreeSet::read_cfg(buf, &(any, ()))?,
+            nonces: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
+            lane_tip: Digest::read(buf)?,
+            settled: BTreeSet::read_cfg(buf, &(any, ()))?,
+        })
+    }
 }
 
 impl State {
@@ -81,7 +149,10 @@ impl State {
         if to < self.lane_height || to > history.height {
             return false;
         }
+        let Some(tip) = history.tip(to) else { return false };
+        self.lane_tip = tip;
         for (_, resolution) in history.resolutions.range(self.lane_height + 1..to + 1) {
+            self.settled.insert(resolution.request);
             let Self { balances, locks, .. } = self;
             locks.retain(|account, request| {
                 if *request != resolution.request {
@@ -116,5 +187,10 @@ impl State {
                     && self.join(asset, &join.request).as_ref() == Some(join)
             });
         valid.then_some(self)
+    }
+
+    /// What the block at this height has to say about the state after it.
+    pub(crate) fn commitment(&self, checkpoint: u64) -> Option<Digest> {
+        self.height.is_multiple_of(checkpoint).then(|| sync::commitment(self))
     }
 }

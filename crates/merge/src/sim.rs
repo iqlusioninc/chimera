@@ -78,6 +78,7 @@ impl World {
                 block_time: Duration::from_millis(100),
                 merge_timeout: Duration::from_millis(500),
                 patience: Duration::from_secs(10),
+                checkpoint: 16,
             },
             oracle,
             validators: (0..VALIDATORS).map(|_| None).collect(),
@@ -87,13 +88,24 @@ impl World {
     }
 
     async fn channel(&self, i: usize, channel: u64) -> (Sender, Receiver) {
-        let quota = Quota::per_second(NZU32!(100_000));
+        // Simplex reserves a queue for this many messages from every peer, so keep it small.
+        let quota = Quota::per_second(NZU32!(1_000));
         let control = self.oracle.control(self.keys[i].public_key());
         control.register(channel, quota).await.expect("network is running")
     }
 
     /// Starts or restarts a validator.
     pub async fn start(&mut self, i: usize) {
+        self.start_with(i, 0).await;
+    }
+
+    /// Starts a validator that cannot exchange lane messages with the others, only base chain
+    /// blocks and states.
+    pub async fn start_without_lane(&mut self, i: usize) {
+        self.start_with(i, CHANNELS).await;
+    }
+
+    async fn start_with(&mut self, i: usize, lane: u64) {
         self.starts += 1;
         let context = self
             .context
@@ -102,6 +114,7 @@ impl World {
             .with_attribute("run", self.starts);
         let mut network = Vec::new();
         for channel in 0..CHANNELS {
+            let channel = if channel == 0 { lane } else { channel };
             network.push(self.channel(i, channel).await);
         }
         self.validators[i] = Some(Validator::start(
@@ -163,6 +176,12 @@ impl World {
                 Some((v.bases[chain.index()].as_ref()?.finalized(), v.merger.history(chain)))
             })
             .collect()
+    }
+
+    /// Height from which validator `i` synced the state of `chain`, or zero.
+    pub fn synced(&self, i: usize, chain: Chain) -> u64 {
+        let validator = self.validators[i].as_ref().expect("running");
+        validator.bases[chain.index()].as_ref().expect("a member").synced()
     }
 
     /// Waits until every running member of `chain` satisfies `check`. Returns whether it did
