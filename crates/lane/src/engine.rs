@@ -35,6 +35,8 @@ pub struct EngineConfig {
     pub max_payload: usize,
     /// Storage partition of the write-ahead log. Unique per lane and validator.
     pub partition: String,
+    /// Entries per file of the log. Old entries are removed in whole files.
+    pub section: NonZeroU64,
     /// Page cache for the log.
     pub page_cache: CacheRef,
     /// Local submissions that may queue before spilling over.
@@ -64,7 +66,8 @@ impl Mailbox {
         self.0.enqueue(Command::Submit(item))
     }
 
-    /// Continues `chain` at `next`, if it is not that far yet. See [`Node::skip`].
+    /// Drops what `chain` needs no more, and continues it at `next` if it is not that far yet.
+    /// See [`Node::skip`].
     pub fn skip(&self, chain: Chain, next: Key, state: Bytes) -> Feedback {
         self.0.enqueue(Command::Skip(chain, next, state))
     }
@@ -121,7 +124,7 @@ where
         context.child("journal"),
         variable::Config {
             partition: config.partition,
-            items_per_section: const { NonZeroU64::new(4096).unwrap() },
+            items_per_section: config.section,
             compression: None,
             codec_config: config.max_payload,
             page_cache: config.page_cache,
@@ -130,15 +133,16 @@ where
         },
     )
     .await?;
+    let first = journal.bounds().start;
     let mut log = Vec::new();
     {
-        let stream = journal.replay(0..journal.size(), BUFFER, ReadOptions::default()).await?;
+        let stream = journal.replay(journal.bounds(), BUFFER, ReadOptions::default()).await?;
         pin_mut!(stream);
         while let Some(batch) = stream.next().await {
             log.extend(batch?.items);
         }
     }
-    let mut node = Node::new(config.lane, app, log, context.current());
+    let mut node = Node::new(config.lane, app, first, log, context.current());
     node.tick(context.current());
 
     loop {
@@ -164,6 +168,9 @@ where
             };
             // Lost packets are recovered by the summaries sent every round.
             let _ = sender.send(recipients, packet.encode(), true);
+        }
+        if let Some(position) = output.prune {
+            (journal, _) = journal.prune(position).await?;
         }
         select! {
             _ = context.sleep_until(node.next_tick()) => node.tick(context.current()),

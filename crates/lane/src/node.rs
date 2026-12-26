@@ -47,11 +47,12 @@ pub trait Application: Send + 'static {
     fn pending(&self) -> Vec<Bytes>;
 
     /// Applies a chain's next block. Called in height order for each chain this validator
-    /// belongs to, and again from height 1 after a restart.
+    /// belongs to, and again after a restart, for the blocks that are still in the log.
     fn decided(&mut self, block: Decided);
 
     /// Replaces everything it knows about `chain` with `state`, which includes the effect of all
-    /// blocks below `next`. Follows a call to [`Node::skip`], and again after a restart.
+    /// blocks below `next`. Follows a call to [`Node::skip`] if the chain was not that far, and
+    /// comes before any block after a restart.
     fn restore(&mut self, chain: Chain, next: &Key, state: Bytes);
 }
 
@@ -103,7 +104,7 @@ pub struct Config {
     /// interval.
     pub max_timeout: Duration,
     /// Finished heights kept in memory for peers that miss a few messages. Older ones are read
-    /// from the log.
+    /// from the log, which keeps at least this many as well.
     pub retention: u64,
 }
 
@@ -127,6 +128,8 @@ pub struct Output {
     pub stored: Vec<(PublicKey, Vec<u64>)>,
     /// Then send these.
     pub packets: Vec<(Target, Packet)>,
+    /// Then remove everything before this position from the log.
+    pub prune: Option<u64>,
 }
 
 struct Instance {
@@ -227,6 +230,8 @@ pub struct Node<A> {
     /// Whom it asked last.
     asked: usize,
     index: Index,
+    /// Where each chain starts after a restart, and the position of the record that says so.
+    floors: [Option<(u64, u64)>; 2],
     heartbeat: SystemTime,
     /// Time of the last call that passed one.
     now: SystemTime,
@@ -234,17 +239,18 @@ pub struct Node<A> {
 }
 
 impl<A: Application> Node<A> {
-    /// Rebuilds a node from its log, which is empty on first start.
+    /// Rebuilds a node from its log, which is empty on first start. `first` is the position of
+    /// the first record in `log`. It is above zero once old records have been removed.
     ///
     /// # Panics
     ///
     /// If the signer is not a validator, or the log is not from this node.
-    pub fn new(config: Config, app: A, log: Vec<Record>, now: SystemTime) -> Self {
+    pub fn new(config: Config, app: A, first: u64, log: Vec<Record>, now: SystemTime) -> Self {
         let public = config.signer.public_key();
         let me = config.validators.iter().position(|v| *v == public).expect("not a validator");
         assert!(config.graph.is_acceptor(me), "validator belongs to neither chain");
-        let first = Key { height: 1, parent: config.genesis };
-        let cursors = Chain::ALL.map(|c| config.graph.is_member(c, me).then_some(first));
+        let start = Key { height: 1, parent: config.genesis };
+        let cursors = Chain::ALL.map(|c| config.graph.is_member(c, me).then_some(start));
         let peer = |_| Peer {
             heights: [0; 2],
             ignored: false,
@@ -262,24 +268,41 @@ impl<A: Application> Node<A> {
             peers,
             fetch: None,
             asked: me,
-            index: Index::default(),
+            index: Index::new(first),
+            floors: [None; 2],
             heartbeat: now,
             now,
             output: Output::default(),
         };
-        node.open(first);
+        node.open(start);
+        let mut skips = [None, None];
+        let mut messages = Vec::new();
+        for record in log {
+            let position = node.index.append(&record);
+            match record {
+                Record::Message(signed) => messages.push(signed),
+                Record::Skip { chain, next, state } => {
+                    skips[chain.index()] = Some((position, next, state));
+                }
+            }
+        }
+        // Each chain starts where its last skip says, since what comes before may be gone.
+        for (chain, skip) in Chain::ALL.into_iter().zip(skips) {
+            if let Some((position, next, state)) = skip {
+                node.floors[chain.index()] = Some((next.height, position));
+                node.jump(chain, next, state);
+            }
+        }
+        // One chain may have taken part in instances that the other has yet to reach. The skip
+        // passes over them, but the votes there must not be forgotten.
+        let low = node.active().iter().map(|key| key.height).min().expect("in a chain");
+        for signed in messages.iter().filter(|signed| signed.key.height >= low) {
+            node.open(signed.key);
+        }
         // A crash can cut off the message for whose sake a conflicting one was taken in. Then
         // nothing relied on it yet, so set it aside until something does.
         let mut aside: BTreeMap<Key, Area> = BTreeMap::new();
-        for record in log {
-            node.index.append(&record);
-            let signed = match record {
-                Record::Message(signed) => signed,
-                Record::Skip { chain, next, state } => {
-                    node.jump(chain, next, state);
-                    continue;
-                }
-            };
+        for signed in messages {
             let key = signed.key;
             // Finished instances may have been dropped again during replay.
             let Some(instance) = node.instances.get_mut(&key) else { continue };
@@ -313,6 +336,7 @@ impl<A: Application> Node<A> {
             node.vote(key, draft);
             node.advance(key);
         }
+        node.prune();
         node
     }
 
@@ -341,25 +365,44 @@ impl<A: Application> Node<A> {
         new
     }
 
-    /// Continues `chain` at `next` without the blocks below. Does nothing if this validator is
-    /// not behind, or not in the chain.
+    /// Makes `next` the block at which `chain` continues after a restart, and removes the blocks
+    /// that no chain needs any more from the log. If this validator is not that far yet, it
+    /// continues there right away. Does nothing if it is not in the chain, or has done this for
+    /// the same or a later block.
     ///
     /// The caller must have proof that the chain decided the block below `next`, and that the
-    /// blocks up to it have the effect `state`. For the skipped blocks this validator never votes
-    /// again, so what it said about them before stays true.
+    /// blocks up to it have the effect `state`. This validator never votes again on blocks that
+    /// it skipped or removed, so what it said about them before stays true.
     pub fn skip(&mut self, chain: Chain, next: Key, state: Bytes, now: SystemTime) {
-        if self.jump(chain, next, state.clone()) {
-            info!(?chain, height = next.height, "skipped blocks");
-            // It has to be in the log before any vote on what follows. Otherwise a restart would
-            // not find the instances of those votes, and forget them.
-            self.record(Record::Skip { chain, next, state });
+        let i = chain.index();
+        if self.cursors[i].is_some() && self.floors[i].map_or(1, |(h, _)| h) < next.height {
+            let jumped = self.jump(chain, next, state.clone());
+            // It has to be in the log before any vote on what follows a jump. Otherwise a restart
+            // would not find the instances of those votes, and forget them.
+            let position = self.record(Record::Skip { chain, next, state });
             self.output.sync = true;
-            self.fetch = None;
-            for key in self.active() {
-                self.announce(key, Target::All, false);
+            self.floors[i] = Some((next.height, position));
+            self.prune();
+            if jumped {
+                info!(?chain, height = next.height, "skipped blocks");
+                self.fetch = None;
+                for key in self.active() {
+                    self.announce(key, Target::All, false);
+                }
             }
         }
         self.tick(now);
+    }
+
+    /// Removes what a restart does not need from the log, except for a few blocks that peers may
+    /// ask for. As long as one of this validator's chains needs a block, all of it stays. So a
+    /// chain that was down for long gets what it missed from its own validators.
+    fn prune(&mut self) {
+        let own = Chain::ALL.map(Chain::index).into_iter().filter(|i| self.cursors[*i].is_some());
+        let floors = own.map(|i| self.floors[i].unwrap_or((1, u64::MAX)));
+        let (low, skip) = floors.fold((u64::MAX, u64::MAX), |a, b| (a.0.min(b.0), a.1.min(b.1)));
+        let message = self.index.prune(low.saturating_sub(self.config.retention));
+        self.output.prune = Some(message.min(skip));
     }
 
     /// Moves a chain ahead, and returns whether it did.
@@ -379,9 +422,10 @@ impl<A: Application> Node<A> {
         true
     }
 
-    fn record(&mut self, record: Record) {
-        self.index.append(&record);
+    fn record(&mut self, record: Record) -> u64 {
+        let position = self.index.append(&record);
         self.output.records.push(record);
+        position
     }
 
     /// Handles a packet from an authenticated peer.

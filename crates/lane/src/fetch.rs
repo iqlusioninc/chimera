@@ -190,18 +190,36 @@ impl Fetch {
 pub(crate) struct Index {
     /// Positions in the log, and the total size of the messages there.
     instances: BTreeMap<Key, (Vec<u64>, usize)>,
+    /// Messages below this height are not kept.
+    low: u64,
     next: u64,
 }
 
 impl Index {
-    /// Notes that a record was appended to the log.
-    pub fn append(&mut self, record: &Record) {
-        if let Record::Message(signed) = record {
+    /// An index of a log whose first record is at `first`.
+    pub fn new(first: u64) -> Self {
+        Self { next: first, ..Self::default() }
+    }
+
+    /// Notes that a record was appended to the log, and returns its position.
+    pub fn append(&mut self, record: &Record) -> u64 {
+        if let Record::Message(signed) = record
+            && signed.key.height >= self.low
+        {
             let (positions, bytes) = self.instances.entry(signed.key).or_default();
             positions.push(self.next);
             *bytes += signed.encode_size();
         }
         self.next += 1;
+        self.next - 1
+    }
+
+    /// Forgets the messages below this height, and returns the position of the first other one.
+    pub fn prune(&mut self, height: u64) -> u64 {
+        self.low = self.low.max(height);
+        self.instances.retain(|key, _| key.height >= self.low);
+        let first = self.instances.values().map(|(positions, _)| positions[0]);
+        first.min().unwrap_or(self.next)
     }
 
     /// Positions of all messages from `height` on, and their size. Stops after the instance that

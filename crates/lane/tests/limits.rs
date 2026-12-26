@@ -62,7 +62,7 @@ fn restart(log: Vec<Record>) -> Node<App> {
         max_timeout: Duration::from_secs(8),
         retention: 10,
     };
-    Node::new(config, App::default(), log, START)
+    Node::new(config, App::default(), 0, log, START)
 }
 
 fn sign(signer: usize, content: Content, refs: &[&Signed]) -> Signed {
@@ -345,7 +345,7 @@ fn votes_after_a_skip_survive_a_restart() {
     assert!(output.sync && output.records == [skip.clone()], "durable before any vote");
     let voted = deliver(&mut first, &low);
     assert_eq!(voted.len(), 2, "the proposal and a vote");
-    // It is no longer behind, or was not in the chain.
+    // It has done this already, or was not in the chain.
     let earlier = Key { height: 4, ..next };
     for (chain, key) in [(Chain::A, next), (Chain::A, earlier), (Chain::B, next)] {
         first.skip(chain, key, state.clone(), START);
@@ -354,6 +354,7 @@ fn votes_after_a_skip_survive_a_restart() {
     }
     let log = [skip].into_iter().chain(voted.into_iter().map(Record::from)).collect();
     let mut again = restart(log);
+    assert_eq!(again.take_output().prune, Some(0), "all of it is needed");
     assert_eq!(again.cursor(Chain::A), Some(next));
     let _ = again.take_output();
     assert_eq!(deliver(&mut again, &high), [], "no second vote in the round");
