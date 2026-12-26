@@ -1,7 +1,7 @@
 //! The lane application: decides what goes into merged blocks and what they do.
 use crate::tx::{Asset, Claim, Merge, Scheme, View};
 use bytes::Bytes;
-use chimera_lane::{Application, Chain, Decided, Key};
+use chimera_lane::{Application, Chain, Decided, Key, Submission};
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_cryptography::sha256::Digest;
 use commonware_parallel::Sequential;
@@ -119,15 +119,15 @@ pub(crate) fn verify_join(claim: &Claim) -> bool {
         let own = footprint.into_iter().filter(|(asset, _)| *asset == chain).map(|(_, a)| a);
         own.eq(join.locked.iter().map(|(account, _)| account.clone()))
     };
-    claim.join().is_some_and(|join| join.request.verify() && accounts(join))
+    claim.join().is_some_and(|join| accounts(join) && join.request.verify())
 }
 
 /// Whether a chain's quorum finalized the join. Depends only on the validator sets.
 fn verify_claim(claim: &Claim, verifiers: &[Scheme; 2]) -> bool {
     let verifier = &verifiers[claim.chain() as usize];
-    verify_join(claim)
-        && claim.tip() == Some(claim.finalization.proposal.payload)
+    claim.tip() == Some(claim.finalization.proposal.payload)
         && claim.finalization.verify(&mut rand::rng(), verifier, &Sequential)
+        && verify_join(claim)
 }
 
 /// Whether a merge is well-formed and `valid` accepts its claims.
@@ -192,20 +192,23 @@ impl Application for Merger {
         abort
     }
 
-    fn submit(&mut self, item: Bytes) -> bool {
-        let Ok(claim) = Claim::decode(item) else { return false };
+    fn submit(&mut self, item: Bytes) -> Submission {
+        // Every peer passes on every claim, and decoding the block inside takes long.
+        let Ok(key) = Claim::peek(&item) else { return Submission::Invalid };
         let mut inner = self.lock();
-        let key = (claim.request, claim.chain());
         if inner.claims.contains_key(&key)
-            || inner.histories.iter().any(|h| h.settled.contains_key(&claim.request))
-            || !verify_claim(&claim, &inner.verifiers)
+            || inner.histories.iter().any(|h| h.settled.contains_key(&key.0))
         {
-            return false;
+            return Submission::Unneeded;
+        }
+        let Ok(claim) = Claim::decode(item) else { return Submission::Invalid };
+        if !verify_claim(&claim, &inner.verifiers) {
+            return Submission::Invalid;
         }
         let now = (inner.host.now)();
         inner.claims.insert(key, (claim, now));
         inner.update_connection();
-        true
+        Submission::New
     }
 
     fn pending(&self) -> Vec<Bytes> {
@@ -305,6 +308,9 @@ pub(crate) mod tests {
         let execute = |a: &Claim, b: &Claim| Merge::Execute { a: a.clone(), b: b.clone() };
         assert!(ok(&execute(&a, &b)));
         assert!(ok(&Merge::Abort(b.clone())));
+        for claim in [&a, &b] {
+            assert_eq!(Claim::peek(&claim.encode()).unwrap(), (claim.request, claim.chain()));
+        }
 
         assert!(!ok(&execute(&b, &a)), "sides swapped");
         assert!(!ok(&execute(&a, &a)), "one chain twice");

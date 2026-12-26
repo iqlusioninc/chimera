@@ -4,6 +4,7 @@ use crate::{
 };
 use bytes::Bytes;
 use chimera_hpaxos::{Acceptor, Ballot, Body, Chain, Draft, Graph, Message};
+use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{
     Signer as _,
     ed25519::{PrivateKey, PublicKey},
@@ -16,12 +17,15 @@ use std::{
 };
 use tracing::{debug, info, warn};
 
-/// Items accepted from each peer per second. Checking one can be expensive.
-const SUBMISSIONS: u32 = 100;
-/// Summaries answered for each peer per second.
+// Limits for each peer per second. The `load` example of `chimera-merge` measures how much correct
+// validators need, and what a peer that uses all of it costs.
+
+/// Items accepted.
+const SUBMISSIONS: u32 = 1000;
+/// Summaries answered.
 const SUMMARIES: u32 = 1000;
-/// Requested messages sent to each peer per second.
-const REPLIES: u32 = 4096;
+/// Bytes sent in answers to requests and summaries.
+const ANSWERS: u32 = 4 << 20;
 
 /// The replicated application above the lane.
 pub trait Application: Send + 'static {
@@ -32,8 +36,8 @@ pub trait Application: Send + 'static {
     /// Builds the next block's payload, or returns `None` when there is nothing to do.
     fn propose(&mut self, key: &Key) -> Option<Bytes>;
 
-    /// Accepts an item for a future block. Returns whether it was new and valid.
-    fn submit(&mut self, item: Bytes) -> bool;
+    /// Accepts an item for a future block.
+    fn submit(&mut self, item: Bytes) -> Submission;
 
     /// Items still waiting for a block. Peers may have missed them, so they are sent again
     /// every round. Return a few at a time.
@@ -42,6 +46,18 @@ pub trait Application: Send + 'static {
     /// Applies a chain's next block. Called in height order for each chain this validator
     /// belongs to, and again from height 1 after a restart.
     fn decided(&mut self, block: Decided);
+}
+
+/// What became of an item for a future block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Submission {
+    /// It is new and valid, and waits for a block.
+    New,
+    /// It is not needed, for example because it is known already.
+    Unneeded,
+    /// No correct validator would pass it on. The peer that did is ignored from now on, so this
+    /// must not depend on what this validator happens to know.
+    Invalid,
 }
 
 /// A block decided by one chain.
@@ -178,11 +194,11 @@ impl Instance {
 
 /// How much a peer may still ask for.
 struct Peer {
-    /// Whether it sent a forged message, which correct validators never pass on.
+    /// Whether it sent something that correct validators never pass on.
     ignored: bool,
     submissions: Allowance,
     summaries: Allowance,
-    replies: Allowance,
+    answers: Allowance,
 }
 
 /// One validator's lane state.
@@ -216,7 +232,7 @@ impl<A: Application> Node<A> {
             ignored: false,
             submissions: Allowance::new(SUBMISSIONS, now),
             summaries: Allowance::new(SUMMARIES, now),
-            replies: Allowance::new(REPLIES, now),
+            answers: Allowance::new(ANSWERS, now),
         };
         let peers = (0..config.validators.len()).map(peer).collect();
         let mut node = Self {
@@ -288,7 +304,7 @@ impl<A: Application> Node<A> {
 
     /// Accepts an item from a local user.
     pub fn submit(&mut self, item: Bytes, now: SystemTime) -> bool {
-        let new = self.app.submit(item.clone());
+        let new = self.app.submit(item.clone()) == Submission::New;
         if new {
             self.broadcast(Packet::Submit(item));
             self.tick(now);
@@ -298,31 +314,45 @@ impl<A: Application> Node<A> {
 
     /// Handles a packet from an authenticated peer.
     pub fn receive(&mut self, from: &PublicKey, packet: Packet, now: SystemTime) {
-        self.now = now;
         let Some(peer) = self.config.validators.iter().position(|v| v == from) else { return };
         let limits = &mut self.peers[peer];
         if limits.ignored {
             return;
         }
+        // From here on, always end with a tick. Otherwise `next_tick` skips what became due.
+        self.now = now;
         match packet {
             Packet::Message(signed) => self.on_message(from, peer, signed),
             Packet::Have(have) => {
-                if limits.summaries.take(now) {
+                if limits.summaries.any(now) && limits.answers.any(now) {
+                    limits.summaries.spend(1);
+                    let before = self.output.packets.len();
                     self.on_have(from, peer, have, now);
+                    let answers = self.output.packets[before..].iter();
+                    let answers = answers.filter(|(target, _)| *target != Target::All);
+                    self.peers[peer].answers.spend(answers.map(|(_, p)| p.encode_size()).sum());
                 }
             }
             Packet::Request(key, ids) => {
                 if let Some(instance) = self.instances.get(&key) {
                     let known = ids.iter().filter_map(|id| instance.signed.get(id));
-                    for signed in known.take_while(|_| limits.replies.take(now)) {
+                    for signed in known {
+                        if !limits.answers.any(now) {
+                            break; // The peer asks again.
+                        }
                         let packet = Packet::Message(signed.clone());
+                        limits.answers.spend(packet.encode_size());
                         self.output.packets.push((Target::One(from.clone()), packet));
                     }
                 }
             }
             Packet::Submit(item) => {
-                if limits.submissions.take(now) {
-                    let _ = self.app.submit(item);
+                if limits.submissions.any(now) {
+                    limits.submissions.spend(1);
+                    if self.app.submit(item) == Submission::Invalid {
+                        warn!(?from, "invalid item, ignoring this peer from now on");
+                        limits.ignored = true;
+                    }
                 }
             }
         }
@@ -353,12 +383,11 @@ impl<A: Application> Node<A> {
             }
         }
         for key in self.active() {
-            let work = !self.app.pending().is_empty();
             let round = self.instances[&key].round;
             let length = self.round_length(round);
             let instance = self.instances.get_mut(&key).expect("open instance");
             let Some(deadline) = instance.deadline else {
-                if work
+                if !self.app.pending().is_empty()
                     || !instance.signed.is_empty()
                     || instance.waiting.iter().any(|area| !area.is_empty())
                 {

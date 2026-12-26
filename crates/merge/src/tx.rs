@@ -1,5 +1,5 @@
 //! Merge requests, base chain blocks, and what goes into a merged block.
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use chimera_lane::Chain;
 use commonware_codec::{Buf, Encode, EncodeSize, Error, RangeCfg, Read, ReadExt, Write};
 use commonware_consensus::simplex::{scheme::ed25519, types::Finalization};
@@ -424,6 +424,12 @@ impl Block {
 }
 
 impl Claim {
+    /// Reads just the request and the chain of an encoded claim, which come first.
+    pub fn peek(encoded: &Bytes) -> Result<(Digest, Asset), Error> {
+        let mut encoded = encoded.clone();
+        Ok((Digest::read(&mut encoded)?, Asset::read(&mut encoded)?))
+    }
+
     /// The chain that joined.
     pub fn chain(&self) -> Asset {
         self.block.chain
