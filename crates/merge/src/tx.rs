@@ -260,6 +260,16 @@ ops! {
         /// See [`PRICE_SCALE`](crate::market::PRICE_SCALE).
         price: u64,
     }
+    /// Pays out fees that a chain collected. Not possible in a merged block, since the partner does
+    /// not know who the treasurer is.
+    Withdraw = 9u8 {
+        /// The chain.
+        chain: Asset,
+        /// The chain's treasurer, who gets the fees and has to sign.
+        treasurer: PublicKey,
+        /// Amount of the chain's own asset.
+        amount: u64,
+    }
 }
 
 impl Op {
@@ -312,8 +322,20 @@ impl Op {
             }
             Self::Liquidate { chain, borrower, account, .. } => loan(chain, borrower, account),
             Self::SetPrice { chain, .. } => of(chain, vec![Slot::Price]),
+            Self::Withdraw { chain, treasurer, .. } => {
+                of(chain, vec![Slot::Native(treasurer.clone()), Slot::Fees])
+            }
         }
     }
+}
+
+/// A user with a special right on one chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// May set the price.
+    Oracle,
+    /// May withdraw fees.
+    Treasurer,
 }
 
 /// The slots that a program touches, on both chains.
@@ -561,12 +583,12 @@ impl Request {
     }
 
     /// Everyone who has to agree: those whose balances the program touches, the payer, and the
-    /// oracle if it sets a price. In the order of their keys.
+    /// oracle or treasurer if it acts as one. In the order of their keys.
     pub fn owners(&self) -> Vec<PublicKey> {
         let footprint = self.footprint();
         let users = footprint.iter().filter_map(|(_, slot)| slot.owner());
         let mut owners: Vec<_> = users
-            .chain(self.oracles())
+            .chain(self.officials().map(|(_, user)| user))
             .chain(self.fee.iter().map(|fee| &fee.payer))
             .cloned()
             .collect();
@@ -581,10 +603,11 @@ impl Request {
             && owners.iter().zip(&self.signatures).all(|(o, s)| o.verify(NAMESPACE, &terms, s))
     }
 
-    /// The oracles that the program names.
-    pub(crate) fn oracles(&self) -> impl Iterator<Item = &PublicKey> {
+    /// The oracles and treasurers that the program names. Only their own chain knows if they are.
+    pub(crate) fn officials(&self) -> impl Iterator<Item = (Role, &PublicKey)> {
         self.ops.iter().filter_map(|op| match op {
-            Op::SetPrice { oracle, .. } => Some(oracle),
+            Op::SetPrice { oracle, .. } => Some((Role::Oracle, oracle)),
+            Op::Withdraw { treasurer, .. } => Some((Role::Treasurer, treasurer)),
             _ => None,
         })
     }
@@ -598,7 +621,7 @@ impl Request {
 
     /// Whether the program touches both chains and everyone who has to agree signed it.
     pub fn verify(&self) -> bool {
-        self.local().is_none() && self.oracles().next().is_none() && self.signed()
+        self.local().is_none() && self.officials().next().is_none() && self.signed()
     }
 
     /// Whether the program only touches this chain and everyone who has to agree signed it.
