@@ -8,10 +8,12 @@ use crate::{
     state::{Refusal, State},
     sync::{Ask, Manifest, Snapshot, Sync},
     tx::{
-        Asset, Block, Claim, Header, MAX_ITEMS, MAX_VALIDATORS, Request, Scheme, Transfer, record,
+        Asset, Block, Claim, Header, MAX_ITEMS, MAX_VALIDATORS, Request, Scheme, Transfer, UserId,
+        record,
     },
 };
 use bytes::{BufMut, Bytes};
+use chimera_lane::keys::Name;
 use chimera_lane::{Chain, Key, Mailbox as Lane};
 use commonware_actor::{
     Feedback,
@@ -28,7 +30,7 @@ use commonware_consensus::{
     },
     types::Round,
 };
-use commonware_cryptography::{Hasher as _, Sha256, ed25519::PublicKey, sha256::Digest};
+use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
 use commonware_macros::select;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{
@@ -54,7 +56,7 @@ use tracing::{debug, error, info};
 /// Largest base chain network message, in bytes.
 pub const MAX_MESSAGE: usize = 2 * MAX_PAYLOAD;
 /// Target size of a block's transactions. Keeps two claims within one merged block.
-const MAX_BODY: usize = MAX_PAYLOAD / 4;
+const MAX_BODY: usize = MAX_PAYLOAD / 3;
 /// Ancestors sent along with a requested block, to speed up catching up.
 const FETCH_BLOCKS: usize = 64;
 /// Blocks kept that arrived before consensus mentioned them.
@@ -292,7 +294,7 @@ impl Base {
 }
 
 impl Automaton for Base {
-    type Context = Context<Digest, PublicKey>;
+    type Context = Context<Digest, Name>;
     type Digest = Digest;
 
     async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Digest> {
@@ -312,8 +314,8 @@ impl CertifiableAutomaton for Base {}
 
 impl Relay for Base {
     type Digest = Digest;
-    type Name = PublicKey;
-    type Plan = Plan<PublicKey>;
+    type Name = Name;
+    type Plan = Plan<Name>;
 
     fn broadcast(&mut self, digest: Digest, _: Self::Plan) -> Feedback {
         self.sender.enqueue(Message::Broadcast(digest))
@@ -404,7 +406,7 @@ struct Ledger {
     snapshots: BTreeMap<u64, Snapshot>,
     /// Payments by payer, nonce and digest. One that cannot succeed must not block a corrected
     /// one with the same nonce.
-    transfers: BTreeMap<(PublicKey, u64, Digest), Transfer>,
+    transfers: BTreeMap<(UserId, u64, Digest), Transfer>,
     requests: BTreeMap<Digest, Request>,
     /// Claims for this chain's finalized joins, by request, until they are settled.
     claims: BTreeMap<u64, Claim>,
@@ -788,13 +790,13 @@ impl Ledger {
 
     fn add_transfer(&mut self, transfer: Transfer) -> bool {
         let id = Sha256::hash(&[transfer.encode().as_ref()]);
-        let key = (transfer.from.clone(), transfer.nonce, id);
-        let old = self.states.get(&self.executed).is_some_and(|s| transfer.nonce < s.nonce(&key.0));
-        let new = !old
+        let key = (transfer.from, transfer.nonce, id);
+        let Some(state) = self.states.get(&self.executed) else { return false };
+        let new = transfer.nonce >= state.nonce(&key.0)
             && transfer.asset == self.asset
             && !self.transfers.contains_key(&key)
             && self.transfers.len() < MAX_POOL
-            && transfer.verify();
+            && transfer.verify_with(state.keys());
         if new {
             self.transfers.insert(key, transfer);
         }
@@ -803,13 +805,12 @@ impl Ledger {
 
     fn add_request(&mut self, request: Request) -> bool {
         let id = request.id();
-        let state = self.states.get(&self.executed);
-        if self.requests.contains_key(&id)
-            || !state.is_some_and(|state| pending(state, self.asset, &request))
-            || !request
-                .local()
-                .map_or_else(|| request.verify(), |chain| request.verify_local(chain))
-        {
+        let Some(state) = self.states.get(&self.executed) else { return false };
+        let signed = || match request.local() {
+            Some(chain) => request.verify_local(chain, state.keys()),
+            None => request.verify_with(state.keys()),
+        };
+        if self.requests.contains_key(&id) || !pending(state, self.asset, &request) || !signed() {
             return false;
         }
         if self.requests.len() >= MAX_POOL {
@@ -859,7 +860,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
     /// Replays the log and starts serving consensus.
     pub fn start(
         self,
-        network: (impl Sender<Name = PublicKey>, impl Receiver<Name = PublicKey>),
+        network: (impl Sender<Name = Name>, impl Receiver<Name = Name>),
     ) -> Handle<()> {
         let Self { context, config, merger, lane, mailbox, finalized, synced } = self;
         context.spawn(move |context| async move {
@@ -874,10 +875,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
     async fn run(
         mut self,
         context: E,
-        (mut sender, mut receiver): (
-            impl Sender<Name = PublicKey>,
-            impl Receiver<Name = PublicKey>,
-        ),
+        (mut sender, mut receiver): (impl Sender<Name = Name>, impl Receiver<Name = Name>),
     ) -> Result<(), JournalError> {
         const BUFFER: NonZeroUsize = NonZeroUsize::new(1 << 16).unwrap();
         let mut journal = variable::Journal::<_, Record>::init(
@@ -1187,9 +1185,10 @@ mod tests {
         Host,
         tests::{certify, claim, request, schemes},
     };
-    use crate::tx::{Fee, Merge, Op};
+    use crate::tx::{Fee, Merge, Op, User as _};
+    use chimera_lane::keys::PrivateKey;
     use chimera_lane::{Application as _, Decided, block_digest};
-    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+    use commonware_cryptography::Signer as _;
 
     use std::collections::BTreeSet;
 
@@ -1203,8 +1202,7 @@ mod tests {
         };
         let verifiers = [Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0));
         let merger = Merger::new(host, verifiers, Sha256::hash(&[b"lane"]));
-        let balances =
-            [1, 50, 51].map(|seed| (PrivateKey::from_seed(seed).public_key(), 10)).into();
+        let balances = [1, 50, 51].map(|seed| (PrivateKey::from_seed(seed).id(), 10)).into();
         Ledger::new(Chain::A, State::new(balances), merger, CHECKPOINT)
     }
 
@@ -1333,7 +1331,7 @@ mod tests {
 
     /// User 50 pays user 51 one A, and bids the same on both chains.
     fn payment(nonce: u64, bid: u64) -> Request {
-        let user = |seed| PrivateKey::from_seed(seed).public_key();
+        let user = |seed| PrivateKey::from_seed(seed).id();
         let (chain, asset) = (Asset::A, Asset::A);
         let ops = vec![Op::Move { chain, asset, from: user(50), to: user(51), amount: 1 }];
         let fee = Some(Fee { payer: user(50), bid_a: bid, bid_b: bid });
@@ -1369,9 +1367,9 @@ mod tests {
     fn programs_for_one_chain_pay_and_go_first() {
         let mut ledger = self::ledger();
         ledger.states.get_mut(&genesis(Chain::A)).unwrap().min_bid = 1;
-        let users = [50, 51].map(|seed| PrivateKey::from_seed(seed).public_key());
+        let users = [50, 51].map(|seed| PrivateKey::from_seed(seed).id());
         // Two slots each.
-        let fee = Some(Fee { payer: users[0].clone(), bid_a: 2, bid_b: 0 });
+        let fee = Some(Fee { payer: users[0], bid_a: 2, bid_b: 0 });
         let keys = [50, 51].map(PrivateKey::from_seed);
         let merge = Request::sign_paid(request(0).ops, 0, fee, &keys.each_ref());
         assert!(ledger.add_request(merge.clone()));

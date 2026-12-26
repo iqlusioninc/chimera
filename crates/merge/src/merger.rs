@@ -13,7 +13,7 @@ use std::{
 };
 
 /// Largest merged block or claim.
-pub const MAX_PAYLOAD: usize = 256 * 1024;
+pub const MAX_PAYLOAD: usize = 3 * 1024 * 1024;
 
 /// The effect of a merged block.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,27 +316,25 @@ pub(crate) mod tests {
     use crate::{
         market::Slot,
         state::State,
-        tx::{Block, Fee, Op, Request},
+        tx::{Block, Fee, Op, Request, User as _},
     };
+    use chimera_lane::keys::PrivateKey;
+    use chimera_lane::keys::name;
     use commonware_consensus::{
         simplex::types::{Finalize, Proposal},
         types::{Epoch, Round, View as ConsensusView},
     };
-    use commonware_cryptography::{Hasher as _, Sha256, Signer as _, ed25519::PrivateKey};
-    use commonware_utils::{
-        TryCollect as _, non_empty,
-        ordered::{BiMap, Set},
-    };
+    use commonware_cryptography::{Hasher as _, Sha256, Signer as _};
+    use commonware_utils::{TryCollect as _, non_empty, ordered::BiMap};
 
     /// Four validators per chain, so a quorum is three.
     pub(crate) fn schemes(chain: Asset) -> Vec<Scheme> {
         let base = 10 * chain as u64;
         let keys: Vec<_> = (base..base + 4).map(PrivateKey::from_seed).collect();
-        let set: Set<_> = keys.iter().map(|k| k.public_key()).try_collect().unwrap();
+        let set: BiMap<_, _> =
+            keys.iter().map(|k| k.public_key()).map(|k| (name(&k), k)).try_collect().unwrap();
         let namespace = [b'c', chain as u8];
-        keys.into_iter()
-            .map(|k| Scheme::signer(&namespace, BiMap::from(set.clone()), k).unwrap())
-            .collect()
+        keys.into_iter().map(|k| Scheme::signer(&namespace, set.clone(), k).unwrap()).collect()
     }
 
     pub(crate) fn certify(block: &Block, signers: &[Scheme]) -> Finalization<Scheme, Digest> {
@@ -352,8 +350,8 @@ pub(crate) mod tests {
         let step = |asset, from: &PrivateKey, to: &PrivateKey| Op::Move {
             chain: asset,
             asset,
-            from: from.public_key(),
-            to: to.public_key(),
+            from: from.id(),
+            to: to.id(),
             amount: 7,
         };
         Request::sign(vec![step(Asset::A, &x, &y), step(Asset::B, &y, &x)], nonce, &[&x, &y])
@@ -362,7 +360,7 @@ pub(crate) mod tests {
     fn block(chain: Asset, request: &Request) -> Block {
         let mut state = State::default();
         for seed in [50, 51] {
-            state.balances.insert(Slot::Native(PrivateKey::from_seed(seed).public_key()), 10);
+            state.balances.insert(Slot::Native(PrivateKey::from_seed(seed).id()), 10);
         }
         Block {
             chain,
@@ -392,18 +390,18 @@ pub(crate) mod tests {
             let step = |asset, from: &PrivateKey, to: &PrivateKey, amount| Op::Move {
                 chain: asset,
                 asset,
-                from: from.public_key(),
-                to: to.public_key(),
+                from: from.id(),
+                to: to.id(),
                 amount,
             };
             let ops = vec![step(Asset::A, &x, &y, amount), step(Asset::B, &y, &x, 1)];
-            let fee = Some(Fee { payer: key(52).public_key(), bid_a, bid_b });
+            let fee = Some(Fee { payer: key(52).id(), bid_a, bid_b });
             Request::sign_paid(ops, 0, fee, &[&x, &y, &key(52)])
         };
         let start = || {
             let mut state = State::default();
             for seed in [50, 51, 52] {
-                state.balances.insert(Slot::Native(key(seed).public_key()), 10);
+                state.balances.insert(Slot::Native(key(seed).id()), 10);
             }
             state.min_bid = 1;
             state
@@ -419,7 +417,7 @@ pub(crate) mod tests {
         // Chain A joins all three, chain B leaves out the last.
         let first = a.join(Asset::A, programs.to_vec()).unwrap();
         assert_eq!(a.get(&Slot::Fees), 2 * (2 + 1 + 1), "two slots each");
-        assert_eq!(a.balance(&key(52).public_key()), 2);
+        assert_eq!(a.balance(&key(52).id()), 2);
         assert!(a.clone().join(Asset::A, vec![request(1, 1, 1)]).is_none(), "one is open");
         let second = b.join(Asset::B, programs[..2].to_vec()).unwrap();
         let merge = |a: &Join, b: &Join| Merge::Execute {
@@ -431,7 +429,7 @@ pub(crate) mod tests {
         // The best bid moved 7 of 10, so 6 more fail. The program that only A joined waits.
         assert_eq!(resolution.outcomes, [(ids[0], true), (ids[1], false)].into());
         let amount =
-            |chain, user: &PrivateKey| resolution.writes[&(chain, Slot::Native(user.public_key()))];
+            |chain, user: &PrivateKey| resolution.writes[&(chain, Slot::Native(user.id()))];
         assert_eq!([amount(Asset::A, &x), amount(Asset::A, &y)], [3, 17]);
         assert_eq!([amount(Asset::B, &x), amount(Asset::B, &y)], [11, 9]);
 
@@ -487,8 +485,8 @@ pub(crate) mod tests {
         assert!(start().join(Asset::B, vec![request(1, 0, 1)]).is_some(), "enough for chain B");
         // The payer has to agree, even if the program does not touch its balance otherwise.
         let mut unpaid = programs[0].clone();
-        let payer = unpaid.owners().iter().position(|o| *o == key(52).public_key()).unwrap();
-        unpaid.signatures[payer] = key(50).sign(b"other", b"message");
+        let payer = unpaid.owners().iter().position(|o| *o == key(52).id()).unwrap();
+        unpaid.signatures[payer].signature = key(50).sign(b"other", b"message");
         assert!(start().join(Asset::A, vec![unpaid.clone()]).is_none());
         unpaid.signatures.remove(payer);
         assert!(!unpaid.verify());

@@ -1,12 +1,9 @@
 //! What one validator takes in from faulty ones, without a network.
 use bytes::Bytes;
+use chimera_lane::keys::{Name, PrivateKey, name};
 use chimera_lane::*;
 use commonware_codec::Encode as _;
-use commonware_cryptography::{
-    Hasher as _, Sha256, Signer as _,
-    ed25519::{PrivateKey, PublicKey},
-    sha256::Digest,
-};
+use commonware_cryptography::{Hasher as _, Sha256, Signer as _, sha256::Digest};
 use std::time::{Duration, SystemTime};
 
 const NAMESPACE: &[u8] = b"limits-test";
@@ -38,8 +35,8 @@ fn private(i: usize) -> PrivateKey {
     PrivateKey::from_seed(i as u64)
 }
 
-fn peer(i: usize) -> PublicKey {
-    private(i).public_key()
+fn peer(i: usize) -> Name {
+    name(&private(i).public_key())
 }
 
 fn key() -> Key {
@@ -55,7 +52,7 @@ fn restart(log: Vec<Record>) -> Node<App> {
     let config = Config {
         namespace: NAMESPACE.to_vec(),
         signer: private(0),
-        validators: (0..8).map(peer).collect(),
+        validators: (0..8).map(|i| private(i).public_key()).collect(),
         graph: Graph::new(0..7, 1..8).unwrap(),
         genesis: key().parent,
         timeout: Duration::from_secs(1),
@@ -250,7 +247,7 @@ fn an_ignored_peer_cannot_make_a_leader_miss_its_turn() {
     let turn = node.next_tick();
     assert!(turn > START);
     let late = turn + Duration::from_millis(1);
-    for from in [peer(3), PrivateKey::from_seed(99).public_key()] {
+    for from in [peer(3), name(&PrivateKey::from_seed(99).public_key())] {
         node.receive(&from, Packet::Submit(Bytes::new()), late);
         assert_eq!(node.next_tick(), turn, "still has to propose");
     }

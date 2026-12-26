@@ -8,13 +8,15 @@ use axum::{
     routing::{get, post},
 };
 use chimera_lane::Chain;
+use chimera_lane::keys::{Name, PublicKey, name};
 use chimera_merge::{
     market::Slot,
-    tx::{Asset, Request, Transfer},
+    tx::{Asset, Request, Transfer, UserId},
     validator::{CHANNELS, MAX_MESSAGE_SIZE, Validator},
 };
 use commonware_codec::Encode as _;
-use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519::PublicKey};
+use commonware_cryptography::{ChaCha20Poly1305, Sha3_256, Signer as _};
+use commonware_cryptography_ml_kem::MlKem768;
 use commonware_formatting::hex;
 use commonware_p2p::{Address, AddressableManager as _, authenticated::lookup};
 use commonware_parallel::Sequential;
@@ -58,7 +60,7 @@ pub struct ChainStatus {
     pub merged_height: u64,
     /// Height of the last state sync, or zero. The validator never saw some of the blocks before.
     pub synced_height: u64,
-    /// Accounts by public key.
+    /// Accounts by user id.
     pub accounts: BTreeMap<String, Account>,
     /// The chain's swap pool and lending market.
     pub market: Market,
@@ -97,6 +99,8 @@ pub struct Account {
     pub nonce: u64,
     /// Whether a merge has locked it.
     pub locked: bool,
+    /// Whether the chain has seen the user's public key, so that it can be left out.
+    pub key_known: bool,
 }
 
 fn status(validator: &Validator) -> Status {
@@ -104,13 +108,14 @@ fn status(validator: &Validator) -> Status {
     for chain in Chain::ALL {
         let Some(base) = &validator.bases[chain.index()] else { continue };
         let state = base.finalized();
-        let account = |key: &PublicKey| Account {
+        let account = |key: &UserId| Account {
             balance: state.balance(key),
-            bridged: state.get(&Slot::Bridged(key.clone())),
-            collateral: state.get(&Slot::Collateral(key.clone())),
-            debt: state.get(&Slot::Debt(key.clone())),
+            bridged: state.get(&Slot::Bridged(*key)),
+            collateral: state.get(&Slot::Collateral(*key)),
+            debt: state.get(&Slot::Debt(*key)),
             nonce: state.nonce(key),
             locked: state.locks.iter().any(|slot| slot.user() == Some(key)),
+            key_known: state.keys().contains(key),
         };
         let market = Market {
             reserves: [Asset::A, Asset::B].map(|asset| state.get(&Slot::Reserve(asset))),
@@ -142,23 +147,41 @@ type Reply = (StatusCode, &'static str);
 
 async fn transfer(State(validator): State<Arc<Validator>>, body: String) -> Reply {
     match parse::<Transfer>(&body) {
-        Ok(transfer) if !transfer.verify() => (StatusCode::BAD_REQUEST, "bad signature"),
-        Ok(transfer) if validator.transfer(transfer.clone()) => (StatusCode::ACCEPTED, "queued"),
-        Ok(_) => (StatusCode::NOT_FOUND, "not a validator of this chain"),
+        Ok(transfer) => {
+            let Some(base) = &validator.bases[transfer.asset as usize] else {
+                return (StatusCode::NOT_FOUND, "not a validator of this chain");
+            };
+            if !transfer.verify_with(base.finalized().keys()) {
+                return (StatusCode::BAD_REQUEST, "bad signature or unknown key");
+            }
+            validator.transfer(transfer);
+            (StatusCode::ACCEPTED, "queued")
+        }
         Err(_) => (StatusCode::BAD_REQUEST, "malformed"),
     }
 }
 
+/// Whether one of this validator's chains accepts the signatures.
+fn signed(validator: &Validator, request: &Request) -> bool {
+    validator.bases.iter().flatten().any(|base| {
+        let state = base.finalized();
+        match request.local() {
+            Some(chain) => request.verify_local(chain, state.keys()),
+            None => request.verify_with(state.keys()),
+        }
+    })
+}
+
 async fn merge(State(validator): State<Arc<Validator>>, body: String) -> Reply {
     match parse::<Request>(&body) {
-        Ok(request)
-            if request.verify()
-                || request.local().is_some_and(|chain| request.verify_local(chain)) =>
-        {
+        Ok(request) if signed(&validator, &request) => {
             validator.request(&request);
             (StatusCode::ACCEPTED, "queued")
         }
-        Ok(_) => (StatusCode::BAD_REQUEST, "not signed by everyone who has to agree"),
+        Ok(_) => (
+            StatusCode::BAD_REQUEST,
+            "not signed by everyone who has to agree, or with unknown keys",
+        ),
         Err(_) => (StatusCode::BAD_REQUEST, "malformed"),
     }
 }
@@ -205,13 +228,14 @@ pub fn run(dir: &Path, index: usize, listen: Option<SocketAddr>) -> Result<()> {
         .with_storage_directory(home.join("data"));
     runtime::Runner::new(runtime).start(|context| async move {
         let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
+            Identity::new(name(&signer.public_key())).with::<Sha3_256>(signer.clone(), MlKem768),
             Duration::from_secs(5),
             Duration::from_secs(10),
             Sequential,
         ));
-        let entry: cups::Entry<sake::Keyed<PublicKey, _>> =
-            upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+        // Names are hashes of the keys, so there is just one generation of them.
+        let entry: cups::Entry<sake::Named<PublicKey, MlKem768, Sha3_256>> =
+            upgrader.named(MlKem768, 0, cups::Version::V1);
         let local = network.validators.iter().all(|v| is_local(v.address.ip()));
         let preset = if local { lookup::Config::local } else { lookup::Config::recommended };
         let mut p2p = preset(
@@ -226,10 +250,10 @@ pub fn run(dir: &Path, index: usize, listen: Option<SocketAddr>) -> Result<()> {
         p2p.tracked_peer_sets = NZUsize!(1);
         let (mut p2p, oracle) = lookup::Network::new(context.child("network"), p2p);
 
-        let peers = |keep: &dyn Fn(usize) -> bool| -> Map<PublicKey, Address> {
+        let peers = |keep: &dyn Fn(usize) -> bool| -> Map<Name, (Address, PublicKey)> {
             let all = setup.validators.iter().zip(&network.validators).enumerate();
             all.filter(|(j, _)| keep(*j))
-                .map(|(_, (key, v))| (key.clone(), Address::from(v.address)))
+                .map(|(_, (key, v))| (name(key), (Address::from(v.address), key.clone())))
                 .try_collect()
                 .expect("keys are distinct")
         };
@@ -263,7 +287,7 @@ pub fn run(dir: &Path, index: usize, listen: Option<SocketAddr>) -> Result<()> {
             .route("/transfer", post(transfer))
             .route("/merge", post(merge))
             .route("/done/{request}", get(done))
-            .layer(DefaultBodyLimit::max(128 * 1024))
+            .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
             .with_state(Arc::new(validator));
         let listener = tokio::net::TcpListener::bind(member.api)
             .await

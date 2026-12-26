@@ -1,11 +1,12 @@
 //! Prints a merged block being requested, decided and applied, then a partner failure.
 use chimera_lane::Chain;
+use chimera_lane::keys::PrivateKey;
 use chimera_merge::{
     merger::History,
     sim::World,
-    tx::{Asset, Op, Request, Transfer},
+    tx::{Asset, Op, Request, Transfer, User as _},
 };
-use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+use commonware_cryptography::Signer as _;
 use commonware_runtime::{Clock as _, Runner as _, deterministic};
 use std::{collections::BTreeMap, time::Duration};
 
@@ -15,7 +16,7 @@ fn main() {
     deterministic::Runner::seeded(1).start(|context| async move {
         let users: Vec<_> = (100..104).map(PrivateKey::from_seed).collect();
         let [pool, maker, carol, dave] = [&users[0], &users[1], &users[2], &users[3]];
-        let id = |key: &PrivateKey| key.public_key();
+        let id = |key: &PrivateKey| key.id();
         let accounts = [
             BTreeMap::from([(id(pool), 1000), (id(maker), 0), (id(dave), 50)]),
             BTreeMap::from([(id(pool), 0), (id(maker), 1000)]),

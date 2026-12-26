@@ -227,6 +227,33 @@ programs that run on one chain. Those are only tested.
 CI also replays random runs of the Rust code through the models and fails on any difference. The
 [proof README](proofs/README.md) lists the assumptions and what is not covered.
 
+## Keys and signatures
+
+Signatures and connections are meant to withstand quantum computers:
+
+| Use | Algorithm |
+| --- | --- |
+| Votes, certificates, lane messages, transactions | ML-DSA-65 (FIPS 204) |
+| Key exchange between validators | ML-KEM-768 (FIPS 203), signed with ML-DSA-65 |
+| Encryption of connections | ChaCha20-Poly1305 |
+| Digests | SHA-256, and SHA3-256 in the handshake |
+
+There is no classical algorithm next to them, so a break of ML-DSA or ML-KEM breaks Chimera. The HTTP
+API is not encrypted at all.
+
+A public key has 1952 bytes and a signature 3309, compared with 32 and 64 for Ed25519. So keys are
+stored once and otherwise named by their hash:
+
+- **Validators** go by the hash of their key on the network and in certificates.
+- **Users** do, too: accounts, programs and `network.json` contain 32-byte ids. The first transaction
+  that a chain accepts from a user includes the key, and the chain keeps it in its state. Later ones can
+  leave it out. `/status` shows whether a chain knows a key, and the client leaves out those that every
+  chain in the program knows.
+- Users sign whether they left out their key, so nobody else can remove it from a program on its way to
+  a chain that needs it.
+- A merged block can contain signatures without keys, which the other chain cannot check. It does not
+  have to: a program only runs if both chains joined it, and each checks all signatures before it joins.
+
 ## Flooding
 
 Validators cannot just drop messages above some rate: once a correct validator has referenced a
@@ -249,14 +276,18 @@ real time. Their network is simulated, with 20 ms delays, and they share one 32-
 | Per peer and second | Limit | Most that correct validators needed |
 | --- | --- | --- |
 | Submissions | 1000 | 22, with a validator returning |
-| Summaries | 1000 | 65, with a validator returning |
-| Answers | 4 MiB | 1.2 MB, with 128 programs at once and a validator returning |
+| Summaries | 1000 | 61, with a validator returning |
+| Answers | 4 MiB | 5.4 MB, with 128 programs at once, a validator returning and one silent |
 
-One faulty validator that floods at 10,000 packets a second did not slow merges down measurably, compared
-with one that is silent. It made each other validator send it about 4.2 MB/s.
+So a validator that catches up under heavy load can reach the limit on answers, and then waits a moment
+for the rest. With twice the limit it did not catch up faster, but floods cost twice as much.
 
-Without faults, the network settled 33 programs per second in 2.3 merged blocks when 16 were always
-waiting, and 136 in 1.2 merged blocks when 128 were. The median wait was 0.5 s and 0.9 s.
+One faulty validator that floods at 10,000 packets a second did not slow merges down much: the network
+settled 21 to 26 programs per second, compared with 24 when that validator was silent. It made each
+other validator send it up to 4.7 MB/s.
+
+Without faults, the network settled 29 programs per second in 2.6 merged blocks when 16 were always
+waiting, and 199 in 1.8 merged blocks when 128 were. The median wait was 0.5 s and 0.6 s.
 
 ## Catching up
 
@@ -283,10 +314,10 @@ In the load test above, a validator was offline for 10 seconds, too short for a 
 
 | Programs at once | Others | Blocks missed | Caught up after |
 | ---: | --- | ---: | ---: |
-| 16 | all correct | 44 | 0.7 s |
-| 128 | all correct | 24 | 1.9 s |
-| 16 | one silent | 30 | 0.6 s |
-| 128 | one silent | 23 | 2.2 s |
+| 16 | all correct | 48 | 1.1 s |
+| 128 | all correct | 24 | 3.5 s |
+| 16 | one silent | 28 | 0.5 s |
+| 128 | one silent | 26 | 2.9 s |
 
 ## Old blocks
 
@@ -318,7 +349,15 @@ after 0.3 s instead of 1.8 s.
   round trip. A validator that is missing over 32 MiB of one signer's history for a block cannot
   catch up on that block.
 - Exactly two chains with fixed validator sets and one vote per validator.
-- Votes are individual Ed25519 signatures, with no aggregation.
+- Votes are individual ML-DSA signatures, with no aggregation. A certificate from 5 validators has
+  17 KB, and one from 86, the quorum of the largest chain, 285 KB.
+- A chain keeps the key of everyone who ever sent it a transaction, 2 KB each. So a state can hold about
+  500,000 such users before it is too large to sync. Plain payments are free, so filling it is cheap.
+- If a user leaves out a key that only one chain knows, that chain charges for the program, but it never
+  runs. The client avoids this.
+- A block has room for 1 MiB of transactions, about 150 programs with two signatures each. If more are
+  waiting, both chains may pick different ones, and a program that is unlucky three times fails after
+  paying. With 256 always waiting, 5 of about 5800 did.
 - Merged blocks run one at a time, and each chain's join locks its accounts until a merged block closes it.
   While a partner is down, that takes several rounds, and programs that arrive meanwhile wait.
 - Whoever pays can still hold a pool or a price for one merged block at a time. The minimum bid is fixed
@@ -347,8 +386,6 @@ after 0.3 s instead of 1.8 s.
 - Only the lane limits floods. The base chains answer every request for blocks or states.
 - Never run a validator from an old backup of its data, or on two machines at once. It could
   contradict its earlier votes, and others would then treat it as faulty.
-- After a restart, a validator checks the format of every account's key, which takes about 4 s for a
-  million accounts.
 
 ## License
 

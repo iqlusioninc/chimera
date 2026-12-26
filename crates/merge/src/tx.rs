@@ -2,20 +2,20 @@
 use crate::market::{self, Slot};
 use bytes::{BufMut, Bytes};
 use chimera_lane::Chain;
-use commonware_codec::{Buf, Encode, EncodeSize, Error, RangeCfg, Read, ReadExt, Write};
-use commonware_consensus::simplex::{scheme::ed25519, types::Finalization};
-use commonware_cryptography::{
-    Hasher as _, Sha256, Signer as _, Verifier as _,
-    ed25519::{PrivateKey, PublicKey, Signature},
-    sha256::Digest,
+use chimera_lane::keys::{Name, PrivateKey, PublicKey, Signature, Variant};
+use commonware_codec::{
+    Buf, Encode, EncodeSize, Error, FixedSize as _, RangeCfg, Read, ReadExt, Write,
 };
+use commonware_consensus::simplex::{scheme::ml_dsa, types::Finalization};
+use commonware_cryptography::{Hasher as _, Sha256, Signer as _, Verifier as _, sha256::Digest};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 
 /// Certificate scheme of the base chains.
-pub type Scheme = ed25519::Scheme<PublicKey>;
+pub type Scheme = ml_dsa::Scheme<Name, Variant>;
 
 /// Most validators in one base chain.
 pub const MAX_VALIDATORS: usize = 128;
@@ -102,21 +102,168 @@ macro_rules! record {
 
 pub(crate) use record;
 
+/// Names a user: the hash of their public key. Keys are 60 times as long, so state and programs only
+/// have this.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UserId(Digest);
+
+impl UserId {
+    /// The user with this key.
+    pub fn new(key: &PublicKey) -> Self {
+        Self(Sha256::hash(&[b"chimera-user", key.as_ref()]))
+    }
+}
+
+impl std::fmt::Debug for UserId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Write for UserId {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.0.write(buf);
+    }
+}
+
+impl EncodeSize for UserId {
+    fn encode_size(&self) -> usize {
+        self.0.encode_size()
+    }
+}
+
+impl Read for UserId {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        Ok(Self(Digest::read(buf)?))
+    }
+}
+
+/// Someone who can act as a user.
+pub trait User {
+    /// Their name.
+    fn id(&self) -> UserId;
+}
+
+impl User for PrivateKey {
+    fn id(&self) -> UserId {
+        UserId::new(&self.public_key())
+    }
+}
+
+record!(
+    /// A user's signature, with the key that their id stands for.
+    Witness {
+        /// The key. Can be left out where the chain has seen it, see [`Keys`].
+        key: Option<PublicKey> = (),
+        /// The signature.
+        signature: Signature = (),
+    }
+);
+
+impl Witness {
+    /// Signs the terms, and whether the key is left out. Otherwise others could remove the key from a
+    /// program on its way to a chain that has not seen it.
+    fn sign(key: &PrivateKey, terms: &[u8], known: bool) -> Self {
+        let public = (!known).then(|| key.public_key());
+        Self { key: public, signature: key.sign(NAMESPACE, &Self::message(terms, known)) }
+    }
+
+    fn message(terms: &[u8], known: bool) -> Vec<u8> {
+        [terms, &[u8::from(known)]].concat()
+    }
+
+    /// Whether this user signed the terms. `known` is their key, if it was seen before.
+    fn verify(&self, user: &UserId, terms: &[u8], known: Option<&PublicKey>) -> bool {
+        let key = match &self.key {
+            Some(key) if UserId::new(key) == *user => key,
+            Some(_) => return false,
+            None => match known {
+                Some(key) => key,
+                None => return false,
+            },
+        };
+        key.verify(NAMESPACE, &Self::message(terms, self.key.is_none()), &self.signature)
+    }
+}
+
+/// The public keys of users that a chain has seen. A key is 1952 bytes long, so users only send it
+/// with their first transaction on each chain.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keys(BTreeMap<UserId, Arc<PublicKey>>);
+
+impl Keys {
+    /// The user's key.
+    pub fn get(&self, user: &UserId) -> Option<&PublicKey> {
+        self.0.get(user).map(Arc::as_ref)
+    }
+
+    /// Whether the user can leave out their key.
+    pub fn contains(&self, user: &UserId) -> bool {
+        self.0.contains_key(user)
+    }
+
+    /// Remembers the key in a valid witness.
+    fn learn(&mut self, user: UserId, witness: &Witness) {
+        if let Some(key) = &witness.key {
+            self.0.entry(user).or_insert_with(|| Arc::new(key.clone()));
+        }
+    }
+
+    /// Remembers the keys in a payment that this chain accepted.
+    pub(crate) fn learn_payer(&mut self, transfer: &Transfer) {
+        self.learn(transfer.from, &transfer.witness);
+    }
+
+    /// Remembers the keys in a program that this chain accepted.
+    pub(crate) fn learn_owners(&mut self, request: &Request) {
+        for (user, witness) in request.owners().into_iter().zip(&request.signatures) {
+            self.learn(user, witness);
+        }
+    }
+}
+
+// The ids follow from the keys.
+impl Write for Keys {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.0.len().write(buf);
+        self.0.values().for_each(|key| key.write(buf));
+    }
+}
+
+impl EncodeSize for Keys {
+    fn encode_size(&self) -> usize {
+        self.0.len().encode_size() + self.0.len() * PublicKey::SIZE
+    }
+}
+
+impl Read for Keys {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        let keys = Vec::<PublicKey>::read_cfg(buf, &(RangeCfg::from(..), ()))?;
+        let keys: Vec<_> = keys.into_iter().map(|key| (UserId::new(&key), Arc::new(key))).collect();
+        if !keys.is_sorted_by(|(a, _), (b, _)| a < b) {
+            return Err(Error::Invalid("Keys", "not in order"));
+        }
+        Ok(Self(keys.into_iter().collect()))
+    }
+}
+
 record!(
     /// An ordinary payment within one base chain.
     Transfer {
         /// The chain and asset.
         asset: Asset = (),
         /// Payer.
-        from: PublicKey = (),
+        from: UserId = (),
         /// Payee.
-        to: PublicKey = (),
+        to: UserId = (),
         /// Amount.
         amount: u64 = (),
         /// The payer's next nonce.
         nonce: u64 = (),
-        /// The payer's signature.
-        signature: Signature = (),
+        /// The payer's key and signature.
+        witness: Witness = (),
     }
 );
 
@@ -161,9 +308,9 @@ ops! {
         /// The asset, which may be the partner's.
         asset: Asset,
         /// Payer.
-        from: PublicKey,
+        from: UserId,
         /// Payee.
-        to: PublicKey,
+        to: UserId,
         /// Amount.
         amount: u64,
     }
@@ -174,7 +321,7 @@ ops! {
         /// The asset.
         asset: Asset,
         /// User to check.
-        account: PublicKey,
+        account: UserId,
         /// Smallest acceptable balance.
         at_least: u64,
     }
@@ -185,9 +332,9 @@ ops! {
         /// The chain it goes to.
         to: Asset,
         /// Payer, on the chain it comes from.
-        from: PublicKey,
+        from: UserId,
         /// Payee, on the chain it goes to.
-        payee: PublicKey,
+        payee: UserId,
         /// Amount.
         amount: u64,
     }
@@ -196,7 +343,7 @@ ops! {
         /// The chain.
         chain: Asset,
         /// Who trades.
-        account: PublicKey,
+        account: UserId,
         /// The asset paid.
         pays: Asset,
         /// How much of it.
@@ -210,7 +357,7 @@ ops! {
         /// The chain.
         chain: Asset,
         /// Who gets it and has to have it at the end.
-        account: PublicKey,
+        account: UserId,
         /// Amount of the partner chain's asset.
         amount: u64,
     }
@@ -219,7 +366,7 @@ ops! {
         /// The chain.
         chain: Asset,
         /// Who borrows.
-        account: PublicKey,
+        account: UserId,
         /// Amount to borrow.
         amount: u64,
         /// Collateral to add.
@@ -230,7 +377,7 @@ ops! {
         /// The chain.
         chain: Asset,
         /// Who borrowed.
-        account: PublicKey,
+        account: UserId,
         /// Amount to pay back.
         amount: u64,
         /// Collateral to take out.
@@ -242,9 +389,9 @@ ops! {
         /// The chain.
         chain: Asset,
         /// Whose loan it is.
-        borrower: PublicKey,
+        borrower: UserId,
         /// Who pays, and gets the collateral.
-        account: PublicKey,
+        account: UserId,
         /// Amount to pay back.
         repay: u64,
         /// Collateral to get. Worth at most 5% more than what is paid back.
@@ -256,7 +403,7 @@ ops! {
         /// The chain.
         chain: Asset,
         /// The chain's oracle, who has to sign.
-        oracle: PublicKey,
+        oracle: UserId,
         /// See [`PRICE_SCALE`](crate::market::PRICE_SCALE).
         price: u64,
     }
@@ -266,7 +413,7 @@ ops! {
         /// The chain.
         chain: Asset,
         /// The chain's treasurer, who gets the fees and has to sign.
-        treasurer: PublicKey,
+        treasurer: UserId,
         /// Amount of the chain's own asset.
         amount: u64,
     }
@@ -276,15 +423,15 @@ impl Op {
     /// The slots it reads or changes.
     fn touches(&self) -> Vec<(Asset, Slot)> {
         let of = |chain: &Asset, slots: Vec<Slot>| slots.into_iter().map(|s| (*chain, s)).collect();
-        let loan = |chain: &Asset, borrower: &PublicKey, account: &PublicKey| {
-            let (borrower, account) = (borrower.clone(), account.clone());
+        let loan = |chain: &Asset, borrower: &UserId, account: &UserId| {
+            let (borrower, account) = (*borrower, *account);
             of(
                 chain,
                 vec![
-                    Slot::Native(account.clone()),
+                    Slot::Native(account),
                     Slot::Bridged(account),
                     Slot::Cash,
-                    Slot::Collateral(borrower.clone()),
+                    Slot::Collateral(borrower),
                     Slot::Debt(borrower),
                     Slot::Price,
                 ],
@@ -308,14 +455,14 @@ impl Op {
             Self::Swap { chain, account, .. } => of(
                 chain,
                 vec![
-                    Slot::Native(account.clone()),
-                    Slot::Bridged(account.clone()),
+                    Slot::Native(*account),
+                    Slot::Bridged(*account),
                     Slot::Reserve(Asset::A),
                     Slot::Reserve(Asset::B),
                 ],
             ),
             Self::Flash { chain, account, .. } => {
-                of(chain, vec![Slot::Bridged(account.clone()), Slot::Cash])
+                of(chain, vec![Slot::Bridged(*account), Slot::Cash])
             }
             Self::Borrow { chain, account, .. } | Self::Repay { chain, account, .. } => {
                 loan(chain, account, account)
@@ -323,7 +470,7 @@ impl Op {
             Self::Liquidate { chain, borrower, account, .. } => loan(chain, borrower, account),
             Self::SetPrice { chain, .. } => of(chain, vec![Slot::Price]),
             Self::Withdraw { chain, treasurer, .. } => {
-                of(chain, vec![Slot::Native(treasurer.clone()), Slot::Fees])
+                of(chain, vec![Slot::Native(*treasurer), Slot::Fees])
             }
         }
     }
@@ -346,7 +493,7 @@ record!(
     /// asset, since it cannot check what the other one was paid.
     Fee {
         /// Who pays on both chains.
-        payer: PublicKey = (),
+        payer: UserId = (),
         /// Amount of asset A for each slot on chain A.
         bid_a: u64 = (),
         /// Amount of asset B for each slot on chain B.
@@ -364,9 +511,9 @@ record!(
         nonce: u64 = (),
         /// Who pays for it, and how much. Higher bids go first.
         fee: Option<Fee> = (),
-        /// Signatures of the payer and every user whose balance the program touches, in the order of
-        /// their keys.
-        signatures: Vec<Signature> = (RangeCfg::from(..=2 * MAX_OPS + 1), ()),
+        /// Keys and signatures of the payer and every user whose balance the program touches, in the
+        /// order of their ids.
+        signatures: Vec<Witness> = (RangeCfg::from(..=2 * MAX_OPS + 1), ()),
     }
 );
 
@@ -506,16 +653,33 @@ fn terms(kind: &[u8], fields: &impl Encode) -> Vec<u8> {
 
 impl Transfer {
     /// Signs a payment.
-    pub fn sign(key: &PrivateKey, asset: Asset, to: &PublicKey, amount: u64, nonce: u64) -> Self {
-        let signature =
-            key.sign(NAMESPACE, &terms(b"transfer", &(asset, to.clone(), amount, nonce)));
-        Self { asset, from: key.public_key(), to: to.clone(), amount, nonce, signature }
+    pub fn sign(key: &PrivateKey, asset: Asset, to: &UserId, amount: u64, nonce: u64) -> Self {
+        Self::sign_known(key, asset, to, amount, nonce, false)
     }
 
-    /// Checks the signature.
+    /// Like [`Self::sign`], but leaves out the key if the chain has seen it.
+    pub fn sign_known(
+        key: &PrivateKey,
+        asset: Asset,
+        to: &UserId,
+        amount: u64,
+        nonce: u64,
+        known: bool,
+    ) -> Self {
+        let terms = terms(b"transfer", &(asset, *to, amount, nonce));
+        let witness = Witness::sign(key, &terms, known);
+        Self { asset, from: key.id(), to: *to, amount, nonce, witness }
+    }
+
+    /// Checks the signature of a payment that includes the key.
     pub fn verify(&self) -> bool {
-        let terms = terms(b"transfer", &(self.asset, self.to.clone(), self.amount, self.nonce));
-        self.from.verify(NAMESPACE, &terms, &self.signature)
+        self.verify_with(&Keys::default())
+    }
+
+    /// Checks the signature on a chain that has seen these keys.
+    pub fn verify_with(&self, keys: &Keys) -> bool {
+        let terms = terms(b"transfer", &(self.asset, self.to, self.amount, self.nonce));
+        self.witness.verify(&self.from, &terms, keys.get(&self.from))
     }
 }
 
@@ -535,11 +699,28 @@ impl Request {
     ///
     /// If a key is missing.
     pub fn sign_paid(ops: Vec<Op>, nonce: u64, fee: Option<Fee>, keys: &[&PrivateKey]) -> Self {
+        Self::sign_known(ops, nonce, fee, keys, |_| false)
+    }
+
+    /// Like [`Self::sign_paid`], but leaves out the keys of those who are `known`. Every chain that
+    /// the program touches has to have seen those keys. If only one has, it charges for the program,
+    /// and the other one never joins.
+    ///
+    /// # Panics
+    ///
+    /// If a key is missing.
+    pub fn sign_known(
+        ops: Vec<Op>,
+        nonce: u64,
+        fee: Option<Fee>,
+        keys: &[&PrivateKey],
+        known: impl Fn(&UserId) -> bool,
+    ) -> Self {
         let mut request = Self { ops, nonce, fee, signatures: Vec::new() };
         let terms = request.terms();
         for owner in request.owners() {
-            let key = keys.iter().find(|k| k.public_key() == owner).expect("a key per user");
-            request.signatures.push(key.sign(NAMESPACE, &terms));
+            let key = keys.iter().find(|k| k.id() == owner).expect("a key per user");
+            request.signatures.push(Witness::sign(key, &terms, known(&owner)));
         }
         request
     }
@@ -583,8 +764,8 @@ impl Request {
     }
 
     /// Everyone who has to agree: those whose balances the program touches, the payer, and the
-    /// oracle or treasurer if it acts as one. In the order of their keys.
-    pub fn owners(&self) -> Vec<PublicKey> {
+    /// oracle or treasurer if it acts as one. In the order of their ids.
+    pub fn owners(&self) -> Vec<UserId> {
         let footprint = self.footprint();
         let users = footprint.iter().filter_map(|(_, slot)| slot.owner());
         let mut owners: Vec<_> = users
@@ -597,14 +778,24 @@ impl Request {
         owners
     }
 
-    fn signed(&self) -> bool {
+    /// Whether the witnesses are those of the owners, and `valid` accepts each of them.
+    fn signed(&self, valid: impl Fn(&Witness, &UserId, &[u8]) -> bool) -> bool {
         let (owners, terms) = (self.owners(), self.terms());
         owners.len() == self.signatures.len()
-            && owners.iter().zip(&self.signatures).all(|(o, s)| o.verify(NAMESPACE, &terms, s))
+            && owners.iter().zip(&self.signatures).all(|(o, s)| valid(s, o, &terms))
+    }
+
+    fn signed_with(&self, keys: &Keys) -> bool {
+        self.signed(|witness, user, terms| witness.verify(user, terms, keys.get(user)))
+    }
+
+    /// Whether the program is one for a merged block, whoever signed it.
+    pub fn merges(&self) -> bool {
+        self.local().is_none() && self.officials().next().is_none()
     }
 
     /// The oracles and treasurers that the program names. Only their own chain knows if they are.
-    pub(crate) fn officials(&self) -> impl Iterator<Item = (Role, &PublicKey)> {
+    pub(crate) fn officials(&self) -> impl Iterator<Item = (Role, &UserId)> {
         self.ops.iter().filter_map(|op| match op {
             Op::SetPrice { oracle, .. } => Some((Role::Oracle, oracle)),
             Op::Withdraw { treasurer, .. } => Some((Role::Treasurer, treasurer)),
@@ -619,14 +810,31 @@ impl Request {
         footprint.iter().all(|(other, _)| other == chain).then_some(*chain)
     }
 
-    /// Whether the program touches both chains and everyone who has to agree signed it.
+    /// Whether the program touches both chains and everyone who has to agree signed it, with all keys
+    /// included.
     pub fn verify(&self) -> bool {
-        self.local().is_none() && self.officials().next().is_none() && self.signed()
+        self.verify_with(&Keys::default())
     }
 
-    /// Whether the program only touches this chain and everyone who has to agree signed it.
-    pub fn verify_local(&self, chain: Asset) -> bool {
-        self.local() == Some(chain) && self.signed()
+    /// Like [`Self::verify`], on a chain that has seen these keys.
+    pub fn verify_with(&self, keys: &Keys) -> bool {
+        self.merges() && self.signed_with(keys)
+    }
+
+    /// Whether the program only touches this chain, which has seen these keys, and everyone who has
+    /// to agree signed it.
+    pub fn verify_local(&self, chain: Asset, keys: &Keys) -> bool {
+        self.local() == Some(chain) && self.signed_with(keys)
+    }
+
+    /// All that can be checked without knowing which keys a chain has seen: signatures that come
+    /// without a key are accepted. A chain that joins the program checks them itself, and no program
+    /// runs unless both chains joined it.
+    fn verify_included(&self) -> bool {
+        self.merges()
+            && self.signed(|witness, user, terms| {
+                witness.key.is_none() || witness.verify(user, terms, None)
+            })
     }
 
     /// Runs the program. Returns the new values, or `None` if any step fails.
@@ -644,7 +852,7 @@ impl Join {
         !self.programs.is_empty()
             && self.programs.is_sorted_by(|a, b| a.request.rank() < b.request.rank())
             && slots.iter().eq(self.locked.iter().map(|(slot, _)| slot))
-            && self.programs.iter().all(|p| p.request.verify())
+            && self.programs.iter().all(|p| p.request.verify_included())
     }
 }
 

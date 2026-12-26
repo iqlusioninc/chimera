@@ -1,3 +1,4 @@
+use crate::keys::{Name, PrivateKey, PublicKey, name};
 use crate::{
     fetch::{Allowance, Area, Fetch, Index},
     wire::{Content, Have, Key, MAX_REFS, Packet, Record, Signed, block_digest},
@@ -5,11 +6,7 @@ use crate::{
 use bytes::Bytes;
 use chimera_hpaxos::{Acceptor, Ballot, Body, Chain, Draft, Graph, Message};
 use commonware_codec::EncodeSize as _;
-use commonware_cryptography::{
-    Signer as _,
-    ed25519::{PrivateKey, PublicKey},
-    sha256::Digest,
-};
+use commonware_cryptography::{Signer as _, sha256::Digest};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
@@ -114,7 +111,7 @@ pub enum Target {
     /// Every other validator.
     All,
     /// One validator.
-    One(PublicKey),
+    One(Name),
 }
 
 /// Effects to carry out, in field order.
@@ -125,7 +122,7 @@ pub struct Output {
     /// Make the log durable before sending anything.
     pub sync: bool,
     /// Then send the messages at these positions of the log. The first record ever is at zero.
-    pub stored: Vec<(PublicKey, Vec<u64>)>,
+    pub stored: Vec<(Name, Vec<u64>)>,
     /// Then send these.
     pub packets: Vec<(Target, Packet)>,
     /// Then remove everything before this position from the log.
@@ -219,6 +216,8 @@ struct Peer {
 /// One validator's lane state.
 pub struct Node<A> {
     config: Config,
+    /// The validators' names, in the same order.
+    names: Vec<Name>,
     me: usize,
     app: A,
     instances: BTreeMap<Key, Instance>,
@@ -259,8 +258,10 @@ impl<A: Application> Node<A> {
             answers: Allowance::new(ANSWERS, now),
         };
         let peers = (0..config.validators.len()).map(peer).collect();
+        let names = config.validators.iter().map(name).collect();
         let mut node = Self {
             config,
+            names,
             me,
             app,
             instances: BTreeMap::new(),
@@ -429,8 +430,8 @@ impl<A: Application> Node<A> {
     }
 
     /// Handles a packet from an authenticated peer.
-    pub fn receive(&mut self, from: &PublicKey, packet: Packet, now: SystemTime) {
-        let Some(peer) = self.config.validators.iter().position(|v| v == from) else { return };
+    pub fn receive(&mut self, from: &Name, packet: Packet, now: SystemTime) {
+        let Some(peer) = self.names.iter().position(|v| v == from) else { return };
         let limits = &mut self.peers[peer];
         if limits.ignored {
             return;
@@ -458,7 +459,7 @@ impl<A: Application> Node<A> {
                         }
                         let packet = Packet::Message(signed.clone());
                         limits.answers.spend(packet.encode_size());
-                        self.output.packets.push((Target::One(from.clone()), packet));
+                        self.output.packets.push((Target::One(*from), packet));
                     }
                 }
             }
@@ -467,10 +468,10 @@ impl<A: Application> Node<A> {
                     limits.summaries.spend(1);
                     let (positions, bytes) = self.index.from(height, FETCHED);
                     limits.answers.spend(bytes);
-                    self.output.stored.push((from.clone(), positions));
+                    self.output.stored.push((*from, positions));
                     // Says how far this validator is, and that the answer ends here.
                     let newest = self.active().into_iter().max_by_key(|key| key.height);
-                    self.announce(newest.expect("in a chain"), Target::One(from.clone()), true);
+                    self.announce(newest.expect("in a chain"), Target::One(*from), true);
                 }
             }
             Packet::Submit(item) => {
@@ -563,7 +564,7 @@ impl<A: Application> Node<A> {
         debug!(height = key.height, peer, "catching up");
         self.asked = peer;
         self.fetch = Some(Fetch::new(peer, key, self.now + self.config.timeout));
-        let target = Target::One(self.config.validators[peer].clone());
+        let target = Target::One(self.names[peer]);
         self.output.packets.push((target, Packet::Fetch(key.height)));
     }
 
@@ -674,16 +675,16 @@ impl<A: Application> Node<A> {
         self.output.packets.push((Target::All, packet));
     }
 
-    fn request(&mut self, to: &PublicKey, key: Key, mut ids: Vec<Digest>) {
+    fn request(&mut self, to: &Name, key: Key, mut ids: Vec<Digest>) {
         ids.sort_unstable();
         ids.dedup();
         ids.truncate(MAX_REFS);
         if !ids.is_empty() {
-            self.output.packets.push((Target::One(to.clone()), Packet::Request(key, ids)));
+            self.output.packets.push((Target::One(*to), Packet::Request(key, ids)));
         }
     }
 
-    fn on_message(&mut self, from: &PublicKey, peer: usize, signed: Signed) {
+    fn on_message(&mut self, from: &Name, peer: usize, signed: Signed) {
         let key = signed.key;
         if self.instances.contains_key(&key)
             && let Some(fetch) = self.fetch.as_mut().filter(|fetch| fetch.peer == peer)
@@ -771,7 +772,7 @@ impl<A: Application> Node<A> {
         signed.refs.iter().filter(missing).copied().collect()
     }
 
-    fn on_have(&mut self, from: &PublicKey, peer: usize, have: Have, now: SystemTime) {
+    fn on_have(&mut self, from: &Name, peer: usize, have: Have, now: SystemTime) {
         let key = have.key;
         self.peers[peer].heights = have.heights;
         if have.reply
@@ -787,7 +788,7 @@ impl<A: Application> Node<A> {
                 && have.heights[chain.index()] == key.height
                 && next.height > key.height.saturating_add(1)
             {
-                self.announce(next, Target::One(from.clone()), true);
+                self.announce(next, Target::One(*from), true);
                 replied = true;
             }
         }
@@ -809,7 +810,7 @@ impl<A: Application> Node<A> {
         let behind = have.round < instance.round
             || instance.acceptor.proposal_refs().iter().any(|t| !have.tips.contains(t));
         if behind && !replied {
-            self.announce(key, Target::One(from.clone()), true);
+            self.announce(key, Target::One(*from), true);
         }
         if let Some(round) = jump {
             self.enter(key, round, now);

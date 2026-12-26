@@ -1,3 +1,4 @@
+use crate::keys::Name;
 use crate::{
     node::{Application, Config, Node, Target},
     wire::{Key, Packet, Record},
@@ -9,7 +10,6 @@ use commonware_actor::{
     mailbox::{self, Policy},
 };
 use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::ed25519::PublicKey;
 use commonware_macros::select;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{
@@ -95,7 +95,7 @@ where
     /// Replays the log and starts participating.
     pub fn start(
         self,
-        network: (impl Sender<Name = PublicKey>, impl Receiver<Name = PublicKey>),
+        network: (impl Sender<Name = Name>, impl Receiver<Name = Name>),
     ) -> Handle<()> {
         let Self { context, config, app, mailbox } = self;
         context.spawn(move |context| async move {
@@ -113,7 +113,7 @@ async fn run<E, A>(
     config: EngineConfig,
     app: A,
     mut mailbox: mailbox::Receiver<Command>,
-    (mut sender, mut receiver): (impl Sender<Name = PublicKey>, impl Receiver<Name = PublicKey>),
+    (mut sender, mut receiver): (impl Sender<Name = Name>, impl Receiver<Name = Name>),
 ) -> Result<(), JournalError>
 where
     E: Clock + Spawner + Metrics + Storage,
@@ -157,7 +157,7 @@ where
             for position in positions {
                 if let Record::Message(signed) = journal.read(position).await? {
                     let packet = Packet::Message(signed).encode();
-                    let _ = sender.send(Recipients::One(peer.clone()), packet, true);
+                    let _ = sender.send(Recipients::One(peer), packet, true);
                 }
             }
         }

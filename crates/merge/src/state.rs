@@ -3,13 +3,13 @@ use crate::{
     market::Slot,
     merger::History,
     sync,
-    tx::{Asset, Block, Join, MAX_TRIES, Program, Request, Role, Transfer, View},
+    tx::{Asset, Block, Join, Keys, MAX_TRIES, Program, Request, Role, Transfer, UserId, View},
 };
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize as _, RangeCfg, Read, ReadExt as _, Write,
 };
-use commonware_cryptography::{ed25519::PublicKey, sha256::Digest};
+use commonware_cryptography::sha256::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Accounts after some block.
@@ -31,13 +31,15 @@ pub struct State {
     pub(crate) tries: BTreeMap<Digest, u8>,
     /// Requests that ran, failed or were aborted.
     pub(crate) spent: BTreeSet<Digest>,
-    nonces: BTreeMap<PublicKey, u64>,
+    nonces: BTreeMap<UserId, u64>,
+    /// Public keys of everyone who signed something that this chain accepted.
+    keys: Keys,
     /// The merged block at `lane_height`.
     pub(crate) lane_tip: Digest,
     /// Who may set prices. Never changes.
-    pub(crate) oracle: Option<PublicKey>,
+    pub(crate) oracle: Option<UserId>,
     /// Who may withdraw fees. Never changes.
-    pub(crate) treasurer: Option<PublicKey>,
+    pub(crate) treasurer: Option<UserId>,
     /// Least bid for each slot. Never changes.
     pub(crate) min_bid: u64,
 }
@@ -65,6 +67,7 @@ impl Default for State {
             tries: BTreeMap::new(),
             spent: BTreeSet::new(),
             nonces: BTreeMap::new(),
+            keys: Keys::default(),
             lane_tip: Digest::from([0; Digest::SIZE]),
             oracle: None,
             treasurer: None,
@@ -84,6 +87,7 @@ impl Write for State {
         self.tries.write(buf);
         self.spent.write(buf);
         self.nonces.write(buf);
+        self.keys.write(buf);
         self.lane_tip.write(buf);
         self.oracle.write(buf);
         self.treasurer.write(buf);
@@ -102,6 +106,7 @@ impl EncodeSize for State {
             + self.tries.encode_size()
             + self.spent.encode_size()
             + self.nonces.encode_size()
+            + self.keys.encode_size()
             + self.lane_tip.encode_size()
             + self.oracle.encode_size()
             + self.treasurer.encode_size()
@@ -123,6 +128,7 @@ impl Read for State {
             tries: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
             spent: BTreeSet::read_cfg(buf, &(any, ()))?,
             nonces: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
+            keys: Keys::read(buf)?,
             lane_tip: Digest::read(buf)?,
             oracle: Option::read(buf)?,
             treasurer: Option::read(buf)?,
@@ -134,14 +140,14 @@ impl Read for State {
 impl State {
     /// A chain without contracts, before its first block. See also
     /// [`genesis`](crate::market::genesis).
-    pub fn new(balances: BTreeMap<PublicKey, u64>) -> Self {
+    pub fn new(balances: BTreeMap<UserId, u64>) -> Self {
         let balances = balances.into_iter().map(|(user, x)| (Slot::Native(user), x)).collect();
         Self { balances, ..Self::default() }
     }
 
     /// A user's balance of the chain's own asset.
-    pub fn balance(&self, account: &PublicKey) -> u64 {
-        self.get(&Slot::Native(account.clone()))
+    pub fn balance(&self, account: &UserId) -> u64 {
+        self.get(&Slot::Native(*account))
     }
 
     /// The number in a slot.
@@ -167,8 +173,13 @@ impl State {
         self.spent.contains(request)
     }
 
+    /// The users' keys that this chain has seen.
+    pub fn keys(&self) -> &Keys {
+        &self.keys
+    }
+
     /// Nonce of the account's next payment.
-    pub fn nonce(&self, account: &PublicKey) -> u64 {
+    pub fn nonce(&self, account: &UserId) -> u64 {
         self.nonces.get(account).copied().unwrap_or(0)
     }
 
@@ -176,13 +187,17 @@ impl State {
     pub fn transfer(&mut self, asset: Asset, t: &Transfer) -> bool {
         let nonce = self.nonce(&t.from);
         let (from, to) = (self.balance(&t.from), self.balance(&t.to));
-        let [payer, payee] = [&t.from, &t.to].map(|user| Slot::Native(user.clone()));
+        let [payer, payee] = [&t.from, &t.to].map(|user| Slot::Native(*user));
         let locked = self.locks.contains(&payer) || self.locks.contains(&payee);
-        if t.asset != asset || t.nonce != nonce || locked || from < t.amount || !t.verify() {
+        if t.asset != asset || t.nonce != nonce || locked || from < t.amount {
+            return false;
+        }
+        if !t.verify_with(&self.keys) {
             return false;
         }
         let Some(to) = to.checked_add(t.amount) else { return false };
-        self.nonces.insert(t.from.clone(), nonce + 1);
+        self.nonces.insert(t.from, nonce + 1);
+        self.keys.learn_payer(t);
         if t.from != t.to {
             self.balances.insert(payer, from - t.amount);
             self.balances.insert(payee, to);
@@ -196,7 +211,7 @@ impl State {
         (request.bid(asset) >= self.min_bid).then_some(())?;
         let cost = request.cost(asset)?;
         let Some(fee) = request.fee.as_ref().filter(|_| cost > 0) else { return Some(vec![]) };
-        let payer = Slot::Native(fee.payer.clone());
+        let payer = Slot::Native(fee.payer);
         let left = self.get(&payer).checked_sub(cost)?;
         Some(vec![(payer, left), (Slot::Fees, self.get(&Slot::Fees).checked_add(cost)?)])
     }
@@ -232,9 +247,10 @@ impl State {
     /// Runs a program that only concerns this chain, or changes nothing if it fails.
     pub fn call(&mut self, asset: Asset, request: &Request) -> bool {
         let Ok(view) = self.preview(asset, request) else { return false };
-        if !request.verify_local(asset) {
+        if !request.verify_local(asset, &self.keys) {
             return false;
         }
+        self.keys.learn_owners(request);
         self.spent.insert(request.id());
         self.balances.extend(view.into_iter().map(|((_, slot), value)| (slot, value)));
         true
@@ -254,7 +270,7 @@ impl State {
     /// Charges a program for the next join. If the other chain left it out before, it has paid.
     pub(crate) fn admit(&mut self, asset: Asset, request: &Request) -> Option<Program> {
         let id = request.id();
-        if self.done(&id) || !request.verify() {
+        if self.done(&id) || !request.verify_with(&self.keys) {
             return None;
         }
         let tries = match self.tries.get(&id) {
@@ -265,6 +281,7 @@ impl State {
             }
         };
         self.tries.insert(id, tries);
+        self.keys.learn_owners(request);
         Some(Program { request: request.clone(), last: tries >= MAX_TRIES })
     }
 

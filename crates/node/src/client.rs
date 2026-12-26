@@ -4,18 +4,15 @@ use crate::{
     run::{Account, ChainStatus, Market, Status},
 };
 use anyhow::{Context as _, Result, bail, ensure};
+use chimera_lane::keys::PrivateKey;
 use chimera_merge::{
     market::PRICE_SCALE,
-    tx::{Asset, Fee, Op, Request, Transfer},
+    tx::{Asset, Fee, Op, Request, Transfer, User as _, UserId},
 };
 use commonware_codec::Encode;
-use commonware_cryptography::{
-    Signer as _,
-    ed25519::{PrivateKey, PublicKey},
-};
 use commonware_formatting::hex;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     str::FromStr,
     time::{Duration, Instant},
@@ -127,8 +124,8 @@ impl Client {
         self.users.get(user).with_context(missing)
     }
 
-    fn public(&self, user: &str) -> Result<PublicKey> {
-        Ok(self.key(user)?.public_key())
+    fn public(&self, user: &str) -> Result<UserId> {
+        Ok(self.key(user)?.id())
     }
 
     /// Sends to every validator of `chain`, since any of them may be down.
@@ -149,8 +146,25 @@ impl Client {
     /// Pays from one user to another.
     pub fn transfer(&self, asset: Asset, amount: u64, from: &str, to: &str) -> Result<()> {
         let nonce = self.account(asset, from)?.nonce;
-        let transfer = Transfer::sign(self.key(from)?, asset, &self.public(to)?, amount, nonce);
+        let (key, to) = (self.key(from)?, self.public(to)?);
+        let known = self.known([asset]).contains(&hex(&key.id().encode()));
+        let transfer = Transfer::sign_known(key, asset, &to, amount, nonce, known);
         self.post(asset, "/transfer", &transfer)
+    }
+
+    /// Users whose public keys every reachable validator of all these chains has seen, by id. Leaving
+    /// out a key that one chain does not know would waste the fee on the other.
+    fn known(&self, chains: impl IntoIterator<Item = Asset>) -> BTreeSet<String> {
+        let views = chains.into_iter().map(|chain| {
+            let views = self.views(chain);
+            let known = |id: &String| {
+                !views.is_empty()
+                    && views.iter().all(|v| v.accounts.get(id).is_some_and(|a| a.key_known))
+            };
+            let ids = self.users.values().map(|key| hex(&key.id().encode()));
+            ids.filter(known).collect::<BTreeSet<_>>()
+        });
+        views.reduce(|a, b| &a & &b).unwrap_or_default()
     }
 
     fn op(&self, text: &str) -> Result<Op> {
@@ -229,12 +243,17 @@ impl Client {
             bid_b: fee.bid_b.unwrap_or(least(Asset::B)),
         };
         let keys: Vec<_> = self.users.values().collect();
-        let request = Request::sign_paid(steps, rand::random(), Some(fee), &keys);
+        let unsigned = Request { ops: steps, nonce: 0, fee: None, signatures: Vec::new() };
+        let chains: BTreeSet<_> = unsigned.footprint().into_iter().map(|(c, _)| c).collect();
+        let known = self.known(chains);
+        let request = Request::sign_known(unsigned.ops, rand::random(), Some(fee), &keys, |user| {
+            known.contains(&hex(&user.encode()))
+        });
         if let Some(chain) = request.local() {
             self.post(chain, "/merge", &request)?;
             return Ok(request);
         }
-        ensure!(request.verify(), "only a single chain's program can set a price or withdraw fees");
+        ensure!(request.merges(), "only a single chain's program can set a price or withdraw fees");
         // Either chain may be down. The other one then aborts the merge.
         let results = [Asset::A, Asset::B].map(|chain| self.post(chain, "/merge", &request));
         if results.iter().all(Result::is_err) {
@@ -287,7 +306,7 @@ impl Client {
     /// Prints one validator's view, or everyone's.
     pub fn print_status(&self, only: Option<usize>) -> Result<()> {
         let names: BTreeMap<String, &String> =
-            self.users.iter().map(|(user, key)| (hex(&key.public_key().encode()), user)).collect();
+            self.users.iter().map(|(user, key)| (hex(&key.id().encode()), user)).collect();
         let all = 0..self.network.validators.len();
         for index in all.filter(|index| only.is_none_or(|one| one == *index)) {
             let Ok(status) = self.status(index) else {

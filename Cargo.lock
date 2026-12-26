@@ -694,6 +694,7 @@ dependencies = [
  "commonware-actor",
  "commonware-codec",
  "commonware-cryptography",
+ "commonware-cryptography-ml-dsa",
  "commonware-macros",
  "commonware-p2p",
  "commonware-runtime",
@@ -736,6 +737,7 @@ dependencies = [
  "clap",
  "commonware-codec",
  "commonware-cryptography",
+ "commonware-cryptography-ml-kem",
  "commonware-formatting",
  "commonware-p2p",
  "commonware-parallel",
@@ -1133,6 +1135,24 @@ dependencies = [
  "commonware-utils",
  "ml-dsa",
  "rand_core 0.10.1",
+ "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-ml-kem"
+version = "2026.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77aedb0d69742e95a01bebc89a175dae8aeb16fb17266b0b8f1989ff2fd46e08"
+dependencies = [
+ "aws-lc-sys 0.47.0",
+ "commonware-codec",
+ "commonware-cryptography",
+ "commonware-cryptography-keccak",
+ "commonware-macros",
+ "commonware-simd",
+ "commonware-utils",
+ "rand_core 0.10.1",
+ "subtle",
  "zeroize",
 ]
 

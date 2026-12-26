@@ -1,16 +1,14 @@
 //! A loan on chain A is liquidated with the swap pool on chain B, in one merged block.
 use chimera_lane::Chain;
+use chimera_lane::keys::PrivateKey;
 use chimera_merge::{
     market::{Contracts, Slot},
     merger::History,
     sim::World,
     state::State,
-    tx::{Asset, Fee, Op, Request},
+    tx::{Asset, Fee, Op, Request, User as _, UserId},
 };
-use commonware_cryptography::{
-    Signer as _,
-    ed25519::{PrivateKey, PublicKey},
-};
+use commonware_cryptography::Signer as _;
 use commonware_runtime::{
     Clock as _, Runner as _,
     deterministic::{self, Context},
@@ -43,15 +41,15 @@ async fn world(context: &Context) -> World {
     let lending = Contracts {
         cash: 100_000,
         price: 1_100_000,
-        oracle: Some(oracle().public_key()),
-        treasurer: Some(trader(0).public_key()),
+        oracle: Some(oracle().id()),
+        treasurer: Some(trader(0).id()),
         min_bid: 1,
         ..Contracts::default()
     };
-    let treasurer = Some(trader(0).public_key());
+    let treasurer = Some(trader(0).id());
     let reserves = [10_000_000, 8_440_000];
     let pool = Contracts { reserves, treasurer, min_bid: 1, ..Contracts::default() };
-    let purse = |key: PrivateKey, amount| (key.public_key(), amount);
+    let purse = |key: PrivateKey, amount| (key.id(), amount);
     let traders = || (0..TRADERS).map(|i| purse(trader(i), 1000));
     let mut accounts = [(); 2].map(|()| traders().collect::<BTreeMap<_, _>>());
     accounts[0].extend([purse(borrower(), 10_100), purse(oracle(), 100)]);
@@ -64,31 +62,31 @@ async fn world(context: &Context) -> World {
 }
 
 fn fee(payer: &PrivateKey, bid: u64) -> Option<Fee> {
-    Some(Fee { payer: payer.public_key(), bid_a: bid, bid_b: bid })
+    Some(Fee { payer: payer.id(), bid_a: bid, bid_b: bid })
 }
 
 /// Uses 6 slots.
 fn borrow() -> Request {
-    let (chain, account) = (Asset::A, borrower().public_key());
+    let (chain, account) = (Asset::A, borrower().id());
     let ops = vec![Op::Borrow { chain, account, amount: 8000, collateral: 10_000 }];
     Request::sign_paid(ops, 0, fee(&borrower(), 1), &[&borrower()])
 }
 
 fn price(price: u64) -> Request {
-    let ops = vec![Op::SetPrice { chain: Asset::A, oracle: oracle().public_key(), price }];
+    let ops = vec![Op::SetPrice { chain: Asset::A, oracle: oracle().id(), price }];
     Request::sign_paid(ops, 0, fee(&oracle(), 1), &[&oracle()])
 }
 
 /// A flash loan pays the debt, and the collateral pays the flash loan. Uses 7 slots on chain A and
 /// 5 on chain B.
 fn liquidation(nonce: u64, bid: u64) -> Request {
-    let me = || searcher().public_key();
+    let me = || searcher().id();
     let (a, b) = (Asset::A, Asset::B);
     let ops = vec![
         Op::Flash { chain: a, account: me(), amount: 8000 },
         Op::Liquidate {
             chain: a,
-            borrower: borrower().public_key(),
+            borrower: borrower().id(),
             account: me(),
             repay: 8000,
             seize: 10_000,
@@ -104,7 +102,7 @@ fn liquidation(nonce: u64, bid: u64) -> Request {
 /// Sells `amount` A on chain B, and leaves the proceeds there. Every trader uses the same pool.
 fn trade(i: u64, nonce: u64, amount: u64, bid: u64) -> Request {
     let key = trader(i);
-    let me = || key.public_key();
+    let me = || key.id();
     let ops = vec![
         Op::Cross { asset: Asset::A, to: Asset::B, from: me(), payee: me(), amount },
         Op::Swap { chain: Asset::B, account: me(), pays: Asset::A, amount, at_least: 1 },
@@ -117,11 +115,11 @@ fn settled(height: u64) -> impl Fn(&State, &History) -> bool {
 }
 
 fn debt(state: &State) -> u64 {
-    state.get(&Slot::Debt(borrower().public_key()))
+    state.get(&Slot::Debt(borrower().id()))
 }
 
 fn profit(state: &State) -> u64 {
-    state.get(&Slot::Bridged(searcher().public_key()))
+    state.get(&Slot::Bridged(searcher().id()))
 }
 
 /// Takes the loan, and lets the price of its collateral drop.
@@ -175,7 +173,7 @@ fn a_liquidation_uses_both_chains() {
         assert!(!result(&world, &early).await.0);
         let left = |chain: Chain| {
             let states = world.views(chain).into_iter();
-            states.map(|(s, _)| s.balance(&searcher().public_key())).collect::<Vec<_>>()
+            states.map(|(s, _)| s.balance(&searcher().id())).collect::<Vec<_>>()
         };
         assert!(left(Chain::A).iter().all(|x| *x == 100 - 7));
         assert!(left(Chain::B).iter().all(|x| *x == 100 - 5));
@@ -192,7 +190,7 @@ fn a_liquidation_uses_both_chains() {
         assert!(fast.0 || slow.1 < fast.1, "a lower bid won within one block");
         for (state, _) in world.views(Chain::A) {
             assert_eq!((debt(&state), profit(&state)), (0, 406));
-            assert_eq!(state.balance(&searcher().public_key()), 100 - 7 * (1 + 1 + 3));
+            assert_eq!(state.balance(&searcher().id()), 100 - 7 * (1 + 1 + 3));
             assert_eq!(state.get(&Slot::Cash), 100_000);
             assert_eq!(state.get(&Slot::Fees), 6 + 1 + 7 * 5);
         }
@@ -228,9 +226,9 @@ fn many_programs_share_one_lock() {
         for (chain, asset) in Chain::ALL.into_iter().zip([Asset::A, Asset::B]) {
             let cost = |r: &Request| r.cost(asset).unwrap();
             let paid = trades.iter().map(cost).sum::<u64>() + cost(&next);
-            let me = trader(0).public_key();
+            let me = trader(0).id();
             let before = world.views(chain)[0].0.balance(&me);
-            let ops = vec![Op::Withdraw { chain: asset, treasurer: me.clone(), amount: paid }];
+            let ops = vec![Op::Withdraw { chain: asset, treasurer: me, amount: paid }];
             world.request(&Request::sign_paid(ops, 0, fee(&trader(0), 1), &[&trader(0)]));
             let after = before + paid - 2;
             assert!(world.wait(chain, LIMIT, |s, _| s.balance(&me) == after).await);
@@ -249,10 +247,10 @@ fn spam_pays_and_does_not_hold_up_others() {
         // This one could pay for nothing, so nobody locks anything for it.
         let broke = PrivateKey::from_seed(999);
         let ops = vec![
-            Op::Flash { chain: Asset::A, account: broke.public_key(), amount: 1 },
+            Op::Flash { chain: Asset::A, account: broke.id(), amount: 1 },
             Op::Swap {
                 chain: Asset::B,
-                account: broke.public_key(),
+                account: broke.id(),
                 pays: Asset::A,
                 amount: 1,
                 at_least: 1,
@@ -348,22 +346,22 @@ fn power_loss(seed: u64) {
 
 #[test]
 fn strangers_cannot_spend_for_others() {
-    let victim: PublicKey = borrower().public_key();
-    let me = searcher().public_key();
+    let victim: UserId = borrower().id();
+    let me = searcher().id();
     let steal = |op| std::panic::catch_unwind(|| Request::sign(vec![op], 0, &[&searcher()]));
     let (chain, asset, amount) = (Asset::A, Asset::A, 1);
     let ops = [
-        Op::Move { chain, asset, from: victim.clone(), to: me.clone(), amount },
-        Op::Cross { asset, to: Asset::B, from: victim.clone(), payee: me, amount },
-        Op::Swap { chain, account: victim.clone(), pays: asset, amount, at_least: 0 },
-        Op::Borrow { chain, account: victim.clone(), amount, collateral: 1 },
-        Op::Repay { chain, account: victim.clone(), amount, collateral: 1 },
+        Op::Move { chain, asset, from: victim, to: me, amount },
+        Op::Cross { asset, to: Asset::B, from: victim, payee: me, amount },
+        Op::Swap { chain, account: victim, pays: asset, amount, at_least: 0 },
+        Op::Borrow { chain, account: victim, amount, collateral: 1 },
+        Op::Repay { chain, account: victim, amount, collateral: 1 },
         Op::Flash { chain, account: victim, amount },
     ];
     for op in ops {
         assert!(steal(op.clone()).is_err(), "{op:?} must need the victim's key");
     }
-    let ops = vec![Op::Require { chain, asset, account: searcher().public_key(), at_least: 0 }];
+    let ops = vec![Op::Require { chain, asset, account: searcher().id(), at_least: 0 }];
     let steal = || Request::sign_paid(ops, 0, fee(&borrower(), 1), &[&searcher()]);
     assert!(std::panic::catch_unwind(steal).is_err(), "nobody pays without agreeing");
 }
