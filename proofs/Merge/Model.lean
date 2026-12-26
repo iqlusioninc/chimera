@@ -56,11 +56,14 @@ def Request.bid (r : Request n) (c : Chain) : Nat :=
 /-- `Request::cost`: the bid for every slot that the program uses on the chain. -/
 def Request.cost (r : Request n) (c : Chain) : Nat := r.bid c * (footprint r.ops c).length
 
+/-- `Request::owners`. -/
+def Request.owns (r : Request n) (a : Fin n) : Bool :=
+  touches r.ops .A a || touches r.ops .B a || r.payer == some a
+
 /-- `Request::verify`. -/
 def Request.verify (r : Request n) : Bool :=
   !(footprint r.ops .A).isEmpty && !(footprint r.ops .B).isEmpty
-    && (List.finRange n).all fun a =>
-      !(touches r.ops .A a || touches r.ops .B a || r.payer == some a) || r.signers.contains a
+    && (List.finRange n).all fun a => !r.owns a || r.signers.contains a
 
 /-- `View` in `tx.rs`: balances of some accounts on both chains. -/
 abbrev View (n : Nat) := Chain → Fin n → Option Nat
@@ -227,10 +230,12 @@ structure State (n : Nat) where
   fees : Nat
   minBid : Nat
   minFee : Nat
+  keyFee : Nat
+  known : Fin n → Bool
 
 /-- `State::new`. -/
-def State.new (balance : Fin n → Nat) (minBid minFee : Nat) : State n :=
-  ⟨balance, none, 0, 0, 0, fun _ => 0, [], [], fun _ => 0, 0, minBid, minFee⟩
+def State.new (balance : Fin n → Nat) (minBid minFee keyFee : Nat) : State n :=
+  ⟨balance, none, 0, 0, 0, fun _ => 0, [], [], fun _ => 0, 0, minBid, minFee, keyFee, fun _ => false⟩
 
 def update {α : Type} (f : Fin n → α) (a : Fin n) (x : α) : Fin n → α :=
   fun i => if i = a then x else f i
@@ -241,27 +246,41 @@ def State.locks (c : Chain) (s : State n) (a : Fin n) : Bool :=
   | some j => used j.programs c a
   | none => false
 
+/-- `State::key_fees`. -/
+def State.keyFees (s : State n) (who : Fin n → Bool) : Nat :=
+  s.keyFee * (List.finRange n).countP fun a => who a && !s.known a
+
+/-- `Keys::learn`. -/
+def State.learn (s : State n) (who : Fin n → Bool) : State n :=
+  { s with known := fun a => s.known a || who a }
+
 /-- `State::transfer`. -/
 def State.transfer (c : Chain) (s : State n) (t : Transfer n) : Option (State n) :=
-  let paid := update s.balance t.src (s.balance t.src - (t.amount + t.fee))
+  let fee := t.fee + s.keyFees (· == t.src)
+  let paid := update s.balance t.src (s.balance t.src - (t.amount + fee))
   if t.asset != c || t.nonce != s.nonce t.src || s.locks c t.src || s.locks c t.dst
-      || decide (t.fee < s.minFee) || decide (s.balance t.src < t.amount + t.fee) || !t.signed
+      || decide (t.fee < s.minFee) || decide (s.balance t.src < t.amount + fee) || !t.signed
   then none
-  else if maxU64 < paid t.dst + t.amount || maxU64 < s.fees + t.fee then none
-  else some { s with
+  else if maxU64 < paid t.dst + t.amount || maxU64 < s.fees + fee then none
+  else some { s.learn (· == t.src) with
     nonce := update s.nonce t.src (s.nonce t.src + 1)
     balance := update paid t.dst (paid t.dst + t.amount)
-    fees := s.fees + t.fee }
+    fees := s.fees + fee }
 
-/-- `State::pay`. -/
+/-- `State::price`. -/
+def State.price (c : Chain) (s : State n) (r : Request n) : Nat := r.cost c + s.keyFees r.owns
+
+/-- `State::pay`, and learning the keys. -/
 def State.pay (c : Chain) (s : State n) (r : Request n) : Option (State n) :=
-  if r.bid c < s.minBid || maxU64 < r.cost c then none
+  if r.bid c < s.minBid || maxU64 < s.price c r then none
+  else if s.price c r = 0 then some (s.learn r.owns)
   else match r.payer with
-    | none => some s
+    | none => none
     | some p =>
-      if s.balance p < r.cost c || maxU64 < s.fees + r.cost c then none
-      else some { s with
-        balance := update s.balance p (s.balance p - r.cost c), fees := s.fees + r.cost c }
+      if s.balance p < s.price c r || maxU64 < s.fees + s.price c r then none
+      else some { s.learn r.owns with
+        balance := update s.balance p (s.balance p - s.price c r)
+        fees := s.fees + s.price c r }
 
 /-- `MAX_TRIES`. -/
 def maxTries : Nat := 3

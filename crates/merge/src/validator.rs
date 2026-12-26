@@ -283,7 +283,7 @@ mod tests {
             patience: Duration::ZERO,
             checkpoint: 1,
         };
-        let changes: [fn(&mut Setup); 8] = [
+        let changes: [fn(&mut Setup); 9] = [
             |s| s.accounts[0].clear(),
             |s| s.accounts.swap(0, 1),
             |s| s.contracts[0].cash = 1,
@@ -292,6 +292,7 @@ mod tests {
             |s| s.contracts[0].oracle = Some(UserId::new(&s.validators[0])),
             |s| s.contracts[0].treasurer = Some(UserId::new(&s.validators[0])),
             |s| s.contracts[0].min_fee = 1,
+            |s| s.contracts[0].key_fee = 1,
         ];
         for change in changes {
             let mut other = setup.clone();

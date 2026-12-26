@@ -28,7 +28,7 @@ def next (c : Chain) : Block 3 := ⟨c, 1, [], none⟩
 def lane : List (Merged 3) := [.execute (join .A) (join .B)]
 
 theorem finalized (c : Chain) :
-    Finalized c (.new (balance c) 1 1) lane (past c ++ next c :: []) where
+    Finalized c (.new (balance c) 1 1 0) lane (past c ++ next c :: []) where
   valid := by cases c <;> decide
   verified := by simp only [lane, List.mem_singleton, forall_eq]; decide
   genuine m hm j hj := by
@@ -38,7 +38,7 @@ theorem finalized (c : Chain) :
     cases c <;> (simp only [Merged.claim] at hj; exact hj)
 
 theorem past_runs (c : Chain) :
-    (run c (ofLane lane) (.new (balance c) 1 1) (past c)).isSome := by cases c <;> decide
+    (run c (ofLane lane) (.new (balance c) 1 1 0) (past c)).isSome := by cases c <;> decide
 def before (c : Chain) : State 3 := Option.get _ (past_runs c)
 
 theorem next_settles (c : Chain) : ((before c).settle c (ofLane lane) 1).isSome := by
@@ -49,7 +49,7 @@ def after (c : Chain) : State 3 := Option.get _ (next_settles c)
 the second one fails without undoing it, and the third one can still run later. All have paid. -/
 theorem good_merge :
     Settles lane 1 (.execute (join .A) (join .B)) ∧
-    (∀ c, Applies c (balance c) 1 1 lane 1 (before c) (after c)) ∧
+    (∀ c, Applies c (balance c) 1 1 0 lane 1 (before c) (after c)) ∧
     ((after .A).balance 0, (after .A).balance 1, (after .B).balance 0, (after .B).balance 1)
       = (900, 100, 90, 910) ∧
     ((after .A).fees, (after .B).fees) = (8, 6) ∧
@@ -63,7 +63,7 @@ the merge could create units of A's own asset. `genuine` in `Finalized` rules th
 def forged : Join 3 := { join .A with locked := [(0, 5000), (1, 0)] }
 
 theorem forged_claim_mints :
-    ((run .A (ofLane [.execute forged (join .B)]) (.new (balance .A) 1 1)
+    ((run .A (ofLane [.execute forged (join .B)]) (.new (balance .A) 1 1 0)
       (past .A ++ [next .A])).map fun s => decide (5000 < total s.balance)) = some true ∧
     total (balance .A) = 1010 ∧ (Merged.execute forged (join .B)).verify = true := by decide
 

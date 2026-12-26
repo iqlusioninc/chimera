@@ -102,8 +102,9 @@ Take a chain within its fault limit. Its partner can be faulty as a whole.
 | `abort_only_unlocks` | An abort releases the accounts and changes no balance. |
 | `supply_conserved` | Payments, fees and merges never create or destroy a chain's asset, whatever the partner claims. |
 | `locks_are_live` | An account is only ever locked by the chain's one open join, for a program that its owner signed. |
-| `locks_are_paid` | When a chain joins, each program that it did not join before pays its bid for every account it uses, at no less than the minimum. |
+| `locks_are_paid` | When a chain joins, each program that it did not join before pays its bid for every account it uses, at no less than the minimum, and for new keys. |
 | `payments_are_paid` | A chain collects the fee of every payment in a block, and none is below its minimum. |
+| `keys_are_paid` | In every state that a chain can reach, it has collected the price of every key it keeps. |
 | `never_again` | Once a chain has applied the merged block that settles a request, it never joins it again. |
 | `can_abort_alone` | A chain's own open join is all it needs for a valid abort. |
 | `lagging_agrees` | Learning more merged blocks never changes accounts already computed. |

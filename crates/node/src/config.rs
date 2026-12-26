@@ -73,6 +73,9 @@ pub struct Market {
     pub min_bid: u64,
     /// Least fee for a payment, in the chain's own asset.
     pub min_fee: u64,
+    /// What a payer owes on top for each user whose public key the chain has not seen, in the chain's
+    /// own asset. The chain keeps the key forever.
+    pub key_fee: u64,
 }
 
 /// Contents of `network.json`. Must be the same for every validator.
@@ -148,6 +151,7 @@ impl Network {
                 treasurer: market.treasurer.as_deref().map(parse).transpose()?,
                 min_bid: market.min_bid,
                 min_fee: market.min_fee,
+                key_fee: market.key_fee,
             };
         }
         ensure!(genesis(&accounts, &contracts).is_some(), "too much of an asset");
@@ -223,12 +227,12 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
         ("pool", 1000, 0),
         ("maker", 0, 1000),
         ("carol", 0, 0),
-        ("dave", 50, 50),
+        ("dave", 100, 100),
         ("borrower", 10_100, 0),
         ("searcher", 100, 100),
         ("oracle", 100, 0),
-        // Needs something to pay the fee of the first withdrawal.
-        ("treasurer", 2, 2),
+        // Needs something to pay for the first withdrawal and its key.
+        ("treasurer", 12, 12),
     ];
     let (mut oracle, mut treasurer) = (None, None);
     for (name, a, b) in users {
@@ -242,7 +246,7 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
             _ => {}
         }
     }
-    let common = Market { treasurer, min_bid: 1, min_fee: 1, ..Market::default() };
+    let common = Market { treasurer, min_bid: 1, min_fee: 1, key_fee: 10, ..Market::default() };
     let lending = Market { cash: 100_000, price: 1_100_000, oracle, ..common.clone() };
     let pool = Market { reserves: [10_000_000, 8_440_000], ..common };
     let network = Network {

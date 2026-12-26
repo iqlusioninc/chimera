@@ -92,6 +92,9 @@ Locking is not free. Each chain charges for the locks on its side, in its own as
 - Plain payments cost a fee that the payer signs, at least the chain's `min_fee`. When a block is full,
   higher fees go first. Validators only queue payments that the payer can afford, at most 64 for each
   account.
+- A chain stores the public key of everyone who signs something on it, 2 KB each, forever. So the payer
+  owes `key_fee` on top for each new key, once. A program's payer pays for all who sign it, on both
+  chains if it needs both. Receiving money needs no key.
 
 The fees collect on each chain. Its treasurer, a user named when the network starts, can take them out
 with a program like `withdraw A 20 treasurer`. This never happens in a merged block, so it cannot hold up
@@ -124,7 +127,7 @@ searcher who owns nothing but small change for fees signs this program:
 | `require B@A 8300 searcher` | A | Fails everything unless at least 300 B are left as profit |
 
 At the end the market takes back its 8000 B, and the searcher keeps 406 B. At the lowest bids, the fees
-are 7 A and 5 B. No chain could accept its part
+are 7 A and 5 B, and once 10 of each for the searcher's key. No chain could accept its part
 alone: chain A would never get its loan back, and nobody on chain B would have any A to sell.
 
 - **Who has to agree:** everyone whose balance the program touches, here only the searcher. The rules of
@@ -355,8 +358,8 @@ after 0.3 s instead of 1.8 s.
 - Votes are individual ML-DSA signatures, with no aggregation. A certificate from 5 validators has
   17 KB, and one from 86, the quorum of the largest chain, 285 KB.
 - A chain keeps the key of everyone who ever sent it a transaction, 2 KB each. So a state can hold about
-  500,000 such users before it is too large to sync. Every new key costs its
-  owner a fee, but a flat one, whatever it adds to the state.
+  500,000 such users before it is too large to sync. Whoever fills it pays `key_fee` each time,
+  so that has to be high enough. Nobody gets it back, and keys are never removed.
 - If a user leaves out a key that only one chain knows, that chain charges for the program, but it never
   runs. The client avoids this.
 - A block has room for 1 MiB of transactions, about 150 programs with two signatures each. If more are
@@ -364,9 +367,9 @@ after 0.3 s instead of 1.8 s.
   paying. With 256 always waiting, 5 of about 5800 did.
 - Merged blocks run one at a time, and each chain's join locks its accounts until a merged block closes it.
   While a partner is down, that takes several rounds, and programs that arrive meanwhile wait.
-- Whoever pays can still hold a pool or a price for one merged block at a time. The minimum bid and
-  the minimum fee are fixed when a network starts. They do not rise with demand, so they have to be high
-  enough.
+- Whoever pays can still hold a pool or a price for one merged block at a time. The minimum bid, the
+  minimum fee and the price of a key are fixed when a network starts. They do not rise with demand, so
+  they have to be high enough.
 - One key per chain can withdraw all its fees, and it cannot be replaced. Nothing pays validators
   automatically.
 - A program pays even if it fails because the partner is down or a faulty leader aborts.

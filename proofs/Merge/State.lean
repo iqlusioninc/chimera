@@ -59,12 +59,30 @@ theorem Held.lookup {c : Chain} {s : State n} {j : Join n} (h : Held c s j) (a :
 
 /-! ## Payments and fees -/
 
+/-- How many users' keys a chain keeps. -/
+def State.keys (s : State n) : Nat := (List.finRange n).countP s.known
+
+theorem countP_learn {α : Type} (known who : α → Bool) (l : List α) :
+    l.countP (fun a => known a || who a) =
+      l.countP known + l.countP (fun a => who a && !known a) := by
+  induction l with
+  | nil => rfl
+  | cons a l ih =>
+    simp only [List.countP_cons, ih]
+    cases known a <;> cases who a <;> simp <;> omega
+
+/-- New keys cost what the chain charges for them. -/
+theorem keyFees_eq (s : State n) (who : Fin n → Bool) :
+    s.keyFee * (s.learn who).keys = s.keyFee * s.keys + s.keyFees who := by
+  simp only [State.keys, State.learn, State.keyFees, countP_learn, Nat.mul_add]
+
 theorem transfer_spec {c : Chain} {s s' : State n} {t : Transfer n}
     (ht : s.transfer c t = some s') :
     s'.openJoin = s.openJoin ∧ s'.laneHeight = s.laneHeight ∧ s'.joined = s.joined ∧
       s'.closed = s.closed ∧ s'.spent = s.spent ∧ s'.supply = s.supply ∧
       (∀ a, s.locks c a = true → s'.balance a = s.balance a) ∧
-      s'.minFee = s.minFee ∧ s'.fees = s.fees + t.fee ∧ s.minFee ≤ t.fee := by
+      s'.minFee = s.minFee ∧ s'.keyFee = s.keyFee ∧
+      s'.fees + s.keyFee * s.keys = s.fees + t.fee + s.keyFee * s'.keys ∧ s.minFee ≤ t.fee := by
   simp only [State.transfer] at ht
   split at ht
   · simp at ht
@@ -74,15 +92,20 @@ theorem transfer_spec {c : Chain} {s s' : State n} {t : Transfer n}
   split at ht
   · simp at ht
   simp only [Option.some.injEq] at ht; subst ht
-  refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, ?_, rfl, rfl, hf⟩
-  · have h1 := total_update s.balance t.src (s.balance t.src - (t.amount + t.fee))
-    have h2 := total_update (update s.balance t.src (s.balance t.src - (t.amount + t.fee))) t.dst
-      (update s.balance t.src (s.balance t.src - (t.amount + t.fee)) t.dst + t.amount)
+  refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, ?_, rfl, rfl, ?_, hf⟩
+  · have h1 := total_update s.balance t.src
+      (s.balance t.src - (t.amount + (t.fee + s.keyFees (· == t.src))))
+    have h2 := total_update (update s.balance t.src
+      (s.balance t.src - (t.amount + (t.fee + s.keyFees (· == t.src))))) t.dst
+      (update s.balance t.src
+        (s.balance t.src - (t.amount + (t.fee + s.keyFees (· == t.src)))) t.dst + t.amount)
     simp only [State.supply]; omega
   · intro a ha
     have e1 : a ≠ t.src := fun e => by rw [e, hs] at ha; cases ha
     have e2 : a ≠ t.dst := fun e => by rw [e, hd] at ha; cases ha
     simp [update, e1, e2]
+  · have := keyFees_eq s (· == t.src)
+    simp only [State.keys, State.learn] at this ⊢; omega
 
 theorem Inv.keep {c : Chain} {s s' : State n} (h : Inv c s) (ho : s'.openJoin = s.openJoin)
     (hj : s'.joined = s.joined) (hc : s'.closed = s.closed)
@@ -100,17 +123,19 @@ theorem transfers_spec {c : Chain} (l : List (Transfer n)) {s s' : State n}
     (h : l.foldlM (State.transfer c) s = some s') :
     s'.laneHeight = s.laneHeight ∧ s'.joined = s.joined ∧ s'.closed = s.closed ∧
       s'.openJoin = s.openJoin ∧ s'.spent = s.spent ∧ s'.supply = s.supply ∧
-      (Inv c s → Inv c s') ∧ s'.fees = s.fees + (l.map (·.fee)).sum ∧
+      (Inv c s → Inv c s') ∧ s'.keyFee = s.keyFee ∧
+      s'.fees + s.keyFee * s.keys = s.fees + (l.map (·.fee)).sum + s.keyFee * s'.keys ∧
       ∀ t ∈ l, s.minFee ≤ t.fee := by
   induction l generalizing s with
-  | nil => simp at h; subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, id, by simp, by simp⟩
+  | nil => simp at h; subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, id, rfl, by simp, by simp⟩
   | cons t l ih =>
     simp only [List.foldlM_cons, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
     obtain ⟨u, hu, h⟩ := h
-    obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8, a9⟩ := ih h
-    obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8, b9, b10⟩ := transfer_spec hu
+    obtain ⟨a1, a2, a3, a4, a5, a6, a7, k, a8, a9⟩ := ih h
+    obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8, k', b9, b10⟩ := transfer_spec hu
     refine ⟨a1.trans b2, a2.trans b3, a3.trans b4, a4.trans b1, a5.trans b5, a6.trans b6,
-      fun i => a7 (i.keep b1 b3 b4 b7), by rw [a8, b9]; simp; omega, fun x hx => ?_⟩
+      fun i => a7 (i.keep b1 b3 b4 b7), k.trans k',
+      by rw [k'] at a8; simp only [List.map_cons, List.sum_cons]; omega, fun x hx => ?_⟩
     rcases List.mem_cons.mp hx with rfl | hx
     · exact b10
     · exact b8 ▸ a9 x hx
@@ -119,25 +144,34 @@ theorem transfers_spec {c : Chain} (l : List (Transfer n)) {s s' : State n}
 theorem pay_spec {c : Chain} {s s' : State n} {r : Request n} (h : s.pay c r = some s') :
     s'.openJoin = s.openJoin ∧ s'.laneHeight = s.laneHeight ∧ s'.joined = s.joined ∧
       s'.closed = s.closed ∧ s'.spent = s.spent ∧ s'.supply = s.supply ∧ s'.tries = s.tries ∧
-      s'.minBid = s.minBid ∧ s'.fees = s.fees + r.cost c ∧ s.minBid ≤ r.bid c := by
+      s'.minBid = s.minBid ∧ s'.keyFee = s.keyFee ∧
+      s'.fees + s.keyFee * s.keys = s.fees + r.cost c + s.keyFee * s'.keys ∧
+      s.minBid ≤ r.bid c := by
+  have keys := keyFees_eq s r.owns
   simp only [State.pay] at h
   split at h
   · simp at h
   rename_i hm
   simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hm
   split at h
-  · rename_i hp
-    simp at h; subst h
-    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by simp [Request.cost, Request.bid, hp], hm.1⟩
-  · rename_i p hp
-    split at h
-    · simp at h
-    rename_i hb
-    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hb
-    simp at h; subst h
-    refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, rfl, rfl, rfl, hm.1⟩
-    have := total_update s.balance p (s.balance p - r.cost c)
+  · rename_i h0
+    simp only [Option.some.injEq] at h; subst h
+    refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, hm.1⟩
+    simp only [State.price] at h0
+    have : (s.learn r.owns).fees = s.fees := rfl
+    omega
+  split at h
+  · simp at h
+  rename_i p hp
+  split at h
+  · simp at h
+  rename_i hb
+  simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hb
+  simp only [Option.some.injEq] at h; subst h
+  refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, rfl, rfl, rfl, ?_, hm.1⟩
+  · have := total_update s.balance p (s.balance p - s.price c r)
     simp only [State.supply]; omega
+  · simp only [State.keys, State.learn, State.price] at keys ⊢; omega
 
 /-- What the programs pay that a chain has not joined before. -/
 def newCost (c : Chain) (tries : List (Id n)) (rs : List (Request n)) : Nat :=
@@ -147,14 +181,15 @@ theorem admitAll_spec {c : Chain} (rs : List (Request n)) {s s' : State n} {ps :
     (h : s.admitAll c rs = some (s', ps)) :
     s'.openJoin = s.openJoin ∧ s'.laneHeight = s.laneHeight ∧ s'.joined = s.joined ∧
       s'.closed = s.closed ∧ s'.spent = s.spent ∧ s'.supply = s.supply ∧
-      ps.map (·.request) = rs ∧ (∀ r ∈ rs, r.verify = true ∧ r.id ∉ s.spent) ∧
-      ((rs.map (·.id)).Nodup → s'.fees = s.fees + newCost c s.tries rs ∧
+      s'.keyFee = s.keyFee ∧ ps.map (·.request) = rs ∧ (∀ r ∈ rs, r.verify = true ∧ r.id ∉ s.spent) ∧
+      ((rs.map (·.id)).Nodup → 
+        s'.fees + s.keyFee * s.keys = s.fees + newCost c s.tries rs + s.keyFee * s'.keys ∧
         ∀ r ∈ rs, r.id ∈ s.tries ∨ s.minBid ≤ r.bid c) := by
   induction rs generalizing s ps with
   | nil =>
     simp only [State.admitAll, Option.some.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
-    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, by simp, by simp [newCost]⟩
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by simp, by simp [newCost]⟩
   | cons r rs ih =>
     simp only [State.admitAll] at h
     split at h
@@ -176,24 +211,25 @@ theorem admitAll_spec {c : Chain} (rs : List (Request n)) {s s' : State n} {ps :
     rename_i w hw
     simp only [Option.some.injEq, Prod.mk.injEq] at hu
     obtain ⟨rfl, rfl⟩ := hu
-    obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8, a9⟩ := ih hv
+    obtain ⟨a1, a2, a3, a4, a5, a6, k, a7, a8, a9⟩ := ih hv
     have hpay : w.openJoin = s.openJoin ∧ w.laneHeight = s.laneHeight ∧ w.joined = s.joined ∧
         w.closed = s.closed ∧ w.spent = s.spent ∧ w.supply = s.supply ∧ w.tries = s.tries ∧
-        w.minBid = s.minBid ∧
-        w.fees = s.fees + (if s.tries.contains r.id then 0 else r.cost c) ∧
+        w.minBid = s.minBid ∧ w.keyFee = s.keyFee ∧
+        w.fees + s.keyFee * s.keys =
+          s.fees + (if s.tries.contains r.id then 0 else r.cost c) + s.keyFee * w.keys ∧
         (r.id ∈ s.tries ∨ s.minBid ≤ r.bid c) := by
       split at hw
       · rename_i h0
         have h0 := List.count_eq_zero.mp h0
-        obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8, b9, b10⟩ := pay_spec hw
-        exact ⟨b1, b2, b3, b4, b5, b6, b7, b8, by simpa [h0] using b9, .inr b10⟩
+        obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8, k', b9, b10⟩ := pay_spec hw
+        exact ⟨b1, b2, b3, b4, b5, b6, b7, b8, k', by simpa [h0] using b9, .inr b10⟩
       · rename_i h0
         have h0 : r.id ∈ s.tries := List.count_pos_iff.mp (by omega)
         simp at hw; subst hw
-        exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by simp [h0], .inl h0⟩
-    obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8, b9, b10⟩ := hpay
+        exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by simp [h0], .inl h0⟩
+    obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8, k', b9, b10⟩ := hpay
     refine ⟨a1.trans b1, a2.trans b2, a3.trans b3, a4.trans b4, a5.trans b5, a6.trans b6,
-      by simp [a7], ?_, ?_⟩
+      k.trans k', by simp [a7], ?_, ?_⟩
     · intro x hx
       simp only [List.mem_cons] at hx
       rcases hx with rfl | hx
@@ -210,7 +246,11 @@ theorem admitAll_spec {c : Chain} (rs : List (Request n)) {s s' : State n} {ps :
         simp [ne x hx, b7]
       constructor
       · simp only at f
-        rw [f, same, b9]; simp only [newCost, List.map_cons, List.sum_cons]; omega
+        rw [same, k'] at f
+        have e : newCost c s.tries (r :: rs) =
+            (if s.tries.contains r.id then 0 else r.cost c) + newCost c s.tries rs := by
+          simp [newCost]
+        rw [e]; simp only [State.keys] at f b9 ⊢; omega
       · intro x hx
         simp only [List.mem_cons] at hx
         rcases hx with rfl | hx
@@ -227,7 +267,8 @@ theorem join_spec {c : Chain} {s s' : State n} {rs : List (Request n)} {j : Join
       s'.joined = s.joined + 1 ∧ s'.closed = s.closed ∧ s'.laneHeight = s.laneHeight ∧
       s'.spent = s.spent ∧ s'.supply = s.supply ∧ verifyJoin c j = true ∧
       (∀ p ∈ j.locked, s'.balance p.1 = p.2) ∧ (∀ id ∈ ids j.programs, id ∉ s.spent) ∧
-      s'.fees = s.fees + newCost c s.tries rs ∧
+      s'.keyFee = s.keyFee ∧
+      s'.fees + s.keyFee * s.keys = s.fees + newCost c s.tries rs + s.keyFee * s'.keys ∧
       ∀ r ∈ rs, r.id ∈ s.tries ∨ s.minBid ≤ r.bid c := by
   simp only [State.join] at h
   split at h
@@ -241,9 +282,9 @@ theorem join_spec {c : Chain} {s s' : State n} {rs : List (Request n)} {j : Join
   rename_i u ps hu
   simp only [Option.some.injEq, Prod.mk.injEq] at h
   obtain ⟨rfl, rfl⟩ := h
-  obtain ⟨_, a2, a3, a4, a5, a6, a7, a8, a9⟩ := admitAll_spec rs hu
+  obtain ⟨_, a2, a3, a4, a5, a6, k, a7, a8, a9⟩ := admitAll_spec rs hu
   have hids : ids ps = rs.map (·.id) := by rw [← a7]; simp [ids]
-  refine ⟨hj, by simp [a3], rfl, by simp [a3], a4, a2, a5, a6, ?_, ?_, ?_, (a9 hn).1, (a9 hn).2⟩
+  refine ⟨hj, by simp [a3], rfl, by simp [a3], a4, a2, a5, a6, ?_, ?_, ?_, k, (a9 hn).1, (a9 hn).2⟩
   · have ne : ps ≠ [] := fun e => he (by rw [← a7, e]; rfl)
     have hv : ∀ p ∈ ps, p.request.verify = true := fun p hp =>
       (a8 p.request (by rw [← a7]; exact List.mem_map_of_mem hp)).1
@@ -362,6 +403,18 @@ theorem advance_keeps (c : Chain) (h : History n) (s : State n) (k d : Nat) :
     split
     · exact ⟨ih.1, ih.2.1, ih.2.2.1, fun id hi => by
         simp only [State.apply, List.mem_append]; exact .inr (ih.2.2.2 id hi)⟩
+    · exact ih
+
+/-- Merged blocks change neither fees nor keys. -/
+theorem advance_fees (c : Chain) (h : History n) (s : State n) (k d : Nat) :
+    (s.advance c h k d).keyFee = s.keyFee ∧ (s.advance c h k d).known = s.known ∧
+      (s.advance c h k d).fees = s.fees := by
+  induction d with
+  | zero => exact ⟨rfl, rfl, rfl⟩
+  | succ d ih =>
+    simp only [State.advance]
+    split
+    · exact ih
     · exact ih
 
 /-- Requests that a merged block settles are spent once a chain applied it. -/

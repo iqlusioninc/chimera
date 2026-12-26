@@ -44,6 +44,8 @@ pub struct State {
     pub(crate) min_bid: u64,
     /// Least fee for a payment. Never changes.
     pub(crate) min_fee: u64,
+    /// What it costs to add a user's key to `keys`. Never changes.
+    pub(crate) key_fee: u64,
 }
 
 /// Why a program cannot run now.
@@ -75,6 +77,7 @@ impl Default for State {
             treasurer: None,
             min_bid: 0,
             min_fee: 0,
+            key_fee: 0,
         }
     }
 }
@@ -96,6 +99,7 @@ impl Write for State {
         self.treasurer.write(buf);
         self.min_bid.write(buf);
         self.min_fee.write(buf);
+        self.key_fee.write(buf);
     }
 }
 
@@ -116,6 +120,7 @@ impl EncodeSize for State {
             + self.treasurer.encode_size()
             + self.min_bid.encode_size()
             + self.min_fee.encode_size()
+            + self.key_fee.encode_size()
     }
 }
 
@@ -139,6 +144,7 @@ impl Read for State {
             treasurer: Option::read(buf)?,
             min_bid: u64::read(buf)?,
             min_fee: u64::read(buf)?,
+            key_fee: u64::read(buf)?,
         })
     }
 }
@@ -189,9 +195,20 @@ impl State {
         self.nonces.get(account).copied().unwrap_or(0)
     }
 
+    /// What it costs to remember the keys of these users. Those that are known are free.
+    fn key_fees(&self, users: &[UserId]) -> Option<u64> {
+        let new = users.iter().filter(|user| !self.keys.contains(user)).count();
+        self.key_fee.checked_mul(new as u64)
+    }
+
+    /// What the chain gets for a payment, including for a new key.
+    fn charge(&self, t: &Transfer) -> Option<u64> {
+        t.fee.checked_add(self.key_fees(&[t.from])?)
+    }
+
     /// Whether the payment offers enough, and the payer has enough for it now.
     pub(crate) fn affords(&self, t: &Transfer) -> bool {
-        let cost = t.amount.checked_add(t.fee);
+        let cost = self.charge(t).and_then(|charge| charge.checked_add(t.amount));
         t.fee >= self.min_fee && cost.is_some_and(|cost| cost <= self.balance(&t.from))
     }
 
@@ -206,9 +223,10 @@ impl State {
         if !self.expects(asset, t) {
             return false;
         }
-        let left = self.balance(&t.from) - t.amount - t.fee;
+        let charge = self.charge(t).expect("affordable");
+        let left = self.balance(&t.from) - t.amount - charge;
         let has = if t.from == t.to { left } else { self.balance(&t.to) };
-        let fees = self.get(&Slot::Fees).checked_add(t.fee);
+        let fees = self.get(&Slot::Fees).checked_add(charge);
         let (Some(to), Some(fees)) = (has.checked_add(t.amount), fees) else { return false };
         if !t.verify_with(&self.keys) {
             return false;
@@ -217,19 +235,27 @@ impl State {
         self.keys.learn_payer(t);
         self.balances.insert(Slot::Native(t.from), left);
         self.balances.insert(Slot::Native(t.to), to);
-        if t.fee > 0 {
+        if charge > 0 {
             self.balances.insert(Slot::Fees, fees);
         }
         true
+    }
+
+    /// What a program pays the chain: its bid for every slot, and for keys that are new. `None` if that
+    /// is more than any balance.
+    pub fn price(&self, asset: Asset, request: &Request) -> Option<u64> {
+        request.cost(asset)?.checked_add(self.key_fees(&request.owners())?)
     }
 
     /// What paying for the program would change, or `None` if it bids too little or the payer does
     /// not have enough.
     fn pay(&self, asset: Asset, request: &Request) -> Option<Vec<(Slot, u64)>> {
         (request.bid(asset) >= self.min_bid).then_some(())?;
-        let cost = request.cost(asset)?;
-        let Some(fee) = request.fee.as_ref().filter(|_| cost > 0) else { return Some(vec![]) };
-        let payer = Slot::Native(fee.payer);
+        let cost = self.price(asset, request)?;
+        if cost == 0 {
+            return Some(vec![]);
+        }
+        let payer = Slot::Native(request.fee.as_ref()?.payer);
         let left = self.get(&payer).checked_sub(cost)?;
         Some(vec![(payer, left), (Slot::Fees, self.get(&Slot::Fees).checked_add(cost)?)])
     }
@@ -295,11 +321,11 @@ impl State {
             Some(tries) => tries + 1,
             None => {
                 self.balances.extend(self.pay(asset, request)?);
+                self.keys.learn_owners(request);
                 1
             }
         };
         self.tries.insert(id, tries);
-        self.keys.learn_owners(request);
         Some(Program { request: request.clone(), last: tries >= MAX_TRIES })
     }
 
