@@ -1,5 +1,5 @@
 use crate::{
-    fetch::{Allowance, Area},
+    fetch::{Allowance, Area, Fetch, Index},
     wire::{Content, Have, Key, MAX_REFS, Packet, Signed, block_digest},
 };
 use bytes::Bytes;
@@ -26,6 +26,9 @@ const SUBMISSIONS: u32 = 1000;
 const SUMMARIES: u32 = 1000;
 /// Bytes sent in answers to requests and summaries.
 const ANSWERS: u32 = 4 << 20;
+
+/// Bytes sent at once to a validator that is behind, rounded up to whole instances.
+const FETCHED: usize = 1 << 20;
 
 /// The replicated application above the lane.
 pub trait Application: Send + 'static {
@@ -95,7 +98,8 @@ pub struct Config {
     /// Rounds double in length up to this, then grow by an eighth each. Also the idle sync
     /// interval.
     pub max_timeout: Duration,
-    /// Finished heights kept in memory to help slow peers.
+    /// Finished heights kept in memory for peers that miss a few messages. Older ones are read
+    /// from the log.
     pub retention: u64,
 }
 
@@ -115,6 +119,8 @@ pub struct Output {
     pub records: Vec<Signed>,
     /// Make the log durable before sending anything.
     pub sync: bool,
+    /// Then send the messages at these positions of the log. The first record ever is at zero.
+    pub stored: Vec<(PublicKey, Vec<u64>)>,
     /// Then send these.
     pub packets: Vec<(Target, Packet)>,
 }
@@ -192,8 +198,10 @@ impl Instance {
     }
 }
 
-/// How much a peer may still ask for.
+/// What this validator knows about a peer, and how much the peer may still ask for.
 struct Peer {
+    /// The next height each chain has to decide, according to the peer.
+    heights: [u64; 2],
     /// Whether it sent something that correct validators never pass on.
     ignored: bool,
     submissions: Allowance,
@@ -210,6 +218,11 @@ pub struct Node<A> {
     /// Next undecided instance of each chain this validator belongs to.
     cursors: [Option<Key>; 2],
     peers: Vec<Peer>,
+    /// The current attempt to catch up, if this validator is behind.
+    fetch: Option<Fetch>,
+    /// Whom it asked last.
+    asked: usize,
+    index: Index,
     heartbeat: SystemTime,
     /// Time of the last call that passed one.
     now: SystemTime,
@@ -229,6 +242,7 @@ impl<A: Application> Node<A> {
         let first = Key { height: 1, parent: config.genesis };
         let cursors = Chain::ALL.map(|c| config.graph.is_member(c, me).then_some(first));
         let peer = |_| Peer {
+            heights: [0; 2],
             ignored: false,
             submissions: Allowance::new(SUBMISSIONS, now),
             summaries: Allowance::new(SUMMARIES, now),
@@ -242,6 +256,9 @@ impl<A: Application> Node<A> {
             instances: BTreeMap::new(),
             cursors,
             peers,
+            fetch: None,
+            asked: me,
+            index: Index::default(),
             heartbeat: now,
             now,
             output: Output::default(),
@@ -251,6 +268,7 @@ impl<A: Application> Node<A> {
         // nothing relied on it yet, so set it aside until something does.
         let mut aside: BTreeMap<Key, Area> = BTreeMap::new();
         for signed in log {
+            node.index.append(&signed);
             let key = signed.key;
             // Finished instances may have been dropped again during replay.
             let Some(instance) = node.instances.get_mut(&key) else { continue };
@@ -346,6 +364,17 @@ impl<A: Application> Node<A> {
                     }
                 }
             }
+            Packet::Fetch(height) => {
+                if limits.summaries.any(now) && limits.answers.any(now) {
+                    limits.summaries.spend(1);
+                    let (positions, bytes) = self.index.from(height, FETCHED);
+                    limits.answers.spend(bytes);
+                    self.output.stored.push((from.clone(), positions));
+                    // Says how far this validator is, and that the answer ends here.
+                    let newest = self.active().into_iter().max_by_key(|key| key.height);
+                    self.announce(newest.expect("in a chain"), Target::One(from.clone()), true);
+                }
+            }
             Packet::Submit(item) => {
                 if limits.submissions.any(now) {
                     limits.submissions.spend(1);
@@ -370,6 +399,7 @@ impl<A: Application> Node<A> {
                     && instance.propose_at > self.now;
                 instance.deadline.map(|d| if waits { d.min(instance.propose_at) } else { d })
             })
+            .chain(self.fetch.as_ref().map(|fetch| fetch.deadline))
             .fold(self.heartbeat, SystemTime::min)
     }
 
@@ -410,6 +440,54 @@ impl<A: Application> Node<A> {
                 self.propose(key);
             }
         }
+        self.catch_up();
+    }
+
+    /// Asks a peer for the next blocks if this validator is behind. Peers take turns, so that
+    /// faulty ones cannot hold it up for long.
+    fn catch_up(&mut self) {
+        let behind = Chain::ALL.into_iter().filter(|c| self.ahead(*c).next().is_some());
+        let height = |chain: &Chain| self.cursors[chain.index()].map(|key| key.height);
+        let Some(chain) = behind.min_by_key(height) else {
+            self.fetch = None;
+            return;
+        };
+        let key = self.cursors[chain.index()].expect("is behind");
+        if let Some(fetch) = &self.fetch
+            && self.now < fetch.deadline
+            && !(fetch.answered && fetch.key != key)
+        {
+            return;
+        }
+        let (n, asked) = (self.peers.len(), self.asked);
+        let turn = |peer: &usize| (peer + n - asked - 1) % n;
+        let peer = self.ahead(chain).min_by_key(turn).expect("is behind");
+        debug!(height = key.height, peer, "catching up");
+        self.asked = peer;
+        self.fetch = Some(Fetch::new(peer, key, self.now + self.config.timeout));
+        let target = Target::One(self.config.validators[peer].clone());
+        self.output.packets.push((target, Packet::Fetch(key.height)));
+    }
+
+    /// Peers that say `chain` has decided more than one block that this validator, a member, has
+    /// not. The messages for a single one are usually on their way already.
+    fn ahead(&self, chain: Chain) -> impl Iterator<Item = usize> {
+        let next = self.cursors[chain.index()].map(|key| key.height.saturating_add(1));
+        let peers = self.peers.iter().enumerate();
+        let ahead = peers.filter(move |(i, peer)| {
+            next.is_some_and(|next| peer.heights[chain.index()] > next)
+                && self.config.graph.is_member(chain, *i)
+                && !peer.ignored
+        });
+        ahead.map(|(i, _)| i)
+    }
+
+    /// Whether correct peers are far ahead of this instance. Then [`Self::catch_up`] gets
+    /// everything, and there is no need to ask all of them about it.
+    fn passed(&self, key: Key) -> bool {
+        let graph = &self.config.graph;
+        let passed = |c: &Chain| self.ahead(*c).count() > graph.faults(*c);
+        Chain::ALL.iter().any(|c| self.cursors[c.index()] == Some(key) && passed(c))
     }
 
     /// The instances this validator's own chains are working on.
@@ -470,7 +548,7 @@ impl<A: Application> Node<A> {
         instance.expired = false;
         // A later leader first waits for the votes that others cast before they got here.
         instance.propose_at = if round == 0 { now } else { now + length / 4 };
-        if round > 0 {
+        if round > 0 && !self.passed(key) {
             self.remind(key);
         }
         self.settle(key);
@@ -489,7 +567,8 @@ impl<A: Application> Node<A> {
         let instance = &self.instances[&key];
         let mut tips = instance.acceptor.proposal_refs();
         tips.truncate(MAX_REFS);
-        let have = Have { key, round: instance.round, tips, reply };
+        let heights = self.cursors.map(|cursor| cursor.map_or(0, |key| key.height));
+        let have = Have { key, round: instance.round, tips, heights, reply };
         self.output.packets.push((target, Packet::Have(have)));
     }
 
@@ -508,10 +587,31 @@ impl<A: Application> Node<A> {
 
     fn on_message(&mut self, from: &PublicKey, peer: usize, signed: Signed) {
         let key = signed.key;
-        let Some(instance) = self.instances.get(&key) else { return };
+        if self.instances.contains_key(&key)
+            && let Some(fetch) = self.fetch.as_mut().filter(|fetch| fetch.peer == peer)
+        {
+            fetch.hold(signed.id(), &signed);
+        }
+        let (mut arrived, mut missing) = (vec![(peer, signed)], Vec::new());
+        while let Some((peer, signed)) = arrived.pop() {
+            for id in self.take_in(peer, signed) {
+                let fetch = self.fetch.as_ref();
+                match fetch.and_then(|fetch| Some((fetch.peer, fetch.held(&id)?.clone()))) {
+                    Some(held) => arrived.push(held),
+                    None => missing.push(id),
+                }
+            }
+        }
+        self.request(from, key, missing);
+    }
+
+    /// Handles a message that came from `peer`, and returns which messages it still needs.
+    fn take_in(&mut self, peer: usize, signed: Signed) -> Vec<Digest> {
+        let key = signed.key;
+        let Some(instance) = self.instances.get(&key) else { return vec![] };
         let (id, signer) = (signed.id(), signed.signer as usize);
         if instance.signed.contains_key(&id) {
-            return;
+            return vec![];
         }
         // Hold it for every signer whose messages need it, and for its own unless that broke the
         // rules or this is a proposal from far ahead.
@@ -534,13 +634,14 @@ impl<A: Application> Node<A> {
             }
         }
         if areas.is_empty() && !conflict {
-            return;
+            return vec![];
         }
         let public = self.config.validators.get(signer);
         if !public.is_some_and(|public| signed.verify(&self.config.namespace, public)) {
-            warn!(?from, "forged message, ignoring this peer from now on");
+            warn!(peer, "forged message, ignoring this peer from now on");
             self.peers[peer].ignored = true;
-            return;
+            self.fetch.take_if(|fetch| fetch.peer == peer);
+            return vec![];
         }
         let valid = match &signed.content {
             Content::Proposal { round, payload } => {
@@ -554,7 +655,7 @@ impl<A: Application> Node<A> {
             debug!(signer, "rejected proposal");
             instance.distrust(signer);
             areas.into_iter().for_each(|i| instance.distrust(i));
-            return;
+            return vec![];
         }
         if conflict {
             instance.distrust(signer);
@@ -567,15 +668,31 @@ impl<A: Application> Node<A> {
         if areas.iter().any(|i| !gap(i)) {
             self.settle(key);
         }
-        if let Some(instance) = self.instances.get(&key) {
-            let missing = |r: &&Digest| areas.iter().any(|i| instance.waiting[*i].wants(r));
-            let missing = signed.refs.iter().filter(missing).copied().collect();
-            self.request(from, key, missing);
-        }
+        let Some(instance) = self.instances.get(&key) else { return vec![] };
+        let missing = |r: &&Digest| areas.iter().any(|i| instance.waiting[*i].wants(r));
+        signed.refs.iter().filter(missing).copied().collect()
     }
 
     fn on_have(&mut self, from: &PublicKey, peer: usize, have: Have, now: SystemTime) {
         let key = have.key;
+        self.peers[peer].heights = have.heights;
+        if have.reply
+            && let Some(fetch) = self.fetch.as_mut().filter(|fetch| fetch.peer == peer)
+        {
+            fetch.answered = true;
+        }
+        // If the peer is far behind, tell it. It then asks for whole blocks.
+        let mut replied = have.reply;
+        for chain in Chain::ALL {
+            if let Some(next) = self.cursors[chain.index()]
+                && !replied
+                && have.heights[chain.index()] == key.height
+                && next.height > key.height.saturating_add(1)
+            {
+                self.announce(next, Target::One(from.clone()), true);
+                replied = true;
+            }
+        }
         let Some(instance) = self.instances.get_mut(&key) else { return };
         instance.reported[peer] = instance.reported[peer].max(have.round);
         let round = joint_round(&self.config.graph, &instance.reported);
@@ -593,7 +710,7 @@ impl<A: Application> Node<A> {
         let instance = &self.instances[&key];
         let behind = have.round < instance.round
             || instance.acceptor.proposal_refs().iter().any(|t| !have.tips.contains(t));
-        if behind && !have.reply {
+        if behind && !replied {
             self.announce(key, Target::One(from.clone()), true);
         }
         if let Some(round) = jump {
@@ -619,6 +736,7 @@ impl<A: Application> Node<A> {
                     let mut draft = None;
                     for (id, signed) in history {
                         draft = instance.adopt(id, signed.clone());
+                        self.index.append(&signed);
                         self.output.records.push(signed);
                     }
                     self.vote(key, draft);
@@ -632,6 +750,18 @@ impl<A: Application> Node<A> {
                     warn!(signer, why, "validator broke the rules");
                     instance.distrust(signer);
                 }
+            }
+        }
+        // Messages can show that others are in a later round, whose proposals wait until this
+        // validator gets there.
+        if let Some(instance) = self.instances.get_mut(&key) {
+            for (i, area) in instance.waiting.iter().enumerate() {
+                instance.reported[i] = instance.reported[i].max(area.reached(i as u32));
+            }
+            let round = joint_round(&self.config.graph, &instance.reported);
+            if round > instance.round {
+                self.enter(key, round, self.now); // Continues here.
+                return;
             }
         }
         self.advance(key);
@@ -655,6 +785,7 @@ impl<A: Application> Node<A> {
         );
         instance.signed.insert(message.id, signed.clone());
         let draft = instance.acceptor.sent(message).expect("own message is valid");
+        self.index.append(&signed);
         self.output.records.push(signed.clone());
         self.output.sync = true;
         self.broadcast(Packet::Message(signed));
@@ -740,7 +871,9 @@ impl<A: Application> Node<A> {
         for next in self.active().into_iter().filter(|k| k.height > key.height) {
             if self.instances[&next].signed.is_empty() {
                 // Catch up at once if peers are already further along.
-                self.announce(next, Target::All, false);
+                if !self.passed(next) {
+                    self.announce(next, Target::All, false);
+                }
             } else {
                 // The partner chain may have finished this height already.
                 self.advance(next);

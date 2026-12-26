@@ -110,7 +110,8 @@ Any base consensus works if it produces finality certificates that the partner c
 - **Consensus core:** randomized schedules with equivocating leaders and voters, dead validators and
   a captured partner that keep interfering after the network is stable, plus scripted attacks that
   forge a partner quorum or reveal hidden quorums at the worst moment.
-- **Engine:** a dead partner that returns, 30% message loss, rolling restarts, floods of 5000
+- **Engine:** a dead partner that returns, a validator that returns while blocks keep coming and a
+  faulty one lies to it, 30% message loss, rolling restarts, floods of 5000
   competing or 3000 chained proposals, conflicting messages during restarts, a validator that ran
   ahead alone, an equivocating leader, and simultaneous power loss that discards everything not yet
   durable.
@@ -169,6 +170,22 @@ real time. Their network is simulated, with 20 ms delays, and they share one 32-
 One faulty validator that floods at 10,000 packets a second did not slow merges down measurably. It
 made each other validator send it about 4.5 MB/s.
 
+## Catching up
+
+A validator that is more than one merged block behind asks one peer at a time for everything from
+its height on. The peer reads the messages from its log, so it does not matter how long the
+validator was away. It checks them like any others. If a peer does not help within one round
+length, the next one gets its turn.
+
+In the load test above, a validator was offline for 10 seconds:
+
+| Merges at once | Others | Blocks missed | Caught up after |
+| ---: | --- | ---: | ---: |
+| 16 | all correct | 148 | 1.6 s |
+| 128 | all correct | 118 | 2.6 s |
+| 16 | one silent | 80 | 0.6 s |
+| 128 | one silent | 72 | 2.0 s |
+
 ## Limitations
 
 - The proofs are about Lean models, not the Rust code itself. CI compares the two on random inputs,
@@ -187,10 +204,8 @@ made each other validator send it about 4.5 MB/s.
 - The leader chooses when to abort, so a faulty leader can abort a merge that would have succeeded.
 - Logs are never pruned, and memory also grows while a partner is down. A faulty validator
   can also grow them by sending many valid messages.
-- A returning validator learns old merged blocks one by one. At about six merged blocks a second it
-  gained nothing on the others in the load test, and stayed 50 to 75 blocks behind.
-- A validator offline for longer than the retention window cannot catch up without a state sync,
-  which does not exist yet.
+- A returning validator fetches and checks every merged block it missed, because there is no state
+  sync. The longer it was away, the longer that takes.
 - Never run a validator from an old backup of its data, or on two machines at once. It could
   contradict its earlier votes, and others would then treat it as faulty.
 - A restarted validator replays its whole history, so restarts get slower as the chains grow.

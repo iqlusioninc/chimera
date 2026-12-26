@@ -97,6 +97,9 @@ pub struct Have {
     pub round: u64,
     /// Messages the sender knows that nothing else it knows references.
     pub tips: Vec<Digest>,
+    /// The next height each chain has to decide, as far as the sender knows. Zero for a chain
+    /// that the sender does not belong to.
+    pub heights: [u64; 2],
     /// Whether this answers another summary, and so needs no answer itself.
     pub reply: bool,
 }
@@ -112,6 +115,8 @@ pub enum Packet {
     Request(Key, Vec<Digest>),
     /// An item for a future block.
     Submit(Bytes),
+    /// Asks for all messages from this height on, as many as the peer sends at once.
+    Fetch(u64),
 }
 
 impl Write for Key {
@@ -221,6 +226,7 @@ impl Write for Packet {
                 h.key.write(buf);
                 h.round.write(buf);
                 h.tips.write(buf);
+                h.heights.write(buf);
                 h.reply.write(buf);
             }
             Self::Request(key, ids) => {
@@ -231,6 +237,10 @@ impl Write for Packet {
             Self::Submit(item) => {
                 3u8.write(buf);
                 item.write(buf);
+            }
+            Self::Fetch(height) => {
+                4u8.write(buf);
+                height.write(buf);
             }
         }
     }
@@ -244,10 +254,12 @@ impl EncodeSize for Packet {
                 h.key.encode_size()
                     + h.round.encode_size()
                     + h.tips.encode_size()
+                    + h.heights.encode_size()
                     + h.reply.encode_size()
             }
             Self::Request(key, ids) => key.encode_size() + ids.encode_size(),
             Self::Submit(item) => item.encode_size(),
+            Self::Fetch(height) => height.encode_size(),
         }
     }
 }
@@ -262,10 +274,12 @@ impl Read for Packet {
                 key: Key::read(buf)?,
                 round: u64::read(buf)?,
                 tips: read_ids(buf)?,
+                heights: <[u64; 2]>::read(buf)?,
                 reply: bool::read(buf)?,
             })),
             2 => Ok(Self::Request(Key::read(buf)?, read_ids(buf)?)),
             3 => Ok(Self::Submit(Bytes::read_cfg(buf, &RangeCfg::from(..=*max))?)),
+            4 => Ok(Self::Fetch(u64::read(buf)?)),
             tag => Err(Error::InvalidEnum(tag)),
         }
     }

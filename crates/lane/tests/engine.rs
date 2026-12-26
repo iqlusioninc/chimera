@@ -18,7 +18,7 @@ use commonware_runtime::{
 };
 use commonware_utils::{NZU16, NZU32, NZUsize, probability};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -83,6 +83,7 @@ struct Cluster {
     oracle: Oracle<PublicKey, Context>,
     nodes: Vec<Option<Validator>>,
     starts: u64,
+    retention: u64,
 }
 
 fn link(success: u64) -> Link {
@@ -118,6 +119,7 @@ impl Cluster {
             oracle,
             nodes: (0..8).map(|_| None).collect(),
             starts: 0,
+            retention: 100,
         }
     }
 
@@ -130,7 +132,7 @@ impl Cluster {
             genesis: Sha256::hash(&[b"genesis"]),
             timeout: Duration::from_millis(400),
             max_timeout: Duration::from_secs(4),
-            retention: 100,
+            retention: self.retention,
         }
     }
 
@@ -572,4 +574,132 @@ fn conflicting_messages_do_not_stall_a_chain() {
             cluster.assert_atomic();
         });
     }
+}
+
+/// Validator 5 is away while the others decide far more blocks than they keep in memory. When it
+/// returns, new blocks keep coming, and `faulty` says what validator 1 does.
+fn returns(seed: u64, faulty: Faulty) {
+    run(seed, |context| async move {
+        let mut cluster = Cluster::new(&context, 10).await;
+        cluster.retention = 3;
+        let correct = (0..8).filter(|&i| i != 1);
+        for i in correct {
+            cluster.start(i).await;
+        }
+        if faulty == Faulty::No {
+            cluster.start(1).await;
+        } else {
+            misbehave(&context, &cluster, faulty).await;
+        }
+        let mut item = 0;
+        let mut busy = async |cluster: &Cluster, time: Duration| {
+            let end = context.current() + time;
+            while context.current() < end {
+                for i in [2, 3] {
+                    cluster.submit(i, item);
+                    item += 1;
+                }
+                context.sleep(Duration::from_millis(25)).await;
+            }
+        };
+        busy(&cluster, Duration::from_secs(1)).await;
+        cluster.stop(5).await;
+        busy(&cluster, Duration::from_secs(20)).await;
+        let height = |cluster: &Cluster, i: usize| cluster.node(i).chain(Chain::A).len();
+        let missed = height(&cluster, 2);
+        assert!(missed > 20, "{missed}");
+        cluster.start(5).await;
+        busy(&cluster, Duration::from_secs(5)).await;
+        // From now on it keeps up.
+        let mut most = 0;
+        for _ in 0..100 {
+            busy(&cluster, Duration::from_millis(50)).await;
+            most = most.max(height(&cluster, 2).saturating_sub(height(&cluster, 5)));
+        }
+        let end = height(&cluster, 2);
+        assert!(end > missed + 8, "still busy: {missed} to {end}");
+        assert!(most <= 3, "{most} behind, seed {seed}, {missed} to {end}");
+        cluster.assert_atomic();
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Faulty {
+    /// Is correct.
+    No,
+    /// Does nothing, so every eighth block needs a second round.
+    Silent,
+    /// Sends conflicting votes in every block, claims to be far ahead, and never sends a block.
+    Liar,
+}
+
+async fn misbehave(context: &Context, cluster: &Cluster, faulty: Faulty) {
+    const OTHERS: [usize; 6] = [0, 2, 3, 4, 6, 7];
+    let (mut sender, mut receiver) = cluster.network(1).await;
+    let config = cluster.config(1);
+    context.child("faulty").spawn(move |_| async move {
+        let have = |key| {
+            let heights = [u64::MAX; 2];
+            Packet::Have(Have { key, round: 0, tips: vec![], heights, reply: true })
+        };
+        // The first vote of each validator for each proposal.
+        let mut votes: BTreeMap<Digest, BTreeMap<usize, Digest>> = BTreeMap::new();
+        while let Ok((peer, bytes)) = receiver.recv().await {
+            if faulty != Faulty::Liar {
+                continue;
+            }
+            let mut send =
+                |to, packet: Packet| sender.send(Recipients::One(to), packet.encode(), true);
+            match Packet::decode_cfg(bytes, &MAX_PAYLOAD) {
+                Ok(Packet::Message(m)) => {
+                    let sign = |mut refs: Vec<Digest>| {
+                        refs.sort_unstable();
+                        Signed::sign(NAMESPACE, &config.signer, 1, m.key, Content::Vote, refs)
+                    };
+                    if let Content::Proposal { .. } = m.content
+                        && !votes.contains_key(&m.id())
+                    {
+                        let vote = sign(vec![m.id()]);
+                        votes.insert(m.id(), BTreeMap::from([(1, vote.id())]));
+                        for i in OTHERS {
+                            send(config.validators[i].clone(), Packet::Message(vote.clone()));
+                        }
+                    }
+                    let [proposal] = m.refs[..] else { continue };
+                    let Some(votes) = votes.get_mut(&proposal) else { continue };
+                    let new = votes.insert(m.signer as usize, m.id()).is_none();
+                    if new && OTHERS.iter().all(|i| votes.contains_key(i)) {
+                        // Every validator gets a second vote that leaves out a different first vote.
+                        for i in OTHERS {
+                            let refs = votes.iter().filter(|(j, _)| **j != i && **j != 5);
+                            let vote = sign(refs.map(|(_, id)| *id).collect());
+                            send(config.validators[i].clone(), Packet::Message(vote));
+                        }
+                    }
+                }
+                Ok(Packet::Have(h)) if !h.reply => {
+                    send(peer, have(h.key));
+                }
+                Ok(Packet::Fetch(height)) => {
+                    send(peer, have(Key { height, parent: config.genesis }));
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+#[test]
+fn a_returning_validator_catches_up_while_blocks_keep_coming() {
+    returns(1, Faulty::No);
+}
+
+#[test]
+fn a_silent_validator_does_not_stop_others_from_catching_up() {
+    returns(2, Faulty::Silent);
+}
+
+#[test]
+fn a_lying_validator_does_not_stop_others_from_catching_up() {
+    returns(3, Faulty::Liar);
 }

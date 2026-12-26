@@ -1,5 +1,6 @@
-//! Bounds on what a faulty validator can make the others store, sign for and send.
-use crate::wire::{Content, Signed};
+//! Fetching what is missing, and bounds on what faulty validators can make the others store and
+//! send.
+use crate::wire::{Content, Key, Signed};
 use commonware_codec::EncodeSize as _;
 use commonware_cryptography::sha256::Digest;
 use std::{
@@ -9,6 +10,9 @@ use std::{
 
 /// Bytes of messages held back for one signer, per instance.
 const MAX_AREA: usize = 32 << 20;
+
+/// Bytes kept of what a peer sends in answer to a [`Fetch`].
+const MAX_HELD: usize = 8 << 20;
 
 /// Messages held back because of one signer: its own, and what those reference.
 ///
@@ -66,6 +70,21 @@ impl Area {
         if let Some(signed) = self.messages.remove(id) {
             self.bytes -= signed.encode_size();
         }
+    }
+
+    /// The latest round that `signer` has reached, going by its own messages here: it proposed in
+    /// that round, or referenced a proposal of it.
+    pub fn reached(&self, signer: u32) -> u64 {
+        let round = |m: &Signed| match m.content {
+            Content::Proposal { round, .. } => round,
+            Content::Vote => 0,
+        };
+        let own = self.messages.values().filter(|m| m.signer == signer);
+        let rounds = own.map(|m| {
+            let refs = m.refs.iter().filter_map(|r| self.messages.get(r));
+            refs.map(round).fold(round(m), u64::max)
+        });
+        rounds.max().unwrap_or(0)
     }
 
     /// The first message by `signer` whose whole history is here or adopted, after the part of
@@ -134,6 +153,71 @@ impl Area {
     }
 }
 
+/// A request for the blocks that this validator missed.
+pub(crate) struct Fetch {
+    pub peer: usize,
+    /// The instance this validator was working on when it asked.
+    pub key: Key,
+    /// When to stop waiting for the answer.
+    pub deadline: SystemTime,
+    /// Whether the answer is complete.
+    pub answered: bool,
+    /// What the answer contained so far. Some of it is only taken in once later messages turn
+    /// out to need it, and asking again would take a round trip each time.
+    held: HashMap<Digest, Signed>,
+    bytes: usize,
+}
+
+impl Fetch {
+    pub fn new(peer: usize, key: Key, deadline: SystemTime) -> Self {
+        Self { peer, key, deadline, answered: false, held: HashMap::new(), bytes: 0 }
+    }
+
+    pub fn hold(&mut self, id: Digest, signed: &Signed) {
+        let size = signed.encode_size();
+        if self.bytes + size <= MAX_HELD && self.held.insert(id, signed.clone()).is_none() {
+            self.bytes += size;
+        }
+    }
+
+    pub fn held(&self, id: &Digest) -> Option<&Signed> {
+        self.held.get(id)
+    }
+}
+
+/// Where the log has the messages of each instance.
+#[derive(Default)]
+pub(crate) struct Index {
+    /// Positions in the log, and the total size of the messages there.
+    instances: BTreeMap<Key, (Vec<u64>, usize)>,
+    next: u64,
+}
+
+impl Index {
+    /// Notes that a message was appended to the log.
+    pub fn append(&mut self, signed: &Signed) {
+        let (positions, bytes) = self.instances.entry(signed.key).or_default();
+        positions.push(self.next);
+        *bytes += signed.encode_size();
+        self.next += 1;
+    }
+
+    /// Positions of all messages from `height` on, and their size. Stops after the instance that
+    /// exceeds `limit` bytes, so that there is progress whatever the size of an instance.
+    pub fn from(&self, height: u64, limit: usize) -> (Vec<u64>, usize) {
+        let (mut found, mut total) = (Vec::new(), 0);
+        let first = Key { height, parent: Digest::from([0; 32]) };
+        for (positions, bytes) in self.instances.range(first..).map(|(_, stored)| stored) {
+            if total >= limit {
+                break;
+            }
+            found.extend(positions);
+            total += bytes;
+        }
+        (found, total)
+    }
+}
+
 /// What a peer may still ask for. Refills over time.
 pub(crate) struct Allowance {
     per_second: f64,
@@ -164,7 +248,6 @@ impl Allowance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::Key;
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
     use std::time::Duration;
 
