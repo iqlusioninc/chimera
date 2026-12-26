@@ -1,12 +1,9 @@
 //! Whole engines on a simulated network, with real signatures and a real write-ahead log.
 use bytes::Bytes;
+use chimera_lane::keys::{PrivateKey, PublicKey};
 use chimera_lane::*;
 use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::{
-    Hasher as _, Sha256, Signer as _,
-    ed25519::{PrivateKey, PublicKey},
-    sha256::Digest,
-};
+use commonware_cryptography::{Hasher as _, Sha256, Signer as _, sha256::Digest};
 use commonware_p2p::{
     Receiver as _, Recipients, Sender as _,
     simulated::{self, Link, Network, Oracle},

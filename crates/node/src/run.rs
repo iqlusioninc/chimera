@@ -8,13 +8,15 @@ use axum::{
     routing::{get, post},
 };
 use chimera_lane::Chain;
+use chimera_lane::keys::PublicKey;
 use chimera_merge::{
     market::Slot,
-    tx::{Asset, Request, Transfer},
+    tx::{Asset, Request, Transfer, UserId},
     validator::{CHANNELS, MAX_MESSAGE_SIZE, Validator},
 };
 use commonware_codec::Encode as _;
-use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519::PublicKey};
+use commonware_cryptography::{ChaCha20Poly1305, Sha3_256, Signer as _};
+use commonware_cryptography_ml_kem::MlKem768;
 use commonware_formatting::hex;
 use commonware_p2p::{Address, AddressableManager as _, authenticated::lookup};
 use commonware_parallel::Sequential;
@@ -104,11 +106,11 @@ fn status(validator: &Validator) -> Status {
     for chain in Chain::ALL {
         let Some(base) = &validator.bases[chain.index()] else { continue };
         let state = base.finalized();
-        let account = |key: &PublicKey| Account {
+        let account = |key: &UserId| Account {
             balance: state.balance(key),
-            bridged: state.get(&Slot::Bridged(key.clone())),
-            collateral: state.get(&Slot::Collateral(key.clone())),
-            debt: state.get(&Slot::Debt(key.clone())),
+            bridged: state.get(&Slot::Bridged(*key)),
+            collateral: state.get(&Slot::Collateral(*key)),
+            debt: state.get(&Slot::Debt(*key)),
             nonce: state.nonce(key),
             locked: state.locks.iter().any(|slot| slot.user() == Some(key)),
         };
@@ -205,13 +207,14 @@ pub fn run(dir: &Path, index: usize, listen: Option<SocketAddr>) -> Result<()> {
         .with_storage_directory(home.join("data"));
     runtime::Runner::new(runtime).start(|context| async move {
         let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
+            Identity::new(signer.public_key()).with::<Sha3_256>(signer.clone(), MlKem768),
             Duration::from_secs(5),
             Duration::from_secs(10),
             Sequential,
         ));
-        let entry: cups::Entry<sake::Keyed<PublicKey, _>> =
-            upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+        // Names are the validators' keys, so there is just one generation of them.
+        let entry: cups::Entry<sake::Named<PublicKey, MlKem768, Sha3_256>> =
+            upgrader.named(MlKem768, 0, cups::Version::V1);
         let local = network.validators.iter().all(|v| is_local(v.address.ip()));
         let preset = if local { lookup::Config::local } else { lookup::Config::recommended };
         let mut p2p = preset(
@@ -226,10 +229,10 @@ pub fn run(dir: &Path, index: usize, listen: Option<SocketAddr>) -> Result<()> {
         p2p.tracked_peer_sets = NZUsize!(1);
         let (mut p2p, oracle) = lookup::Network::new(context.child("network"), p2p);
 
-        let peers = |keep: &dyn Fn(usize) -> bool| -> Map<PublicKey, Address> {
+        let peers = |keep: &dyn Fn(usize) -> bool| -> Map<PublicKey, (Address, PublicKey)> {
             let all = setup.validators.iter().zip(&network.validators).enumerate();
             all.filter(|(j, _)| keep(*j))
-                .map(|(_, (key, v))| (key.clone(), Address::from(v.address)))
+                .map(|(_, (key, v))| (key.clone(), (Address::from(v.address), key.clone())))
                 .try_collect()
                 .expect("keys are distinct")
         };
@@ -263,7 +266,7 @@ pub fn run(dir: &Path, index: usize, listen: Option<SocketAddr>) -> Result<()> {
             .route("/transfer", post(transfer))
             .route("/merge", post(merge))
             .route("/done/{request}", get(done))
-            .layer(DefaultBodyLimit::max(128 * 1024))
+            .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
             .with_state(Arc::new(validator));
         let listener = tokio::net::TcpListener::bind(member.api)
             .await

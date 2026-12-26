@@ -1,3 +1,4 @@
+use crate::keys::{PrivateKey, PublicKey};
 use crate::{
     fetch::{Allowance, Area, Fetch, Index},
     wire::{Content, Have, Key, MAX_REFS, Packet, Record, Signed, block_digest},
@@ -5,11 +6,7 @@ use crate::{
 use bytes::Bytes;
 use chimera_hpaxos::{Acceptor, Ballot, Body, Chain, Draft, Graph, Message};
 use commonware_codec::EncodeSize as _;
-use commonware_cryptography::{
-    Signer as _,
-    ed25519::{PrivateKey, PublicKey},
-    sha256::Digest,
-};
+use commonware_cryptography::{Signer as _, sha256::Digest};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
@@ -114,7 +111,7 @@ pub enum Target {
     /// Every other validator.
     All,
     /// One validator.
-    One(PublicKey),
+    One(Box<PublicKey>),
 }
 
 /// Effects to carry out, in field order.
@@ -458,7 +455,7 @@ impl<A: Application> Node<A> {
                         }
                         let packet = Packet::Message(signed.clone());
                         limits.answers.spend(packet.encode_size());
-                        self.output.packets.push((Target::One(from.clone()), packet));
+                        self.output.packets.push((Target::One(Box::new(from.clone())), packet));
                     }
                 }
             }
@@ -470,7 +467,11 @@ impl<A: Application> Node<A> {
                     self.output.stored.push((from.clone(), positions));
                     // Says how far this validator is, and that the answer ends here.
                     let newest = self.active().into_iter().max_by_key(|key| key.height);
-                    self.announce(newest.expect("in a chain"), Target::One(from.clone()), true);
+                    self.announce(
+                        newest.expect("in a chain"),
+                        Target::One(Box::new(from.clone())),
+                        true,
+                    );
                 }
             }
             Packet::Submit(item) => {
@@ -563,7 +564,7 @@ impl<A: Application> Node<A> {
         debug!(height = key.height, peer, "catching up");
         self.asked = peer;
         self.fetch = Some(Fetch::new(peer, key, self.now + self.config.timeout));
-        let target = Target::One(self.config.validators[peer].clone());
+        let target = Target::One(Box::new(self.config.validators[peer].clone()));
         self.output.packets.push((target, Packet::Fetch(key.height)));
     }
 
@@ -679,7 +680,9 @@ impl<A: Application> Node<A> {
         ids.dedup();
         ids.truncate(MAX_REFS);
         if !ids.is_empty() {
-            self.output.packets.push((Target::One(to.clone()), Packet::Request(key, ids)));
+            self.output
+                .packets
+                .push((Target::One(Box::new(to.clone())), Packet::Request(key, ids)));
         }
     }
 
@@ -787,7 +790,7 @@ impl<A: Application> Node<A> {
                 && have.heights[chain.index()] == key.height
                 && next.height > key.height.saturating_add(1)
             {
-                self.announce(next, Target::One(from.clone()), true);
+                self.announce(next, Target::One(Box::new(from.clone())), true);
                 replied = true;
             }
         }
@@ -809,7 +812,7 @@ impl<A: Application> Node<A> {
         let behind = have.round < instance.round
             || instance.acceptor.proposal_refs().iter().any(|t| !have.tips.contains(t));
         if behind && !replied {
-            self.announce(key, Target::One(from.clone()), true);
+            self.announce(key, Target::One(Box::new(from.clone())), true);
         }
         if let Some(round) = jump {
             self.enter(key, round, now);

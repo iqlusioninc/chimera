@@ -1,3 +1,4 @@
+use crate::keys::PublicKey;
 use crate::{
     node::{Application, Config, Node, Target},
     wire::{Key, Packet, Record},
@@ -9,7 +10,6 @@ use commonware_actor::{
     mailbox::{self, Policy},
 };
 use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::ed25519::PublicKey;
 use commonware_macros::select;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{
@@ -164,7 +164,7 @@ where
         for (target, packet) in output.packets {
             let recipients = match target {
                 Target::All => Recipients::All,
-                Target::One(peer) => Recipients::One(peer),
+                Target::One(peer) => Recipients::One(*peer),
             };
             // Lost packets are recovered by the summaries sent every round.
             let _ = sender.send(recipients, packet.encode(), true);

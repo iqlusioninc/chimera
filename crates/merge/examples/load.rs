@@ -8,11 +8,12 @@
 //! validator 1, which then does nothing else: `silent`, `submissions`,
 //! `resubmissions` (of a real claim), `summaries`, `requests`.
 use bytes::Bytes;
+use chimera_lane::keys::{PrivateKey, PublicKey};
 use chimera_lane::{Application, Chain, Content, Graph, Have, Key, Node, Packet, Signed};
 use chimera_merge::{
     merger::{Host, MAX_PAYLOAD, Merger},
     state::State,
-    tx::{Asset, Block, Claim, Merge, Op, Request, Scheme},
+    tx::{Asset, Block, Claim, Merge, Op, Request, Scheme, User as _, UserId},
     validator::{CHANNELS, MAX_MESSAGE_SIZE, Setup, Validator},
 };
 use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, EncodeSize as _};
@@ -20,11 +21,7 @@ use commonware_consensus::{
     simplex::types::{Finalization, Finalize, Proposal},
     types::{Epoch, Round, View},
 };
-use commonware_cryptography::{
-    Hasher as _, Sha256, Signer as _,
-    ed25519::{PrivateKey, PublicKey},
-    sha256::Digest,
-};
+use commonware_cryptography::{Hasher as _, Sha256, Signer as _, sha256::Digest};
 use commonware_p2p::{
     Message, Receiver, Recipients, Sender as _,
     simulated::{self, Link, Network},
@@ -75,8 +72,8 @@ fn swap(first: u64, pairs: u64, nonce: u64) -> Request {
         let step = |asset, from: &PrivateKey, to: &PrivateKey| Op::Move {
             chain: asset,
             asset,
-            from: from.public_key(),
-            to: to.public_key(),
+            from: from.id(),
+            to: to.id(),
             amount: 1,
         };
         [step(Asset::A, a, b), step(Asset::B, b, a)]
@@ -84,8 +81,8 @@ fn swap(first: u64, pairs: u64, nonce: u64) -> Request {
     Request::sign(ops.collect(), nonce, &users.iter().flatten().collect::<Vec<_>>())
 }
 
-fn balances(users: u64) -> BTreeMap<PublicKey, u64> {
-    let all = (0..users).flat_map(|i| [Asset::A, Asset::B].map(|c| user(c, i).public_key()));
+fn balances(users: u64) -> BTreeMap<UserId, u64> {
+    let all = (0..users).flat_map(|i| [Asset::A, Asset::B].map(|c| user(c, i).id()));
     all.map(|key| (key, 1_000_000)).collect()
 }
 
@@ -208,7 +205,7 @@ fn costs() {
 
     // What every validator does with the state at a checkpoint, and after a restart or a sync.
     for users in [20_000, 200_000, 1_000_000] {
-        let accounts = (0..users).map(|i| (PrivateKey::from_seed(i).public_key(), i));
+        let accounts = (0..users).map(|i| (PrivateKey::from_seed(i).id(), i));
         let state = State::new(accounts.collect());
         let begin = Instant::now();
         let bytes = state.encode();

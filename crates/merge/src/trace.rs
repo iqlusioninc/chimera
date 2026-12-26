@@ -8,16 +8,13 @@ use crate::{
         verify_join, verify_merge_with,
     },
     state::State,
-    tx::{Asset, Block, Claim, Fee, Join, Merge, Op, Request, Scheme, Transfer},
+    tx::{Asset, Block, Claim, Fee, Join, Merge, Op, Request, Scheme, Transfer, User as _, UserId},
 };
+use chimera_lane::keys::PrivateKey;
 use chimera_lane::{Application as _, Chain, Decided, Key, block_digest};
 use commonware_codec::Encode as _;
 use commonware_consensus::simplex::types::Finalization;
-use commonware_cryptography::{
-    Hasher as _, Sha256, Signer as _,
-    ed25519::{PrivateKey, PublicKey},
-    sha256::Digest,
-};
+use commonware_cryptography::{Hasher as _, Sha256, Signer as _, sha256::Digest};
 use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -87,7 +84,7 @@ impl<'a> World<'a> {
         let mut r = StdRng::seed_from_u64(seed);
         let n = r.random_range(2..=4);
         let mut keys: Vec<_> = (0..n).map(|_| PrivateKey::from_seed(r.random())).collect();
-        keys.sort_by_key(|k| k.public_key()); // So that the numbers are in the same order.
+        keys.sort_by_key(|k| k.id()); // So that the numbers are in the same order.
         let host = Host {
             now: Box::new(|| SystemTime::UNIX_EPOCH),
             connect: Box::new(|_| {}),
@@ -104,7 +101,7 @@ impl<'a> World<'a> {
                 let large = r.random_ratio(1, 8);
                 let amount = r.random_range(0..40) + if large { u64::MAX - 39 } else { 0 };
                 write!(text, " {amount}").unwrap();
-                balances.insert(key.public_key(), amount);
+                balances.insert(key.id(), amount);
             }
             let mut state = State::new(balances);
             state.min_bid = min_bid;
@@ -131,8 +128,8 @@ impl<'a> World<'a> {
         *self.coverage.entry(what).or_default() += 1;
     }
 
-    fn index(&self, account: &PublicKey) -> u64 {
-        self.keys.iter().position(|k| k.public_key() == *account).unwrap() as u64
+    fn index(&self, account: &UserId) -> u64 {
+        self.keys.iter().position(|k| k.id() == *account).unwrap() as u64
     }
 
     fn slot(&self, slot: &Slot) -> u64 {
@@ -150,7 +147,7 @@ impl<'a> World<'a> {
             let swap = self.r.random_ratio(1, 10);
             let asset = ASSETS[(i + usize::from(swap)) % 2];
             let (x, y) = (self.pick(), self.pick());
-            let (from, to) = (self.keys[x].public_key(), self.keys[y].public_key());
+            let (from, to) = (self.keys[x].id(), self.keys[y].id());
             ops.push(if self.r.random_ratio(3, 4) {
                 Op::Move { chain: asset, asset, from, to, amount: self.r.random_range(0..9) }
             } else {
@@ -164,7 +161,7 @@ impl<'a> World<'a> {
         }
         let payer = self.pick();
         let fee = self.r.random_ratio(7, 8).then(|| Fee {
-            payer: self.keys[payer].public_key(),
+            payer: self.keys[payer].id(),
             bid_a: self.r.random_range(0..=3),
             bid_b: self.r.random_range(0..=3),
         });
@@ -172,23 +169,23 @@ impl<'a> World<'a> {
         let mut request = Request::sign_paid(ops, nonce, fee, &keys);
         if self.r.random_ratio(1, 10) {
             let at = self.r.random_range(0..request.signatures.len());
-            request.signatures[at] = self.keys[0].sign(b"other", b"message");
+            request.signatures[at].signature = self.keys[0].sign(b"other", b"message");
         }
         request
     }
 
     fn random_transfer(&mut self, chain: Asset, state: &State) -> Transfer {
         let (x, y) = (self.pick(), self.pick());
-        let from = self.keys[x].public_key();
+        let from = self.keys[x].id();
         let mut rare = || self.r.random_ratio(1, 25);
         let asset = if rare() { ASSETS[1 - chain as usize] } else { chain };
         let nonce = state.nonce(&from) + u64::from(rare());
         let forged = rare();
         let amount = self.r.random_range(0..8);
-        let to = self.keys[y].public_key();
+        let to = self.keys[y].id();
         let mut transfer = Transfer::sign(&self.keys[x], asset, &to, amount, nonce);
         if forged {
-            transfer.signature = self.keys[x].sign(b"other", b"message");
+            transfer.witness.signature = self.keys[x].sign(b"other", b"message");
         }
         transfer
     }
@@ -262,8 +259,8 @@ impl<'a> World<'a> {
     }
 
     fn show_state(&self, state: &State) -> Vec<u64> {
-        let accounts: Vec<_> = self.keys.iter().map(|k| k.public_key()).collect();
-        let locked = |a: &PublicKey| state.locks.contains(&Slot::Native(a.clone()));
+        let accounts: Vec<_> = self.keys.iter().map(|k| k.id()).collect();
+        let locked = |a: &UserId| state.locks.contains(&Slot::Native(*a));
         let mut out: Vec<u64> = accounts.iter().map(|a| state.balance(a)).collect();
         out.extend(accounts.iter().map(|a| u64::from(locked(a))));
         out.extend([state.lane_height, state.height]);
@@ -398,7 +395,7 @@ impl<'a> World<'a> {
         let mut other = pick(&mut self.r, &self.joined[1 - from]);
         if self.r.random_ratio(1, 8) {
             // The partner made up its balances.
-            let rich = self.keys.iter().map(|k| (k.public_key(), 1000)).collect();
+            let rich = self.keys.iter().map(|k| (k.id(), 1000)).collect();
             let batch = join.programs.iter().map(|p| p.request.clone()).collect();
             let seq = other.map_or(1, |j| j.seq);
             other = State::new(rich).join(ASSETS[1 - from], batch).map(|j| Join { seq, ..j });
@@ -450,7 +447,7 @@ impl<'a> World<'a> {
             output.push(settled.len() as u64);
             output.extend(settled);
             for (asset, key) in ASSETS.iter().flat_map(|a| self.keys.iter().map(move |k| (a, k))) {
-                match resolution.writes.get(&(*asset, Slot::Native(key.public_key()))) {
+                match resolution.writes.get(&(*asset, Slot::Native(key.id()))) {
                     Some(balance) => output.extend([1, *balance]),
                     None => output.push(0),
                 }

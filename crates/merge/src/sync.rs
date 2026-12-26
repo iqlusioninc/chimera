@@ -8,11 +8,12 @@ use crate::{
     tx::{Asset, Header, MAX_ITEMS, MAX_VALIDATORS, Scheme, record},
 };
 use bytes::{Buf as _, BufMut, Bytes, BytesMut};
+use chimera_lane::keys::PublicKey;
 use commonware_codec::{
     Buf, DecodeExt as _, Encode as _, EncodeSize, Error, RangeCfg, Read, Write,
 };
 use commonware_consensus::simplex::types::Finalization;
-use commonware_cryptography::{Hasher as _, Sha256, ed25519::PublicKey, sha256::Digest};
+use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
 use std::{
     collections::BTreeMap,
     time::{Duration, SystemTime},
@@ -283,11 +284,13 @@ impl Download {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tx::UserId;
     use crate::{
         merger::tests::{certify, schemes},
         tx::Block,
     };
-    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+    use chimera_lane::keys::PrivateKey;
+    use commonware_cryptography::Signer as _;
 
     const START: SystemTime = SystemTime::UNIX_EPOCH;
 
@@ -297,7 +300,7 @@ mod tests {
 
     /// The state after the block at `height`, with `accounts` accounts.
     fn snapshot(height: u64, accounts: u64) -> (State, Snapshot) {
-        let mut state = State::new((0..accounts).map(|i| (peer(i), i)).collect());
+        let mut state = State::new((0..accounts).map(|i| (UserId::new(&peer(i)), i)).collect());
         state.height = height;
         let parent = Sha256::hash(&[b"parent"]);
         let block = Block {

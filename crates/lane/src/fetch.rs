@@ -271,7 +271,8 @@ impl Allowance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+    use crate::keys::PrivateKey;
+    use commonware_cryptography::Signer as _;
     use std::time::Duration;
 
     fn vote(signer: u32, refs: Vec<Digest>) -> (Digest, Signed) {

@@ -4,19 +4,16 @@ use crate::{
     market::{self, Contracts},
     merger::{Host, MAX_PAYLOAD, Merger},
     state::State,
-    tx::{Asset, MAX_VALIDATORS, Request, Scheme, Transfer},
+    tx::{Asset, MAX_VALIDATORS, Request, Scheme, Transfer, UserId},
 };
+use chimera_lane::keys::{PrivateKey, PublicKey};
 use chimera_lane::{Chain, Engine, EngineConfig, Graph};
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     simplex::{self, ForwardPolicy, SkipBudget, SkipPolicy, elector::RoundRobin},
     types::{Epoch, ViewDelta},
 };
-use commonware_cryptography::{
-    Hasher as _, Sha256, Signer as _,
-    ed25519::{PrivateKey, PublicKey},
-    sha256::Digest,
-};
+use commonware_cryptography::{Hasher as _, Sha256, Signer as _, sha256::Digest};
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef};
@@ -45,7 +42,7 @@ pub struct Setup {
     /// Who belongs to which chain.
     pub graph: Graph,
     /// Initial balances on each chain.
-    pub accounts: [BTreeMap<PublicKey, u64>; 2],
+    pub accounts: [BTreeMap<UserId, u64>; 2],
     /// What else each chain starts with.
     pub contracts: [Contracts; 2],
     /// Time a leader waits before offering a block. Must be well below one second.
@@ -282,7 +279,7 @@ mod tests {
         let setup = Setup {
             validators: (0..8).map(key).collect(),
             graph: Graph::new(0..7, 1..8).unwrap(),
-            accounts: [[(key(9), 5)].into(), BTreeMap::new()],
+            accounts: [[(UserId::new(&key(9)), 5)].into(), BTreeMap::new()],
             contracts: Default::default(),
             block_time: Duration::ZERO,
             merge_timeout: Duration::ZERO,
@@ -295,8 +292,8 @@ mod tests {
             |s| s.contracts[0].cash = 1,
             |s| s.contracts[1].reserves = [1, 1],
             |s| s.contracts[0].price = 1,
-            |s| s.contracts[0].oracle = Some(s.validators[0].clone()),
-            |s| s.contracts[0].treasurer = Some(s.validators[0].clone()),
+            |s| s.contracts[0].oracle = Some(UserId::new(&s.validators[0])),
+            |s| s.contracts[0].treasurer = Some(UserId::new(&s.validators[0])),
         ];
         for change in changes {
             let mut other = setup.clone();

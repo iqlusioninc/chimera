@@ -2,20 +2,17 @@
 use crate::market::{self, Slot};
 use bytes::{BufMut, Bytes};
 use chimera_lane::Chain;
+use chimera_lane::keys::{PrivateKey, PublicKey, Signature, Variant};
 use commonware_codec::{Buf, Encode, EncodeSize, Error, RangeCfg, Read, ReadExt, Write};
-use commonware_consensus::simplex::{scheme::ed25519, types::Finalization};
-use commonware_cryptography::{
-    Hasher as _, Sha256, Signer as _, Verifier as _,
-    ed25519::{PrivateKey, PublicKey, Signature},
-    sha256::Digest,
-};
+use commonware_consensus::simplex::{scheme::ml_dsa, types::Finalization};
+use commonware_cryptography::{Hasher as _, Sha256, Signer as _, Verifier as _, sha256::Digest};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
 };
 
 /// Certificate scheme of the base chains.
-pub type Scheme = ed25519::Scheme<PublicKey>;
+pub type Scheme = ml_dsa::Scheme<PublicKey, Variant>;
 
 /// Most validators in one base chain.
 pub const MAX_VALIDATORS: usize = 128;
@@ -102,21 +99,91 @@ macro_rules! record {
 
 pub(crate) use record;
 
+/// Names a user: the hash of their public key. Keys are 60 times as long, so state and programs only
+/// have this.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UserId(Digest);
+
+impl UserId {
+    /// The user with this key.
+    pub fn new(key: &PublicKey) -> Self {
+        Self(Sha256::hash(&[b"chimera-user", key.as_ref()]))
+    }
+}
+
+impl std::fmt::Debug for UserId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Write for UserId {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.0.write(buf);
+    }
+}
+
+impl EncodeSize for UserId {
+    fn encode_size(&self) -> usize {
+        self.0.encode_size()
+    }
+}
+
+impl Read for UserId {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        Ok(Self(Digest::read(buf)?))
+    }
+}
+
+/// Someone who can act as a user.
+pub trait User {
+    /// Their name.
+    fn id(&self) -> UserId;
+}
+
+impl User for PrivateKey {
+    fn id(&self) -> UserId {
+        UserId::new(&self.public_key())
+    }
+}
+
+record!(
+    /// A user's signature, with the key that their id stands for.
+    Witness {
+        /// The key.
+        key: PublicKey = (),
+        /// The signature.
+        signature: Signature = (),
+    }
+);
+
+impl Witness {
+    fn sign(key: &PrivateKey, terms: &[u8]) -> Self {
+        Self { key: key.public_key(), signature: key.sign(NAMESPACE, terms) }
+    }
+
+    /// Whether this user signed the terms.
+    fn verify(&self, user: &UserId, terms: &[u8]) -> bool {
+        UserId::new(&self.key) == *user && self.key.verify(NAMESPACE, terms, &self.signature)
+    }
+}
+
 record!(
     /// An ordinary payment within one base chain.
     Transfer {
         /// The chain and asset.
         asset: Asset = (),
         /// Payer.
-        from: PublicKey = (),
+        from: UserId = (),
         /// Payee.
-        to: PublicKey = (),
+        to: UserId = (),
         /// Amount.
         amount: u64 = (),
         /// The payer's next nonce.
         nonce: u64 = (),
-        /// The payer's signature.
-        signature: Signature = (),
+        /// The payer's key and signature.
+        witness: Witness = (),
     }
 );
 
@@ -161,9 +228,9 @@ ops! {
         /// The asset, which may be the partner's.
         asset: Asset,
         /// Payer.
-        from: PublicKey,
+        from: UserId,
         /// Payee.
-        to: PublicKey,
+        to: UserId,
         /// Amount.
         amount: u64,
     }
@@ -174,7 +241,7 @@ ops! {
         /// The asset.
         asset: Asset,
         /// User to check.
-        account: PublicKey,
+        account: UserId,
         /// Smallest acceptable balance.
         at_least: u64,
     }
@@ -185,9 +252,9 @@ ops! {
         /// The chain it goes to.
         to: Asset,
         /// Payer, on the chain it comes from.
-        from: PublicKey,
+        from: UserId,
         /// Payee, on the chain it goes to.
-        payee: PublicKey,
+        payee: UserId,
         /// Amount.
         amount: u64,
     }
@@ -196,7 +263,7 @@ ops! {
         /// The chain.
         chain: Asset,
         /// Who trades.
-        account: PublicKey,
+        account: UserId,
         /// The asset paid.
         pays: Asset,
         /// How much of it.
@@ -210,7 +277,7 @@ ops! {
         /// The chain.
         chain: Asset,
         /// Who gets it and has to have it at the end.
-        account: PublicKey,
+        account: UserId,
         /// Amount of the partner chain's asset.
         amount: u64,
     }
@@ -219,7 +286,7 @@ ops! {
         /// The chain.
         chain: Asset,
         /// Who borrows.
-        account: PublicKey,
+        account: UserId,
         /// Amount to borrow.
         amount: u64,
         /// Collateral to add.
@@ -230,7 +297,7 @@ ops! {
         /// The chain.
         chain: Asset,
         /// Who borrowed.
-        account: PublicKey,
+        account: UserId,
         /// Amount to pay back.
         amount: u64,
         /// Collateral to take out.
@@ -242,9 +309,9 @@ ops! {
         /// The chain.
         chain: Asset,
         /// Whose loan it is.
-        borrower: PublicKey,
+        borrower: UserId,
         /// Who pays, and gets the collateral.
-        account: PublicKey,
+        account: UserId,
         /// Amount to pay back.
         repay: u64,
         /// Collateral to get. Worth at most 5% more than what is paid back.
@@ -256,7 +323,7 @@ ops! {
         /// The chain.
         chain: Asset,
         /// The chain's oracle, who has to sign.
-        oracle: PublicKey,
+        oracle: UserId,
         /// See [`PRICE_SCALE`](crate::market::PRICE_SCALE).
         price: u64,
     }
@@ -266,7 +333,7 @@ ops! {
         /// The chain.
         chain: Asset,
         /// The chain's treasurer, who gets the fees and has to sign.
-        treasurer: PublicKey,
+        treasurer: UserId,
         /// Amount of the chain's own asset.
         amount: u64,
     }
@@ -276,15 +343,15 @@ impl Op {
     /// The slots it reads or changes.
     fn touches(&self) -> Vec<(Asset, Slot)> {
         let of = |chain: &Asset, slots: Vec<Slot>| slots.into_iter().map(|s| (*chain, s)).collect();
-        let loan = |chain: &Asset, borrower: &PublicKey, account: &PublicKey| {
-            let (borrower, account) = (borrower.clone(), account.clone());
+        let loan = |chain: &Asset, borrower: &UserId, account: &UserId| {
+            let (borrower, account) = (*borrower, *account);
             of(
                 chain,
                 vec![
-                    Slot::Native(account.clone()),
+                    Slot::Native(account),
                     Slot::Bridged(account),
                     Slot::Cash,
-                    Slot::Collateral(borrower.clone()),
+                    Slot::Collateral(borrower),
                     Slot::Debt(borrower),
                     Slot::Price,
                 ],
@@ -308,14 +375,14 @@ impl Op {
             Self::Swap { chain, account, .. } => of(
                 chain,
                 vec![
-                    Slot::Native(account.clone()),
-                    Slot::Bridged(account.clone()),
+                    Slot::Native(*account),
+                    Slot::Bridged(*account),
                     Slot::Reserve(Asset::A),
                     Slot::Reserve(Asset::B),
                 ],
             ),
             Self::Flash { chain, account, .. } => {
-                of(chain, vec![Slot::Bridged(account.clone()), Slot::Cash])
+                of(chain, vec![Slot::Bridged(*account), Slot::Cash])
             }
             Self::Borrow { chain, account, .. } | Self::Repay { chain, account, .. } => {
                 loan(chain, account, account)
@@ -323,7 +390,7 @@ impl Op {
             Self::Liquidate { chain, borrower, account, .. } => loan(chain, borrower, account),
             Self::SetPrice { chain, .. } => of(chain, vec![Slot::Price]),
             Self::Withdraw { chain, treasurer, .. } => {
-                of(chain, vec![Slot::Native(treasurer.clone()), Slot::Fees])
+                of(chain, vec![Slot::Native(*treasurer), Slot::Fees])
             }
         }
     }
@@ -346,7 +413,7 @@ record!(
     /// asset, since it cannot check what the other one was paid.
     Fee {
         /// Who pays on both chains.
-        payer: PublicKey = (),
+        payer: UserId = (),
         /// Amount of asset A for each slot on chain A.
         bid_a: u64 = (),
         /// Amount of asset B for each slot on chain B.
@@ -364,9 +431,9 @@ record!(
         nonce: u64 = (),
         /// Who pays for it, and how much. Higher bids go first.
         fee: Option<Fee> = (),
-        /// Signatures of the payer and every user whose balance the program touches, in the order of
-        /// their keys.
-        signatures: Vec<Signature> = (RangeCfg::from(..=2 * MAX_OPS + 1), ()),
+        /// Keys and signatures of the payer and every user whose balance the program touches, in the
+        /// order of their ids.
+        signatures: Vec<Witness> = (RangeCfg::from(..=2 * MAX_OPS + 1), ()),
     }
 );
 
@@ -506,16 +573,15 @@ fn terms(kind: &[u8], fields: &impl Encode) -> Vec<u8> {
 
 impl Transfer {
     /// Signs a payment.
-    pub fn sign(key: &PrivateKey, asset: Asset, to: &PublicKey, amount: u64, nonce: u64) -> Self {
-        let signature =
-            key.sign(NAMESPACE, &terms(b"transfer", &(asset, to.clone(), amount, nonce)));
-        Self { asset, from: key.public_key(), to: to.clone(), amount, nonce, signature }
+    pub fn sign(key: &PrivateKey, asset: Asset, to: &UserId, amount: u64, nonce: u64) -> Self {
+        let terms = terms(b"transfer", &(asset, *to, amount, nonce));
+        Self { asset, from: key.id(), to: *to, amount, nonce, witness: Witness::sign(key, &terms) }
     }
 
     /// Checks the signature.
     pub fn verify(&self) -> bool {
-        let terms = terms(b"transfer", &(self.asset, self.to.clone(), self.amount, self.nonce));
-        self.from.verify(NAMESPACE, &terms, &self.signature)
+        let terms = terms(b"transfer", &(self.asset, self.to, self.amount, self.nonce));
+        self.witness.verify(&self.from, &terms)
     }
 }
 
@@ -538,8 +604,8 @@ impl Request {
         let mut request = Self { ops, nonce, fee, signatures: Vec::new() };
         let terms = request.terms();
         for owner in request.owners() {
-            let key = keys.iter().find(|k| k.public_key() == owner).expect("a key per user");
-            request.signatures.push(key.sign(NAMESPACE, &terms));
+            let key = keys.iter().find(|k| k.id() == owner).expect("a key per user");
+            request.signatures.push(Witness::sign(key, &terms));
         }
         request
     }
@@ -583,8 +649,8 @@ impl Request {
     }
 
     /// Everyone who has to agree: those whose balances the program touches, the payer, and the
-    /// oracle or treasurer if it acts as one. In the order of their keys.
-    pub fn owners(&self) -> Vec<PublicKey> {
+    /// oracle or treasurer if it acts as one. In the order of their ids.
+    pub fn owners(&self) -> Vec<UserId> {
         let footprint = self.footprint();
         let users = footprint.iter().filter_map(|(_, slot)| slot.owner());
         let mut owners: Vec<_> = users
@@ -600,11 +666,11 @@ impl Request {
     fn signed(&self) -> bool {
         let (owners, terms) = (self.owners(), self.terms());
         owners.len() == self.signatures.len()
-            && owners.iter().zip(&self.signatures).all(|(o, s)| o.verify(NAMESPACE, &terms, s))
+            && owners.iter().zip(&self.signatures).all(|(o, s)| s.verify(o, &terms))
     }
 
     /// The oracles and treasurers that the program names. Only their own chain knows if they are.
-    pub(crate) fn officials(&self) -> impl Iterator<Item = (Role, &PublicKey)> {
+    pub(crate) fn officials(&self) -> impl Iterator<Item = (Role, &UserId)> {
         self.ops.iter().filter_map(|op| match op {
             Op::SetPrice { oracle, .. } => Some((Role::Oracle, oracle)),
             Op::Withdraw { treasurer, .. } => Some((Role::Treasurer, treasurer)),

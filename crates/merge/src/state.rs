@@ -3,13 +3,13 @@ use crate::{
     market::Slot,
     merger::History,
     sync,
-    tx::{Asset, Block, Join, MAX_TRIES, Program, Request, Role, Transfer, View},
+    tx::{Asset, Block, Join, MAX_TRIES, Program, Request, Role, Transfer, UserId, View},
 };
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize as _, RangeCfg, Read, ReadExt as _, Write,
 };
-use commonware_cryptography::{ed25519::PublicKey, sha256::Digest};
+use commonware_cryptography::sha256::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Accounts after some block.
@@ -31,13 +31,13 @@ pub struct State {
     pub(crate) tries: BTreeMap<Digest, u8>,
     /// Requests that ran, failed or were aborted.
     pub(crate) spent: BTreeSet<Digest>,
-    nonces: BTreeMap<PublicKey, u64>,
+    nonces: BTreeMap<UserId, u64>,
     /// The merged block at `lane_height`.
     pub(crate) lane_tip: Digest,
     /// Who may set prices. Never changes.
-    pub(crate) oracle: Option<PublicKey>,
+    pub(crate) oracle: Option<UserId>,
     /// Who may withdraw fees. Never changes.
-    pub(crate) treasurer: Option<PublicKey>,
+    pub(crate) treasurer: Option<UserId>,
     /// Least bid for each slot. Never changes.
     pub(crate) min_bid: u64,
 }
@@ -134,14 +134,14 @@ impl Read for State {
 impl State {
     /// A chain without contracts, before its first block. See also
     /// [`genesis`](crate::market::genesis).
-    pub fn new(balances: BTreeMap<PublicKey, u64>) -> Self {
+    pub fn new(balances: BTreeMap<UserId, u64>) -> Self {
         let balances = balances.into_iter().map(|(user, x)| (Slot::Native(user), x)).collect();
         Self { balances, ..Self::default() }
     }
 
     /// A user's balance of the chain's own asset.
-    pub fn balance(&self, account: &PublicKey) -> u64 {
-        self.get(&Slot::Native(account.clone()))
+    pub fn balance(&self, account: &UserId) -> u64 {
+        self.get(&Slot::Native(*account))
     }
 
     /// The number in a slot.
@@ -168,7 +168,7 @@ impl State {
     }
 
     /// Nonce of the account's next payment.
-    pub fn nonce(&self, account: &PublicKey) -> u64 {
+    pub fn nonce(&self, account: &UserId) -> u64 {
         self.nonces.get(account).copied().unwrap_or(0)
     }
 
@@ -176,13 +176,13 @@ impl State {
     pub fn transfer(&mut self, asset: Asset, t: &Transfer) -> bool {
         let nonce = self.nonce(&t.from);
         let (from, to) = (self.balance(&t.from), self.balance(&t.to));
-        let [payer, payee] = [&t.from, &t.to].map(|user| Slot::Native(user.clone()));
+        let [payer, payee] = [&t.from, &t.to].map(|user| Slot::Native(*user));
         let locked = self.locks.contains(&payer) || self.locks.contains(&payee);
         if t.asset != asset || t.nonce != nonce || locked || from < t.amount || !t.verify() {
             return false;
         }
         let Some(to) = to.checked_add(t.amount) else { return false };
-        self.nonces.insert(t.from.clone(), nonce + 1);
+        self.nonces.insert(t.from, nonce + 1);
         if t.from != t.to {
             self.balances.insert(payer, from - t.amount);
             self.balances.insert(payee, to);
@@ -196,7 +196,7 @@ impl State {
         (request.bid(asset) >= self.min_bid).then_some(())?;
         let cost = request.cost(asset)?;
         let Some(fee) = request.fee.as_ref().filter(|_| cost > 0) else { return Some(vec![]) };
-        let payer = Slot::Native(fee.payer.clone());
+        let payer = Slot::Native(fee.payer);
         let left = self.get(&payer).checked_sub(cost)?;
         Some(vec![(payer, left), (Slot::Fees, self.get(&Slot::Fees).checked_add(cost)?)])
     }

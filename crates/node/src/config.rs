@@ -1,16 +1,15 @@
 //! Network files: one public description, and a private key per validator and user.
 use anyhow::{Context as _, Result, bail, ensure};
+use chimera_lane::keys::{PrivateKey, PublicKey};
 use chimera_lane::{Chain, Graph};
 use chimera_merge::{
     market::{Contracts, genesis},
+    tx::User as _,
     validator::Setup,
 };
 use clap::Args;
 use commonware_codec::{DecodeExt, Encode as _};
-use commonware_cryptography::{
-    Signer as _,
-    ed25519::{PrivateKey, PublicKey},
-};
+use commonware_cryptography::Signer as _;
 use commonware_formatting::{from_hex, hex};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -57,7 +56,7 @@ pub struct Member {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Market {
-    /// Balances of the partner's asset, by public key.
+    /// Balances of the partner's asset, by user id.
     pub bridged: BTreeMap<String, u64>,
     /// What the swap pool has of assets A and B.
     pub reserves: [u64; 2],
@@ -65,9 +64,9 @@ pub struct Market {
     pub cash: u64,
     /// Price of the lending market's collateral, in millionths.
     pub price: u64,
-    /// Public key of the user who may change the price.
+    /// Id of the user who may change the price.
     pub oracle: Option<String>,
-    /// Public key of the user who may withdraw the fees that the chain collects.
+    /// Id of the user who may withdraw the fees that the chain collects.
     pub treasurer: Option<String>,
     /// Least that a program has to bid for each balance, reserve or loan it uses, in the chain's
     /// own asset.
@@ -79,7 +78,7 @@ pub struct Market {
 pub struct Network {
     /// Validators of both chains.
     pub validators: Vec<Member>,
-    /// Initial balances by chain and public key.
+    /// Initial balances by chain and user id, which is a hash of the user's public key.
     pub accounts: BTreeMap<String, BTreeMap<String, u64>>,
     /// Swap pools and lending markets by chain.
     #[serde(default)]
@@ -181,12 +180,12 @@ pub fn user_key(dir: &Path, name: &str) -> PathBuf {
     dir.join("users").join(format!("{name}.key"))
 }
 
-fn new_key(path: &Path) -> Result<PublicKey> {
+fn new_key(path: &Path) -> Result<PrivateKey> {
     let seed: [u8; 32] = rand::random();
     let key = PrivateKey::decode(bytes::Bytes::copy_from_slice(&seed)).expect("any seed is a key");
     let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
     writeln!(file, "{}", hex(&key.encode()))?;
-    Ok(key.public_key())
+    Ok(key)
 }
 
 /// Creates a network directory with fresh keys, example users, a lending market on chain A and a swap
@@ -210,7 +209,7 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
         fs::create_dir(&home)?;
         let chains = [(i < split, "A"), (i >= shape.only_a, "B")];
         validators.push(Member {
-            key: hex(&new_key(&home.join("key"))?.encode()),
+            key: hex(&new_key(&home.join("key"))?.public_key().encode()),
             chains: chains.iter().filter(|(member, _)| *member).map(|(_, name)| *name).collect(),
             address: local(usize::from(shape.port) + 2 * i),
             api: local(usize::from(shape.port) + 2 * i + 1),
@@ -230,7 +229,7 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
     ];
     let (mut oracle, mut treasurer) = (None, None);
     for (name, a, b) in users {
-        let key = hex(&new_key(&user_key(dir, name))?.encode());
+        let key = hex(&new_key(&user_key(dir, name))?.id().encode());
         for (chain, amount) in [("A", a), ("B", b)] {
             accounts.entry(chain).or_default().insert(key.clone(), amount);
         }

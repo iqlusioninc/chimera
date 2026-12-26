@@ -17,6 +17,7 @@ chimera-merge.workspace = true
 clap.workspace = true
 commonware-codec.workspace = true
 commonware-cryptography.workspace = true
+commonware-cryptography-ml-kem.workspace = true
 commonware-formatting.workspace = true
 commonware-p2p.workspace = true
 commonware-parallel.workspace = true

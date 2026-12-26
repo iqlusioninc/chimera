@@ -10,6 +10,7 @@
 
 mod engine;
 mod fetch;
+pub mod keys;
 mod node;
 mod wire;
 

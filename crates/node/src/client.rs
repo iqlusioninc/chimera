@@ -4,15 +4,12 @@ use crate::{
     run::{Account, ChainStatus, Market, Status},
 };
 use anyhow::{Context as _, Result, bail, ensure};
+use chimera_lane::keys::PrivateKey;
 use chimera_merge::{
     market::PRICE_SCALE,
-    tx::{Asset, Fee, Op, Request, Transfer},
+    tx::{Asset, Fee, Op, Request, Transfer, User as _, UserId},
 };
 use commonware_codec::Encode;
-use commonware_cryptography::{
-    Signer as _,
-    ed25519::{PrivateKey, PublicKey},
-};
 use commonware_formatting::hex;
 use std::{
     collections::BTreeMap,
@@ -127,8 +124,8 @@ impl Client {
         self.users.get(user).with_context(missing)
     }
 
-    fn public(&self, user: &str) -> Result<PublicKey> {
-        Ok(self.key(user)?.public_key())
+    fn public(&self, user: &str) -> Result<UserId> {
+        Ok(self.key(user)?.id())
     }
 
     /// Sends to every validator of `chain`, since any of them may be down.
@@ -287,7 +284,7 @@ impl Client {
     /// Prints one validator's view, or everyone's.
     pub fn print_status(&self, only: Option<usize>) -> Result<()> {
         let names: BTreeMap<String, &String> =
-            self.users.iter().map(|(user, key)| (hex(&key.public_key().encode()), user)).collect();
+            self.users.iter().map(|(user, key)| (hex(&key.id().encode()), user)).collect();
         let all = 0..self.network.validators.len();
         for index in all.filter(|index| only.is_none_or(|one| one == *index)) {
             let Ok(status) = self.status(index) else {

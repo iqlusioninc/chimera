@@ -3,14 +3,12 @@ use crate::{
     market::Contracts,
     merger::History,
     state::State,
-    tx::{Request, Transfer},
+    tx::{Request, Transfer, UserId},
     validator::{CHANNELS, MAX_MESSAGE_SIZE, Setup, Validator},
 };
+use chimera_lane::keys::{PrivateKey, PublicKey};
 use chimera_lane::{Chain, Graph};
-use commonware_cryptography::{
-    Signer as _,
-    ed25519::{PrivateKey, PublicKey},
-};
+use commonware_cryptography::Signer as _;
 use commonware_p2p::{
     Manager as _,
     simulated::{self, Link, Network, Oracle},
@@ -48,14 +46,14 @@ pub struct World {
 
 impl World {
     /// Sets up the network. `accounts` are the initial balances on each chain.
-    pub async fn new(context: &Context, accounts: [BTreeMap<PublicKey, u64>; 2]) -> Self {
+    pub async fn new(context: &Context, accounts: [BTreeMap<UserId, u64>; 2]) -> Self {
         Self::with_contracts(context, accounts, Default::default()).await
     }
 
     /// Like [`Self::new`], with swap pools, lending markets and assets that are on the other chain.
     pub async fn with_contracts(
         context: &Context,
-        accounts: [BTreeMap<PublicKey, u64>; 2],
+        accounts: [BTreeMap<UserId, u64>; 2],
         contracts: [Contracts; 2],
     ) -> Self {
         let keys: Vec<_> = (0..VALIDATORS as u64).map(PrivateKey::from_seed).collect();

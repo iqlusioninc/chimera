@@ -8,10 +8,12 @@ use crate::{
     state::{Refusal, State},
     sync::{Ask, Manifest, Snapshot, Sync},
     tx::{
-        Asset, Block, Claim, Header, MAX_ITEMS, MAX_VALIDATORS, Request, Scheme, Transfer, record,
+        Asset, Block, Claim, Header, MAX_ITEMS, MAX_VALIDATORS, Request, Scheme, Transfer, UserId,
+        record,
     },
 };
 use bytes::{BufMut, Bytes};
+use chimera_lane::keys::PublicKey;
 use chimera_lane::{Chain, Key, Mailbox as Lane};
 use commonware_actor::{
     Feedback,
@@ -28,7 +30,7 @@ use commonware_consensus::{
     },
     types::Round,
 };
-use commonware_cryptography::{Hasher as _, Sha256, ed25519::PublicKey, sha256::Digest};
+use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
 use commonware_macros::select;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{
@@ -404,7 +406,7 @@ struct Ledger {
     snapshots: BTreeMap<u64, Snapshot>,
     /// Payments by payer, nonce and digest. One that cannot succeed must not block a corrected
     /// one with the same nonce.
-    transfers: BTreeMap<(PublicKey, u64, Digest), Transfer>,
+    transfers: BTreeMap<(UserId, u64, Digest), Transfer>,
     requests: BTreeMap<Digest, Request>,
     /// Claims for this chain's finalized joins, by request, until they are settled.
     claims: BTreeMap<u64, Claim>,
@@ -788,7 +790,7 @@ impl Ledger {
 
     fn add_transfer(&mut self, transfer: Transfer) -> bool {
         let id = Sha256::hash(&[transfer.encode().as_ref()]);
-        let key = (transfer.from.clone(), transfer.nonce, id);
+        let key = (transfer.from, transfer.nonce, id);
         let old = self.states.get(&self.executed).is_some_and(|s| transfer.nonce < s.nonce(&key.0));
         let new = !old
             && transfer.asset == self.asset
@@ -1187,9 +1189,10 @@ mod tests {
         Host,
         tests::{certify, claim, request, schemes},
     };
-    use crate::tx::{Fee, Merge, Op};
+    use crate::tx::{Fee, Merge, Op, User as _};
+    use chimera_lane::keys::PrivateKey;
     use chimera_lane::{Application as _, Decided, block_digest};
-    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+    use commonware_cryptography::Signer as _;
 
     use std::collections::BTreeSet;
 
@@ -1203,8 +1206,7 @@ mod tests {
         };
         let verifiers = [Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0));
         let merger = Merger::new(host, verifiers, Sha256::hash(&[b"lane"]));
-        let balances =
-            [1, 50, 51].map(|seed| (PrivateKey::from_seed(seed).public_key(), 10)).into();
+        let balances = [1, 50, 51].map(|seed| (PrivateKey::from_seed(seed).id(), 10)).into();
         Ledger::new(Chain::A, State::new(balances), merger, CHECKPOINT)
     }
 
@@ -1333,7 +1335,7 @@ mod tests {
 
     /// User 50 pays user 51 one A, and bids the same on both chains.
     fn payment(nonce: u64, bid: u64) -> Request {
-        let user = |seed| PrivateKey::from_seed(seed).public_key();
+        let user = |seed| PrivateKey::from_seed(seed).id();
         let (chain, asset) = (Asset::A, Asset::A);
         let ops = vec![Op::Move { chain, asset, from: user(50), to: user(51), amount: 1 }];
         let fee = Some(Fee { payer: user(50), bid_a: bid, bid_b: bid });
@@ -1369,9 +1371,9 @@ mod tests {
     fn programs_for_one_chain_pay_and_go_first() {
         let mut ledger = self::ledger();
         ledger.states.get_mut(&genesis(Chain::A)).unwrap().min_bid = 1;
-        let users = [50, 51].map(|seed| PrivateKey::from_seed(seed).public_key());
+        let users = [50, 51].map(|seed| PrivateKey::from_seed(seed).id());
         // Two slots each.
-        let fee = Some(Fee { payer: users[0].clone(), bid_a: 2, bid_b: 0 });
+        let fee = Some(Fee { payer: users[0], bid_a: 2, bid_b: 0 });
         let keys = [50, 51].map(PrivateKey::from_seed);
         let merge = Request::sign_paid(request(0).ops, 0, fee, &keys.each_ref());
         assert!(ledger.add_request(merge.clone()));

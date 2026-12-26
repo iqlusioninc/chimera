@@ -1,11 +1,8 @@
+use crate::keys::{PrivateKey, PublicKey, Signature};
 use bytes::{BufMut, Bytes};
 use chimera_hpaxos::Chain;
 use commonware_codec::{Buf, Encode, EncodeSize, Error, RangeCfg, Read, ReadExt, Write};
-use commonware_cryptography::{
-    Hasher, Sha256, Signer as _, Verifier as _,
-    ed25519::{PrivateKey, PublicKey, Signature},
-    sha256::Digest,
-};
+use commonware_cryptography::{Hasher, Sha256, Signer as _, Verifier as _, sha256::Digest};
 
 /// Most references accepted in one message.
 pub const MAX_REFS: usize = 4096;
