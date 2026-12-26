@@ -66,6 +66,11 @@ fn user(asset: Asset, i: u64) -> PrivateKey {
 
 /// `pairs` pairs of users swap one unit of each asset.
 fn swap(first: u64, pairs: u64, nonce: u64) -> Request {
+    swap_known(first, pairs, nonce, |_| false)
+}
+
+/// The same without the public keys that are `known`.
+fn swap_known(first: u64, pairs: u64, nonce: u64, known: impl Fn(&UserId) -> bool) -> Request {
     let users: Vec<[PrivateKey; 2]> =
         (first..first + pairs).map(|i| [Asset::A, Asset::B].map(|c| user(c, i))).collect();
     let ops = users.iter().flat_map(|[a, b]| {
@@ -78,7 +83,8 @@ fn swap(first: u64, pairs: u64, nonce: u64) -> Request {
         };
         [step(Asset::A, a, b), step(Asset::B, b, a)]
     });
-    Request::sign(ops.collect(), nonce, &users.iter().flatten().collect::<Vec<_>>())
+    let keys: Vec<_> = users.iter().flatten().collect();
+    Request::sign_known(ops.collect(), nonce, None, &keys, known)
 }
 
 fn balances(users: u64) -> BTreeMap<UserId, u64> {
@@ -409,7 +415,10 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
         let (begin, cpu) = (Instant::now(), cpu_seconds());
         let mut open: HashMap<Digest, (u64, u64, Instant)> = HashMap::new();
         let ask = |i, nonce| {
-            let request = swap(i, 1, nonce);
+            let states = watcher.bases.each_ref().map(|base| base.as_ref().unwrap().finalized());
+            let request = swap_known(i, 1, nonce, |user| {
+                states.iter().all(|state| state.keys().contains(user))
+            });
             watcher.request(&request);
             (request.id(), (i, nonce, Instant::now()))
         };

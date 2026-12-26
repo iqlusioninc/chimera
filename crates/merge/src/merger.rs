@@ -13,7 +13,7 @@ use std::{
 };
 
 /// Largest merged block or claim.
-pub const MAX_PAYLOAD: usize = 2 * 1024 * 1024;
+pub const MAX_PAYLOAD: usize = 3 * 1024 * 1024;
 
 /// The effect of a merged block.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -227,6 +227,33 @@ programs that run on one chain. Those are only tested.
 CI also replays random runs of the Rust code through the models and fails on any difference. The
 [proof README](proofs/README.md) lists the assumptions and what is not covered.
 
+## Keys and signatures
+
+Signatures and connections are meant to withstand quantum computers:
+
+| Use | Algorithm |
+| --- | --- |
+| Votes, certificates, lane messages, transactions | ML-DSA-65 (FIPS 204) |
+| Key exchange between validators | ML-KEM-768 (FIPS 203), signed with ML-DSA-65 |
+| Encryption of connections | ChaCha20-Poly1305 |
+| Digests | SHA-256, and SHA3-256 in the handshake |
+
+There is no classical algorithm next to them, so a break of ML-DSA or ML-KEM breaks Chimera. The HTTP
+API is not encrypted at all.
+
+A public key has 1952 bytes and a signature 3309, compared with 32 and 64 for Ed25519. So keys are
+stored once and otherwise named by their hash:
+
+- **Validators** go by the hash of their key on the network and in certificates.
+- **Users** do, too: accounts, programs and `network.json` contain 32-byte ids. The first transaction
+  that a chain accepts from a user includes the key, and the chain keeps it in its state. Later ones can
+  leave it out. `/status` shows whether a chain knows a key, and the client leaves out those that every
+  chain in the program knows.
+- Users sign whether they left out their key, so nobody else can remove it from a program on its way to
+  a chain that needs it.
+- A merged block can contain signatures without keys, which the other chain cannot check. It does not
+  have to: a program only runs if both chains joined it, and each checks all signatures before it joins.
+
 ## Flooding
 
 Validators cannot just drop messages above some rate: once a correct validator has referenced a
@@ -318,7 +345,15 @@ after 0.3 s instead of 1.8 s.
   round trip. A validator that is missing over 32 MiB of one signer's history for a block cannot
   catch up on that block.
 - Exactly two chains with fixed validator sets and one vote per validator.
-- Votes are individual Ed25519 signatures, with no aggregation.
+- Votes are individual ML-DSA signatures, with no aggregation. A certificate from 5 validators has
+  17 KB, and one from 86, the quorum of the largest chain, 285 KB.
+- A chain keeps the key of everyone who ever sent it a transaction, 2 KB each. So a state can hold about
+  500,000 such users before it is too large to sync. Plain payments are free, so filling it is cheap.
+- If a user leaves out a key that only one chain knows, that chain charges for the program, but it never
+  runs. The client avoids this.
+- A block has room for 1 MiB of transactions, about 150 programs with two signatures each. If more are
+  waiting, both chains may pick different ones, and a program that is unlucky three times fails after
+  paying. With 256 always waiting, 5 of about 5800 did.
 - Merged blocks run one at a time, and each chain's join locks its accounts until a merged block closes it.
   While a partner is down, that takes several rounds, and programs that arrive meanwhile wait.
 - Whoever pays can still hold a pool or a price for one merged block at a time. The minimum bid is fixed
@@ -347,8 +382,6 @@ after 0.3 s instead of 1.8 s.
 - Only the lane limits floods. The base chains answer every request for blocks or states.
 - Never run a validator from an old backup of its data, or on two machines at once. It could
   contradict its earlier votes, and others would then treat it as faulty.
-- After a restart, a validator checks the format of every account's key, which takes about 4 s for a
-  million accounts.
 
 ## License
 

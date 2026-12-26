@@ -56,7 +56,7 @@ use tracing::{debug, error, info};
 /// Largest base chain network message, in bytes.
 pub const MAX_MESSAGE: usize = 2 * MAX_PAYLOAD;
 /// Target size of a block's transactions. Keeps two claims within one merged block.
-const MAX_BODY: usize = MAX_PAYLOAD / 4;
+const MAX_BODY: usize = MAX_PAYLOAD / 3;
 /// Ancestors sent along with a requested block, to speed up catching up.
 const FETCH_BLOCKS: usize = 64;
 /// Blocks kept that arrived before consensus mentioned them.
