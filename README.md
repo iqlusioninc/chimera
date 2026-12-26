@@ -244,12 +244,15 @@ real time. Their network is simulated, with 20 ms delays, and they share one 32-
 
 | Per peer and second | Limit | Most that correct validators needed |
 | --- | --- | --- |
-| Submissions | 1000 | 333, with 128 merges at once and a validator returning |
-| Summaries | 1000 | 190, with a validator returning |
-| Answers | 4 MiB | under 1 MiB, with 128 merges at once and a validator returning |
+| Submissions | 1000 | 22, with a validator returning |
+| Summaries | 1000 | 65, with a validator returning |
+| Answers | 4 MiB | 1.2 MB, with 128 programs at once and a validator returning |
 
-One faulty validator that floods at 10,000 packets a second did not slow merges down measurably. It
-made each other validator send it about 4.5 MB/s.
+One faulty validator that floods at 10,000 packets a second did not slow merges down measurably, compared
+with one that is silent. It made each other validator send it about 4.2 MB/s.
+
+Without faults, the network settled 33 programs per second in 2.3 merged blocks when 16 were always
+waiting, and 136 in 1.2 merged blocks when 128 were. The median wait was 0.5 s and 0.9 s.
 
 ## Catching up
 
@@ -274,12 +277,12 @@ for five seconds also tries a state sync.
 
 In the load test above, a validator was offline for 10 seconds, too short for a state sync:
 
-| Merges at once | Others | Blocks missed | Caught up after |
+| Programs at once | Others | Blocks missed | Caught up after |
 | ---: | --- | ---: | ---: |
-| 16 | all correct | 148 | 1.6 s |
-| 128 | all correct | 118 | 2.6 s |
-| 16 | one silent | 80 | 0.6 s |
-| 128 | one silent | 72 | 2.0 s |
+| 16 | all correct | 44 | 0.7 s |
+| 128 | all correct | 24 | 1.9 s |
+| 16 | one silent | 30 | 0.6 s |
+| 128 | one silent | 23 | 2.2 s |
 
 ## Old blocks
 
