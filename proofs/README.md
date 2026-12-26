@@ -1,7 +1,8 @@
 # Proofs
 
 Machine-checked proofs, in Lean 4, that the voting rules in `crates/hpaxos` are safe and that merges
-in `crates/merge` are atomic.
+in `crates/merge` are atomic. They also show that crashes and restarts never make a validator
+contradict itself.
 
 ## Check them
 
@@ -38,6 +39,35 @@ Both agreement theorems assume:
 - `CollisionFree`: equal ids mean equal messages, across both nodes.
 - `Honest F`: of any two votes signed by the same validator outside `F`, one references the other,
   directly or not. Nothing is assumed about faulty validators, or about who sends which proposal.
+  The next section proves this for validators that run this code.
+
+## Restarts (`Restart`)
+
+A validator votes, writes its log, sends, and can stop at any moment, even while writing. A crash
+may erase any end of the log that was not yet synced. Then it reads the log back and goes on. This
+can happen any number of times.
+
+| Theorem | Statement |
+| --- | --- |
+| `votes_stay_ordered` | Of any two votes a validator ever sent in one instance, one references the other, directly or not. |
+| `honest_across_restarts` | So `Honest F` and `CollisionFree` hold if every validator outside `F` runs this code. |
+| `self_agreement_across_restarts`, `cross_agreement_across_restarts` | The agreement theorems, without assuming either of those. |
+| `log_is_readable` | `Node::new` accepts every message in whatever part of its log a crash leaves. |
+| `Examples.vote_survives` | A validator votes, sends the vote, crashes, and still has it, so the theorems cover real restarts. |
+| `Examples.forgetting_contradicts` | A validator that loses its log can contradict itself, and others then treat it as faulty. |
+| `Examples.digest_ideal` | The first assumption below can hold. |
+
+These assume:
+
+- `IdealDigest`: different messages have different digests.
+- `Authentic`: nobody else can sign a validator's vote.
+- Synced data survives. Whatever a node reads when it starts is synced too. Commonware's `Storage`
+  promises this, and its Tokio runtime calls `syncfs` on Linux before anything else runs.
+- One key runs on one machine, with one log. `chimera-node` locks its data directory, but nothing
+  detects a copy elsewhere. **Restoring an old backup of the log breaks this**, like losing the log.
+
+The steps of `Node` and `Engine` may come in any order in the model, so it allows more than the Rust
+code does.
 
 ## Merges (`Merge`)
 
@@ -78,6 +108,9 @@ voting. That step, and the base chain's own consensus (Simplex), are assumed her
 | `pastOf`, `caughtIn` | the history union in `Dag::evaluate`, `Dag::caught` |
 | `binding`, `isFresh`, `depthIn` | `Dag::binding`, `Dag::is_fresh`, `Dag::depth` |
 | `evaluate`, `Node.insert`, `decideFor` | `Dag::evaluate`, `Dag::insert`, `Dag::decide` |
+| `Acceptor.add`, `Acceptor.poll` | `Acceptor::add`, `Acceptor::poll` |
+| `Move`, `Replay` | `Node::advance`, `Node::new` |
+| `Step` | `Node::settle`, `propose` and `vote`, and the loop in `engine.rs` |
 
 `Dag.lean` transcribes the algorithm. `Rules.lean` proves what its output means. `Main.lean` shows
 that two nodes always agree on what a message proves, then applies the argument in `Safety.lean`.
@@ -90,9 +123,10 @@ join it proves, a digest to what it identifies, and a signature list to who vali
 - The Rust code itself. The models were transcribed by hand, and `compare.sh` only tests that they
   match. Whoever changes these rules in Rust has to change them here too.
 - Integer overflow, except where the Rust code checks for it. Models use natural numbers.
-- That `Acceptor` keeps an honest validator honest, including across restarts. The theorems assume it.
+- `Move`, `Replay` and `Step` are not part of the comparison, only `Acceptor` is. The tests in
+  `crates/lane` cover crashes of the Rust code.
 - `partner_bound`, `required_value`, and error reporting.
-- Signatures, digests, certificate checks, networking, storage and the lane engine.
+- Signatures, digests, certificate checks, networking, and the storage library.
 - Choosing what goes into blocks and when to abort. A faulty leader can abort a merge that would have
   succeeded.
 - Progress. Nothing here shows that a decision is ever reached, apart from the example run.

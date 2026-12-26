@@ -1,5 +1,6 @@
 import HPaxos.Dag
 import Merge.Model
+import Restart.Model
 
 /-!
 # Does the Rust code behave like the model?
@@ -42,6 +43,13 @@ def showBallot : Option Ballot → List Nat
   | none => [0]
   | some b => [1, b.round, b.value]
 
+def message : Parse HPaxos.Msg := do
+  let id ← next
+  let signer ← next
+  let proposal := (← next) == 1
+  let ballot : Ballot := ⟨← next, ← next⟩
+  return ⟨id, signer, if proposal then some ballot else none, ← many next⟩
+
 def stepVoting (s : Voting) (tag : String) : Parse (Voting × List Nat) := do
   if tag == "G" then
     let n ← next
@@ -56,12 +64,8 @@ def stepVoting (s : Voting) (tag : String) : Parse (Voting × List Nat) := do
     let depth : Chain → Nat := fun | .A => real.1 | .B => real.2
     return (⟨graph, depth, .empty⟩, [real.1, real.2])
   else
-    let id ← next
-    let signer ← next
-    let proposal := (← next) == 1
-    let ballot : Ballot := ⟨← next, ← next⟩
-    let m : HPaxos.Msg := ⟨id, signer, if proposal then some ballot else none, ← many next⟩
-    let known := s.node.dag.any (·.msg.id == id)
+    let m ← message
+    let known := s.node.dag.any (·.msg.id == m.id)
     let node := s.node.insert s.graph s.depth m
     let decided := showBallot node.decided.a ++ showBallot node.decided.b
     let result := if known then [2] else
@@ -73,6 +77,32 @@ def stepVoting (s : Voting) (tag : String) : Parse (Voting × List Nat) := do
           ++ [flag e.info.fresh.a, flag e.info.fresh.b, e.info.depth.a, e.info.depth.b]
       | none => [0]
     return ({ s with node }, result ++ decided)
+
+/-! ## Acceptors -/
+
+structure Voter where
+  graph : HPaxos.Graph
+  me : Nat
+  acceptor : Restart.Acceptor
+
+def stepVoter (s : Voter) (tag : String) : Parse (Voter × List Nat) := do
+  if tag == "A" then
+    let n ← next
+    let a := (← next, ← next)
+    let b := (← next, ← next)
+    return (⟨⟨n, fun
+      | .A => fun i => decide (a.1 ≤ i ∧ i < a.2)
+      | .B => fun i => decide (b.1 ≤ i ∧ i < b.2)⟩, ← next, .new⟩, [])
+  else
+    let m ← message
+    let known := s.acceptor.node.dag.any (·.msg.id == m.id)
+    let (result, acceptor) := match s.acceptor.add s.graph s.me m with
+      | none => (0, s.acceptor)
+      | some a => (if known then 2 else 1, a)
+    let vote := match acceptor.poll s.graph s.me with
+      | none => [0]
+      | some refs => 1 :: counted refs
+    return ({ s with acceptor }, result :: counted acceptor.tips ++ vote)
 
 /-! ## Merges -/
 
@@ -178,11 +208,17 @@ def replay {σ : Type} (path : String) (start : σ)
   return count
 
 def main (args : List String) : IO UInt32 := do
-  let [voting, merges] := args | throw <| IO.userError "usage: conform VOTING_TRACE MERGE_TRACE"
+  let [voting, acceptors, merges] := args
+    | throw <| IO.userError "usage: conform VOTING_TRACE ACCEPTOR_TRACE MERGE_TRACE"
   let a ← IO.asTask (prio := .dedicated)
     (replay voting ⟨⟨0, fun _ _ => false⟩, fun _ => 1, .empty⟩ stepVoting)
+  let c ← IO.asTask (prio := .dedicated)
+    (replay acceptors ⟨⟨0, fun _ _ => false⟩, 0, .new⟩ stepVoter)
   let b ← replay merges ⟨0, fun _ => .new fun _ => 0, fun _ => .empty⟩ stepMerge
   let a ← IO.ofExcept a.get
-  if a < 1000 || b < 1000 then throw <| IO.userError s!"traces are too short: {a} and {b} lines"
-  IO.println s!"The model matches the Rust code on {a} voting steps and {b} merge steps."
+  let c ← IO.ofExcept c.get
+  if a < 1000 || b < 1000 || c < 1000 then
+    throw <| IO.userError s!"traces are too short: {a}, {c} and {b} lines"
+  IO.println s!"The model matches the Rust code on {a} voting steps, {c} acceptor steps and {b} \
+    merge steps."
   return 0

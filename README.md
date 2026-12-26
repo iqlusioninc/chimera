@@ -120,12 +120,15 @@ test fail.
 
 ## Proofs
 
-[`proofs`](proofs) contains machine-checked Lean 4 proofs about models of the voting rules and of merges:
+[`proofs`](proofs) contains machine-checked Lean 4 proofs about models of the voting rules, of
+validator restarts and of merges:
 
 - A chain within its own fault limit never decides two values, even if every validator that belongs
   only to the partner, and every tolerated shared one, is faulty.
 - If both chains are within their limits and the cross-chain limit above also holds, both decide the
   same value.
+- A validator that runs this code never contradicts an earlier vote, however often it crashes, even
+  if it loses everything not yet synced to disk. The two results above rely on this.
 - A merge then has exactly the effect of running its program once over the real balances of both
   chains. If a step fails, neither chain changes.
 - A chain's asset is never created or destroyed by payments or merges, even if the partner lies.
@@ -137,7 +140,8 @@ CI also replays random runs of the Rust code through the models and fails on any
 ## Limitations
 
 - The proofs are about Lean models, not the Rust code itself. CI compares the two on random inputs,
-  which can miss differences. The engine, storage and networking are not modeled.
+  which can miss differences. The engine's crash and replay steps are modeled but not compared.
+  Storage is assumed to keep what it synced, and networking is not modeled.
 - Progress is not proven: nothing shows that a merge is eventually decided.
 - Exactly two chains with fixed validator sets and one vote per validator.
 - Votes are individual Ed25519 signatures, with no aggregation.
@@ -148,6 +152,8 @@ CI also replays random runs of the Rust code through the models and fails on any
   can also grow them by sending many valid messages.
 - A validator offline for longer than the retention window cannot catch up without a state sync,
   which does not exist yet.
+- Never run a validator from an old backup of its data, or on two machines at once. It could
+  contradict its earlier votes, and others would then treat it as faulty.
 - A restarted validator replays its whole history, so restarts get slower as the chains grow.
 
 ## License

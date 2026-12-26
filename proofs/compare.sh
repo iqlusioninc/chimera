@@ -7,4 +7,4 @@ trap 'rm -rf "$traces"' EXIT
 (cd .. && CHIMERA_TRACE_DIR="$traces" cargo test --quiet --locked \
     -p chimera-hpaxos -p chimera-merge --lib trace::trace)
 lake build --wfail conform
-lake exe conform "$traces/voting" "$traces/merges"
+lake exe conform "$traces/voting" "$traces/acceptors" "$traces/merges"
