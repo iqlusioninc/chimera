@@ -138,7 +138,7 @@ def merged : Parse (Merge.Merged n) := do
   else return .abort (← chain) (← join)
 
 def transfer : Parse (Merge.Transfer n) := do
-  return ⟨← chain, ← account, ← account, ← next, ← next, (← next) == 1⟩
+  return ⟨← chain, ← account, ← account, ← next, ← next, ← next, (← next) == 1⟩
 
 def put {α : Type} (f : Chain → α) (c : Chain) (x : α) : Chain → α := fun c' =>
   if c' = c then x else f c'
@@ -174,10 +174,12 @@ def stepMerge (s : Chains) (tag : String) : Parse (Chains × List Nat) := do
   | "S" =>
     let n ← next
     let bidA ← next
+    let feeA ← next
     let a := (← times next n).toArray
     let bidB ← next
+    let feeB ← next
     let b := (← times next n).toArray
-    return (⟨n, fun | .A => .new (fun i => a[i]!) bidA | .B => .new (fun i => b[i]!) bidB,
+    return (⟨n, fun | .A => .new (fun i => a[i]!) bidA feeA | .B => .new (fun i => b[i]!) bidB feeB,
       fun _ => .empty⟩, [])
   | "J" =>
     let c ← chain
@@ -243,7 +245,7 @@ def main (args : List String) : IO UInt32 := do
     (replay voting ⟨⟨0, fun _ _ => false⟩, fun _ => 1, .empty⟩ stepVoting)
   let c ← IO.asTask (prio := .dedicated)
     (replay acceptors ⟨⟨0, fun _ _ => false⟩, 0, 0, .new⟩ stepVoter)
-  let b ← replay merges ⟨0, fun _ => .new (fun _ => 0) 0, fun _ => .empty⟩ stepMerge
+  let b ← replay merges ⟨0, fun _ => .new (fun _ => 0) 0 0, fun _ => .empty⟩ stepMerge
   let a ← IO.ofExcept a.get
   let c ← IO.ofExcept c.get
   if a < 1000 || b < 1000 || c < 1000 then

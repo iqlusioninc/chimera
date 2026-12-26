@@ -63,26 +63,21 @@ theorem transfer_spec {c : Chain} {s s' : State n} {t : Transfer n}
     (ht : s.transfer c t = some s') :
     s'.openJoin = s.openJoin ∧ s'.laneHeight = s.laneHeight ∧ s'.joined = s.joined ∧
       s'.closed = s.closed ∧ s'.spent = s.spent ∧ s'.supply = s.supply ∧
-      ∀ a, s.locks c a = true → s'.balance a = s.balance a := by
+      (∀ a, s.locks c a = true → s'.balance a = s.balance a) ∧
+      s'.minFee = s.minFee ∧ s'.fees = s.fees + t.fee ∧ s.minFee ≤ t.fee := by
   simp only [State.transfer] at ht
   split at ht
   · simp at ht
   rename_i hc
   simp only [Bool.or_eq_true, not_or, decide_eq_true_eq, Nat.not_lt, Bool.not_eq_true] at hc
-  obtain ⟨⟨⟨⟨_, hs⟩, hd⟩, hb⟩, _⟩ := hc
+  obtain ⟨⟨⟨⟨⟨_, hs⟩, hd⟩, hf⟩, hb⟩, _⟩ := hc
   split at ht
   · simp at ht
-  split at ht
-  · simp at ht; subst ht; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩
-  rename_i ne
-  simp at ht; subst ht
-  refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
-  · have h1 := total_update s.balance t.src (s.balance t.src - t.amount)
-    have h2 := total_update (update s.balance t.src (s.balance t.src - t.amount)) t.dst
-      (s.balance t.dst + t.amount)
-    have : update s.balance t.src (s.balance t.src - t.amount) t.dst = s.balance t.dst := by
-      simp [update, Ne.symm ne]
-    rw [this] at h2
+  simp only [Option.some.injEq] at ht; subst ht
+  refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, ?_, rfl, rfl, hf⟩
+  · have h1 := total_update s.balance t.src (s.balance t.src - (t.amount + t.fee))
+    have h2 := total_update (update s.balance t.src (s.balance t.src - (t.amount + t.fee))) t.dst
+      (update s.balance t.src (s.balance t.src - (t.amount + t.fee)) t.dst + t.amount)
     simp only [State.supply]; omega
   · intro a ha
     have e1 : a ≠ t.src := fun e => by rw [e, hs] at ha; cases ha
@@ -105,16 +100,20 @@ theorem transfers_spec {c : Chain} (l : List (Transfer n)) {s s' : State n}
     (h : l.foldlM (State.transfer c) s = some s') :
     s'.laneHeight = s.laneHeight ∧ s'.joined = s.joined ∧ s'.closed = s.closed ∧
       s'.openJoin = s.openJoin ∧ s'.spent = s.spent ∧ s'.supply = s.supply ∧
-      (Inv c s → Inv c s') := by
+      (Inv c s → Inv c s') ∧ s'.fees = s.fees + (l.map (·.fee)).sum ∧
+      ∀ t ∈ l, s.minFee ≤ t.fee := by
   induction l generalizing s with
-  | nil => simp at h; subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, id⟩
+  | nil => simp at h; subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, id, by simp, by simp⟩
   | cons t l ih =>
     simp only [List.foldlM_cons, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
     obtain ⟨u, hu, h⟩ := h
-    obtain ⟨a1, a2, a3, a4, a5, a6, a7⟩ := ih h
-    obtain ⟨b1, b2, b3, b4, b5, b6, b7⟩ := transfer_spec hu
-    exact ⟨a1.trans b2, a2.trans b3, a3.trans b4, a4.trans b1, a5.trans b5, a6.trans b6,
-      fun i => a7 (i.keep b1 b3 b4 b7)⟩
+    obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8, a9⟩ := ih h
+    obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8, b9, b10⟩ := transfer_spec hu
+    refine ⟨a1.trans b2, a2.trans b3, a3.trans b4, a4.trans b1, a5.trans b5, a6.trans b6,
+      fun i => a7 (i.keep b1 b3 b4 b7), by rw [a8, b9]; simp; omega, fun x hx => ?_⟩
+    rcases List.mem_cons.mp hx with rfl | hx
+    · exact b10
+    · exact b8 ▸ a9 x hx
 
 /-- What paying for a program changes. -/
 theorem pay_spec {c : Chain} {s s' : State n} {r : Request n} (h : s.pay c r = some s') :

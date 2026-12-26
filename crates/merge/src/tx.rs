@@ -260,6 +260,8 @@ record!(
         to: UserId = (),
         /// Amount.
         amount: u64 = (),
+        /// What the payer pays the chain on top.
+        fee: u64 = (),
         /// The payer's next nonce.
         nonce: u64 = (),
         /// The payer's key and signature.
@@ -652,23 +654,24 @@ fn terms(kind: &[u8], fields: &impl Encode) -> Vec<u8> {
 }
 
 impl Transfer {
-    /// Signs a payment.
+    /// Signs a payment on a chain that charges nothing for it.
     pub fn sign(key: &PrivateKey, asset: Asset, to: &UserId, amount: u64, nonce: u64) -> Self {
-        Self::sign_known(key, asset, to, amount, nonce, false)
+        Self::sign_known(key, asset, to, amount, 0, nonce, false)
     }
 
-    /// Like [`Self::sign`], but leaves out the key if the chain has seen it.
+    /// Like [`Self::sign`] with a fee. Leaves out the key if the chain has seen it.
     pub fn sign_known(
         key: &PrivateKey,
         asset: Asset,
         to: &UserId,
         amount: u64,
+        fee: u64,
         nonce: u64,
         known: bool,
     ) -> Self {
-        let terms = terms(b"transfer", &(asset, *to, amount, nonce));
+        let terms = terms(b"transfer", &(asset, *to, amount, fee, nonce));
         let witness = Witness::sign(key, &terms, known);
-        Self { asset, from: key.id(), to: *to, amount, nonce, witness }
+        Self { asset, from: key.id(), to: *to, amount, fee, nonce, witness }
     }
 
     /// Checks the signature of a payment that includes the key.
@@ -678,7 +681,7 @@ impl Transfer {
 
     /// Checks the signature on a chain that has seen these keys.
     pub fn verify_with(&self, keys: &Keys) -> bool {
-        let terms = terms(b"transfer", &(self.asset, self.to, self.amount, self.nonce));
+        let terms = terms(b"transfer", &(self.asset, self.to, self.amount, self.fee, self.nonce));
         self.witness.verify(&self.from, &terms, keys.get(&self.from))
     }
 }

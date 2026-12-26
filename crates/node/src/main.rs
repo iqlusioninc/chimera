@@ -56,6 +56,10 @@ enum Command {
         from: String,
         /// Receiving user.
         to: String,
+        /// Fee for the chain. By default, the least it accepts. When blocks are full, higher fees go
+        /// first.
+        #[arg(long)]
+        fee: Option<u64>,
     },
     /// Run a program and wait for the result. If it needs both chains, they produce a merged block.
     Merge {
@@ -106,8 +110,8 @@ fn main() -> Result<()> {
         }
         Command::Run { dir, index, listen } => run::run(&dir, index, listen),
         Command::Status { dir } => client::Client::open(&dir)?.print_status(None),
-        Command::Transfer { dir, asset, amount, from, to } => {
-            client::Client::open(&dir)?.transfer(asset.0, amount, &from, &to)
+        Command::Transfer { dir, asset, amount, from, to, fee } => {
+            client::Client::open(&dir)?.transfer(asset.0, amount, fee, &from, &to)
         }
         Command::Merge { dir, ops, fee } => {
             let client = client::Client::open(&dir)?;

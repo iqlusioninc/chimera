@@ -147,6 +147,8 @@ pub struct Contracts {
     pub treasurer: Option<UserId>,
     /// Least that a program has to bid for each slot it uses on this chain.
     pub min_bid: u64,
+    /// Least fee for a payment.
+    pub min_fee: u64,
 }
 
 /// The state of both chains before their first block, or `None` if there is more than `u64::MAX`
@@ -182,6 +184,7 @@ pub fn genesis(
         state.oracle = own.oracle;
         state.treasurer = own.treasurer;
         state.min_bid = own.min_bid;
+        state.min_fee = own.min_fee;
         states.push(state);
     }
     states.try_into().ok()
@@ -523,6 +526,7 @@ mod tests {
                 oracle: Some(user(9)),
                 treasurer: Some(user(8)),
                 min_bid: 0,
+                min_fee: 0,
             });
             let accounts =
                 [(); 2].map(|()| (1..4).map(|i| (user(i), r.random_range(0..200))).collect());
@@ -679,12 +683,40 @@ mod tests {
     }
 
     #[test]
+    fn payments_cost_a_fee() {
+        let accounts = [[(user(1), 100), (user(2), u64::MAX - 100)].into(), BTreeMap::new()];
+        let charges = Contracts { min_fee: 2, ..Contracts::default() };
+        let [start, _] = genesis(&accounts, &[charges, Contracts::default()]).unwrap();
+        let mut state = start.clone();
+        let mut pay = |to, amount, fee, nonce| {
+            let t = Transfer::sign_known(&key(1), Asset::A, &user(to), amount, fee, nonce, false);
+            state.transfer(Asset::A, &t).then(|| {
+                let supply = state.holdings(Asset::A, Asset::A);
+                assert_eq!(supply, start.holdings(Asset::A, Asset::A));
+                (state.balance(&user(1)), state.balance(&user(to)), state.get(&Slot::Fees))
+            })
+        };
+        assert_eq!(pay(3, 10, 1, 0), None, "too little");
+        assert_eq!(pay(3, 99, 2, 0), None, "more than there is");
+        assert_eq!(pay(3, u64::MAX, 2, 0), None);
+        assert_eq!(pay(3, 10, 2, 0), Some((88, 10, 2)));
+        assert_eq!(pay(3, 0, 5, 1), Some((83, 10, 7)), "pays all that was offered");
+        assert_eq!(pay(1, 81, 2, 2), Some((81, 81, 9)), "to oneself");
+        assert_eq!(pay(1, 80, 2, 3), None, "needs the amount and the fee");
+        assert_eq!(pay(3, 79, 2, 3), Some((0, 89, 11)));
+        // Nobody else can change the fee.
+        let mut raised = Transfer::sign_known(&key(1), Asset::A, &user(3), 1, 2, 0, false);
+        raised.fee = 50;
+        assert!(!start.clone().transfer(Asset::A, &raised));
+    }
+
+    #[test]
     fn known_keys_can_be_left_out() {
         let accounts = [[(user(1), 100), (user(2), 100)].into(), [(user(1), 100)].into()];
         let contracts = [Contracts::default(), Contracts::default()];
         let [mut a, mut b] = genesis(&accounts, &contracts).unwrap();
         let pay = |seed, nonce, known| {
-            Transfer::sign_known(&key(seed), Asset::A, &user(3), 1, nonce, known)
+            Transfer::sign_known(&key(seed), Asset::A, &user(3), 1, 0, nonce, known)
         };
         let before = a.clone();
         assert!(!a.transfer(Asset::A, &pay(1, 0, true)), "never seen");

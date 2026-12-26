@@ -136,7 +136,7 @@ fn scenario(dir: &Path, processes: &mut Processes) -> Result<()> {
     let request = client.merge(&arbitrage, &FeeArgs::least("dave"))?;
     let locked = || client.account(Asset::A, "pool").is_ok_and(|a| a.locked);
     wait(LIMIT, locked).context("chain A did not join")?;
-    client.transfer(Asset::A, 7, "dave", "dave")?;
+    client.transfer(Asset::A, 7, None, "dave", "dave")?;
     wait(LIMIT, || client.account(Asset::A, "dave").is_ok_and(|a| a.nonce == 1))
         .context("a bystander was held up")?;
     say("chain A locked the merge's accounts, and other payments still go through");

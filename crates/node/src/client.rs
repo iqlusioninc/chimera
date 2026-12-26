@@ -143,12 +143,21 @@ impl Client {
         Ok(())
     }
 
-    /// Pays from one user to another.
-    pub fn transfer(&self, asset: Asset, amount: u64, from: &str, to: &str) -> Result<()> {
+    /// Pays from one user to another. Without a `fee`, pays the chain the least that is possible.
+    pub fn transfer(
+        &self,
+        asset: Asset,
+        amount: u64,
+        fee: Option<u64>,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        let least = self.network.markets.get(name(asset)).map_or(0, |m| m.min_fee);
+        let fee = fee.unwrap_or(least);
         let nonce = self.account(asset, from)?.nonce;
         let (key, to) = (self.key(from)?, self.public(to)?);
         let known = self.known([asset]).contains(&hex(&key.id().encode()));
-        let transfer = Transfer::sign_known(key, asset, &to, amount, nonce, known);
+        let transfer = Transfer::sign_known(key, asset, &to, amount, fee, nonce, known);
         self.post(asset, "/transfer", &transfer)
     }
 

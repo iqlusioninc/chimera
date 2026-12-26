@@ -94,17 +94,19 @@ impl<'a> World<'a> {
         let mut text = format!("S {n}");
         let states = ASSETS.map(|_| {
             let min_bid = r.random_range(0..=1);
-            write!(text, " {min_bid}").unwrap();
+            let min_fee = r.random_range(0..=1);
+            write!(text, " {min_bid} {min_fee}").unwrap();
             let mut balances = BTreeMap::new();
             for key in &keys {
                 // Some accounts are nearly full, so that payments to them overflow.
                 let large = r.random_ratio(1, 8);
-                let amount = r.random_range(0..40) + if large { u64::MAX - 39 } else { 0 };
+                let amount = r.random_range(0..80) + if large { u64::MAX - 79 } else { 0 };
                 write!(text, " {amount}").unwrap();
                 balances.insert(key.id(), amount);
             }
             let mut state = State::new(balances);
             state.min_bid = min_bid;
+            state.min_fee = min_fee;
             state
         });
         text.push_str(" =\n");
@@ -182,8 +184,10 @@ impl<'a> World<'a> {
         let nonce = state.nonce(&from) + u64::from(rare());
         let forged = rare();
         let amount = self.r.random_range(0..8);
+        let fee = self.r.random_range(0..3);
         let to = self.keys[y].id();
-        let mut transfer = Transfer::sign(&self.keys[x], asset, &to, amount, nonce);
+        let mut transfer =
+            Transfer::sign_known(&self.keys[x], asset, &to, amount, fee, nonce, false);
         if forged {
             transfer.witness.signature = self.keys[x].sign(b"other", b"message");
         }
@@ -251,7 +255,8 @@ impl<'a> World<'a> {
         let mut out = vec![block.chain as u64, block.lane_height, block.transfers.len() as u64];
         for t in &block.transfers {
             let (from, to) = (self.index(&t.from), self.index(&t.to));
-            out.extend([t.asset as u64, from, to, t.amount, t.nonce, u64::from(t.verify())]);
+            let signed = u64::from(t.verify());
+            out.extend([t.asset as u64, from, to, t.amount, t.fee, t.nonce, signed]);
         }
         out.push(u64::from(block.join.is_some()));
         out.extend(block.join.iter().flat_map(|j| self.show_join(j)));
@@ -293,14 +298,14 @@ impl<'a> World<'a> {
             batch.push(self.requests[self.r.random_range(0..self.requests.len())].clone());
         }
         let state = self.states[chain.index()].clone();
-        if self.r.random_ratio(3, 4) {
+        if self.r.random_ratio(9, 10) {
             let waiting = self.requests.iter().filter(|r| state.tries.contains_key(&r.id()));
             batch.extend(waiting.cloned());
         }
         // Chain A never learns of some requests, so that chain B gives up on them.
         batch.retain(|request| {
             let usable = !state.done(&request.id()) && request.verify();
-            (chain == Chain::B || request.nonce % 4 != 0) && (usable || self.r.random_ratio(1, 10))
+            (chain == Chain::B || request.nonce % 3 != 0) && (usable || self.r.random_ratio(1, 10))
         });
         batch.sort_by_key(Request::rank);
         if self.r.random_ratio(9, 10) {
@@ -332,7 +337,14 @@ impl<'a> World<'a> {
         let mut transfers = Vec::new();
         for _ in 0..self.r.random_range(0..3) {
             let transfer = self.random_transfer(asset, &next);
-            if next.transfer(asset, &transfer) || self.r.random_ratio(1, 10) {
+            let cheap = transfer.fee < next.min_fee;
+            let made = next.transfer(asset, &transfer);
+            if made || self.r.random_ratio(1, 10) {
+                match (made, cheap) {
+                    (true, _) if transfer.fee > 0 => self.saw("payment with a fee"),
+                    (false, true) => self.saw("payment below the minimum"),
+                    _ => {}
+                }
                 transfers.push(transfer);
             }
         }
@@ -502,7 +514,7 @@ fn trace() {
             *coverage.entry(what).or_default() += count;
         }
     }
-    let cases = coverage.len() == 12 && coverage.values().all(|n| *n >= 50);
+    let cases = coverage.len() == 14 && coverage.values().all(|n| *n >= 50);
     assert!(cases, "the traces miss cases: {coverage:?}");
     if let Some(dir) = std::env::var_os("CHIMERA_TRACE_DIR") {
         std::fs::write(std::path::Path::new(&dir).join("merges"), text).unwrap();

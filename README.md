@@ -88,7 +88,10 @@ Locking is not free. Each chain charges for the locks on its side, in its own as
 - A chain charges when it joins, before anyone knows whether the program will succeed. **It keeps the
   fee if the program fails or the merge is aborted.** So useless requests cost as much as useful ones,
   and a program whose payer has too little locks nothing.
-- Programs that need only one chain pay the same way. Plain payments are free.
+- Programs that need only one chain pay the same way.
+- Plain payments cost a fee that the payer signs, at least the chain's `min_fee`. When a block is full,
+  higher fees go first. Validators only queue payments that the payer can afford, at most 64 for each
+  account.
 
 The fees collect on each chain. Its treasurer, a user named when the network starts, can take them out
 with a program like `withdraw A 20 treasurer`. This never happens in a merged block, so it cannot hold up
@@ -352,7 +355,8 @@ after 0.3 s instead of 1.8 s.
 - Votes are individual ML-DSA signatures, with no aggregation. A certificate from 5 validators has
   17 KB, and one from 86, the quorum of the largest chain, 285 KB.
 - A chain keeps the key of everyone who ever sent it a transaction, 2 KB each. So a state can hold about
-  500,000 such users before it is too large to sync. Plain payments are free, so filling it is cheap.
+  500,000 such users before it is too large to sync. Every new key costs its
+  owner a fee, but a flat one, whatever it adds to the state.
 - If a user leaves out a key that only one chain knows, that chain charges for the program, but it never
   runs. The client avoids this.
 - A block has room for 1 MiB of transactions, about 150 programs with two signatures each. If more are
@@ -360,10 +364,11 @@ after 0.3 s instead of 1.8 s.
   paying. With 256 always waiting, 5 of about 5800 did.
 - Merged blocks run one at a time, and each chain's join locks its accounts until a merged block closes it.
   While a partner is down, that takes several rounds, and programs that arrive meanwhile wait.
-- Whoever pays can still hold a pool or a price for one merged block at a time. The minimum bid is fixed
-  when a network starts. It does not rise with demand, so it has to be set high enough.
+- Whoever pays can still hold a pool or a price for one merged block at a time. The minimum bid and
+  the minimum fee are fixed when a network starts. They do not rise with demand, so they have to be high
+  enough.
 - One key per chain can withdraw all its fees, and it cannot be replaced. Nothing pays validators
-  automatically. Plain payments are free.
+  automatically.
 - A program pays even if it fails because the partner is down or a faulty leader aborts.
 - The bid on chain A counts first on both chains, so a high bid on chain B alone does not help much.
 - Validators see a program before it runs and choose the order, so they can take a searcher's profit.

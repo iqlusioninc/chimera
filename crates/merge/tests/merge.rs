@@ -198,7 +198,7 @@ fn merges_can_leave_out_keys_that_both_chains_know() {
         // Chain A sees all keys, and chain B none.
         world.transfer(Transfer::sign(&u.pool, Asset::A, &u.maker.id(), 1, 0));
         assert!(world.wait(Chain::A, LIMIT, |s, _| s.nonce(&u.pool.id()) == 1).await);
-        world.transfer(Transfer::sign_known(&u.pool, Asset::A, &u.carol.id(), 1, 1, true));
+        world.transfer(Transfer::sign_known(&u.pool, Asset::A, &u.carol.id(), 1, 0, 1, true));
         assert!(world.wait(Chain::A, LIMIT, |s, _| s.nonce(&u.pool.id()) == 2).await);
         for user in [&u.maker, &u.carol] {
             world.transfer(Transfer::sign(user, Asset::A, &u.pool.id(), 1, 0));

@@ -71,6 +71,8 @@ pub struct Market {
     /// Least that a program has to bid for each balance, reserve or loan it uses, in the chain's
     /// own asset.
     pub min_bid: u64,
+    /// Least fee for a payment, in the chain's own asset.
+    pub min_fee: u64,
 }
 
 /// Contents of `network.json`. Must be the same for every validator.
@@ -145,6 +147,7 @@ impl Network {
                 oracle: market.oracle.as_deref().map(parse).transpose()?,
                 treasurer: market.treasurer.as_deref().map(parse).transpose()?,
                 min_bid: market.min_bid,
+                min_fee: market.min_fee,
             };
         }
         ensure!(genesis(&accounts, &contracts).is_some(), "too much of an asset");
@@ -239,7 +242,7 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
             _ => {}
         }
     }
-    let common = Market { treasurer, min_bid: 1, ..Market::default() };
+    let common = Market { treasurer, min_bid: 1, min_fee: 1, ..Market::default() };
     let lending = Market { cash: 100_000, price: 1_100_000, oracle, ..common.clone() };
     let pool = Market { reserves: [10_000_000, 8_440_000], ..common };
     let network = Network {
