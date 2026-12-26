@@ -29,7 +29,9 @@ structure Sound (G : Graph) (a : Acceptor) : Prop where
 theorem add_new {a a' : Acceptor} {m : Msg} (h : a.add G me m = some a')
     (hn : ∀ e ∈ a.node.dag, e.msg.id ≠ m.id) : ∃ info,
     evaluate G G.maxDepth a.node.dag m = some info ∧ a'.node.dag = a.node.dag ++ [⟨m, info⟩] ∧
-    a'.tips = insertTip m.id (a.tips.filter fun t => !info.history.contains t) := by
+    a'.tips = insertTip m.id (a.tips.filter fun t => !info.history.contains t) ∧
+    a'.last = (if m.signer == me && m.body.isNone then some (m.id, info.ballot, info.depth)
+      else a.last) := by
   have hk : a.node.dag.any (·.msg.id == m.id) = false := by simpa using hn
   simp only [Acceptor.add, hk, Bool.false_eq_true, ite_false] at h
   split at h
@@ -37,7 +39,7 @@ theorem add_new {a a' : Acceptor} {m : Msg} (h : a.add G me m = some a')
   rename_i info he
   simp only [Option.some.injEq] at h
   subst h
-  exact ⟨info, he, by simp [Node.insert, hk, he], rfl⟩
+  exact ⟨info, he, by simp [Node.insert, hk, he], rfl, rfl⟩
 
 theorem add_known {a : Acceptor} {m : Msg} (h : ∃ e ∈ a.node.dag, e.msg.id = m.id) :
     a.add G me m = some a := by
@@ -54,7 +56,7 @@ theorem Sound.add {a a' : Acceptor} {m : Msg} (s : Sound G a) (h : a.add G me m 
     Sound G a' := by
   rcases known_or_new a m with hk | hn
   · rw [add_known hk] at h; cases h; exact s
-  obtain ⟨info, he, hd, ht⟩ := add_new h hn
+  obtain ⟨info, he, hd, ht, _⟩ := add_new h hn
   have b := s.built.snoc hn he
   have i := b.inv
   refine ⟨hd ▸ b, ?_⟩
@@ -73,6 +75,37 @@ theorem Sound.add {a a' : Acceptor} {m : Msg} (s : Sound G a) (h : a.add G me m 
     exact ⟨_, new, mem_insertTip.mpr (.inl rfl), i.refl _ new⟩
 
 theorem sound_new : Sound G .new := ⟨.nil, by simp [Acceptor.new, Node.empty]⟩
+
+/-- A vote always covers the validator's last vote. -/
+theorem poll_covers {a : Acceptor} {round : Nat} {refs : List Nat} (s : Sound G a)
+    (h : a.poll G me round = some refs) {l : Entry} (hl : l ∈ a.node.dag) {b : Ballot}
+    {dp : Both Nat} (hla : a.last = some (l.msg.id, b, dp)) :
+    ∃ r ∈ a.node.dag, r.msg.id ∈ refs ∧ l.msg.id ∈ r.info.history := by
+  simp only [Acceptor.poll] at h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  split at h
+  · split at h
+    · cases h
+    · split at h
+      · cases h
+        obtain ⟨t, h1, h2, h3⟩ := s.covered l hl
+        exact ⟨t, h1, h2, h3⟩
+      · cases h
+  · split at h
+    · cases h
+    rename_i p hp
+    simp only [Option.map_eq_some_iff] at h
+    obtain ⟨_, _, rfl⟩ := h
+    have hpd := List.mem_of_find?_eq_some hp
+    simp only [Acceptor.firstRefs, hla]
+    split
+    · rename_i hc
+      exact ⟨p, hpd, by simp, by simpa using hc⟩
+    · refine ⟨l, hl, ?_, s.built.inv.refl l hl⟩
+      split <;> simp
 
 /-- Decisions are final. -/
 theorem add_decided {a a' : Acceptor} {m : Msg} (h : a.add G me m = some a') {c : Chain}

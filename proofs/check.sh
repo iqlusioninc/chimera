@@ -6,7 +6,7 @@ log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 lake build --wfail > "$log" 2>&1 || { cat "$log"; exit 1; }
 cat "$log"
-expected=$(cat HPaxos.lean Merge.lean Restart.lean | grep -c '^#print axioms')
+expected=$(cat HPaxos.lean Merge.lean Restart.lean Progress.lean | grep -c '^#print axioms')
 axiom="(propext|Classical\.choice|Quot\.sound)"
 standard="does not depend on any axioms$|depends on axioms: \[$axiom(, $axiom)*\]$"
 found=$(grep -cE "$standard" "$log" || true)

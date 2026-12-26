@@ -108,9 +108,10 @@ Any base consensus works if it produces finality certificates that the partner c
 `cargo test --workspace` covers:
 
 - **Consensus core:** randomized schedules with equivocating leaders and voters, dead validators and
-  a captured partner, plus a scripted attack that forges a partner quorum.
-- **Engine:** a dead partner that returns, 30% message loss, rolling restarts, an equivocating
-  leader, and simultaneous power loss that discards everything not yet durable.
+  a captured partner that keep interfering after the network is stable, plus scripted attacks that
+  forge a partner quorum or reveal hidden quorums at the worst moment.
+- **Engine:** a dead partner that returns, 30% message loss, rolling restarts, a
+  validator that ran ahead alone, an equivocating leader, and simultaneous power loss that discards everything not yet durable.
 - **Application:** forged joins, failing programs, aborts, overlapping requests, and power loss on
   every machine at twelve points around a merge.
 - **Processes:** the demo above, with real sockets, disks and `SIGKILL`.
@@ -121,7 +122,7 @@ test fail.
 ## Proofs
 
 [`proofs`](proofs) contains machine-checked Lean 4 proofs about models of the voting rules, of
-validator restarts and of merges:
+validator restarts, of leader rounds and of merges:
 
 - A chain within its own fault limit never decides two values, even if every validator that belongs
   only to the partner, and every tolerated shared one, is faulty.
@@ -129,6 +130,7 @@ validator restarts and of merges:
   same value.
 - A validator that runs this code never contradicts an earlier vote, however often it crashes, even
   if it loses everything not yet synced to disk. The two results above rely on this.
+- A chain within its limit keeps deciding once the network is stable, whatever its partner does.
 - A merge then has exactly the effect of running its program once over the real balances of both
   chains. If a step fails, neither chain changes.
 - A chain's asset is never created or destroyed by payments or merges, even if the partner lies.
@@ -140,9 +142,11 @@ CI also replays random runs of the Rust code through the models and fails on any
 ## Limitations
 
 - The proofs are about Lean models, not the Rust code itself. CI compares the two on random inputs,
-  which can miss differences. The engine's crash and replay steps are modeled but not compared.
+  which can miss differences. The engine's crash, replay and round steps are modeled but not compared.
   Storage is assumed to keep what it synced, and networking is not modeled.
-- Progress is not proven: nothing shows that a merge is eventually decided.
+- Progress is proven for the blocks that both chains decide together, not for a whole merge, and with
+  no bound on the time. It assumes that messages arrive with their history in bounded time, which a
+  faulty validator can violate by flooding the others. There is no rate limit yet.
 - Exactly two chains with fixed validator sets and one vote per validator.
 - Votes are individual Ed25519 signatures, with no aggregation.
 - Merged blocks run one at a time, and a request locks its accounts until it is settled. While a

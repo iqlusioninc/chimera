@@ -19,14 +19,22 @@ pub struct Acceptor<D> {
     dag: Dag<D>,
     /// Known messages that no other known message references.
     tips: BTreeSet<D>,
-    /// Ballot and depths of the last vote.
-    last: Option<(Ballot<D>, [u8; 2])>,
+    /// Id, ballot and depths of the last vote.
+    last: Option<(D, Ballot<D>, [u8; 2])>,
+    /// Leader round this validator is in.
+    round: u64,
 }
 
 impl<D: Copy + Ord + Hash + fmt::Debug> Acceptor<D> {
     /// Creates the state for validator `me`.
     pub fn new(me: usize, graph: Graph) -> Self {
-        Self { me, dag: Dag::new(graph), tips: BTreeSet::new(), last: None }
+        Self { me, dag: Dag::new(graph), tips: BTreeSet::new(), last: None, round: 0 }
+    }
+
+    /// Moves to a later round. Ballots of earlier rounds get no more votes, so whoever hears
+    /// everything sent until now knows every earlier vote of this validator.
+    pub fn enter(&mut self, round: u64) {
+        self.round = self.round.max(round);
     }
 
     /// Every message known.
@@ -60,7 +68,7 @@ impl<D: Copy + Ord + Hash + fmt::Debug> Acceptor<D> {
         let (id, signer, body) = (message.id, message.signer, message.body);
         let info = self.dag.insert(message)?;
         if signer == self.me && body == Body::Vote {
-            self.last = Some((info.ballot, info.depth));
+            self.last = Some((id, info.ballot, info.depth));
         }
         let dag = &self.dag;
         self.tips.retain(|t| !dag.precedes(t, &id));
@@ -70,17 +78,30 @@ impl<D: Copy + Ord + Hash + fmt::Debug> Acceptor<D> {
 
     /// Votes once on a new ballot, then only when a vote would prove more than the last one.
     /// This bounds honest traffic and can only withhold messages, so it cannot harm agreement.
+    ///
+    /// The first vote references only the proposal and this validator's last vote. Referencing
+    /// everything would let a faulty validator spoil the vote, by revealing an old quorum that the
+    /// leader had no way to know about. Later votes reference everything.
+    ///
     /// Call it directly after replaying a log, where drafts from replayed messages are stale.
     pub fn poll(&self) -> Option<Draft<D>> {
-        let refs = self.proposal_refs();
-        let info = self.dag.evaluate(self.me, Body::Vote, &refs).ok()?;
-        let progress = match self.last {
-            Some((ballot, depth)) if ballot == info.ballot => {
-                (0..2).any(|c| info.depth[c] > depth[c])
-            }
-            Some((ballot, _)) => info.ballot > ballot,
-            None => true,
-        };
-        progress.then_some(Draft { refs })
+        let ballot = self.dag.highest_ballot()?;
+        if ballot.round < self.round {
+            return None;
+        }
+        if let Some((_, voted, depth)) = self.last
+            && voted == ballot
+        {
+            let refs = self.proposal_refs();
+            let info = self.dag.evaluate(self.me, Body::Vote, &refs).ok()?;
+            return (0..2).any(|c| info.depth[c] > depth[c]).then_some(Draft { refs });
+        }
+        let is_proposal = |m: &&Message<D>| m.body == Body::Proposal(ballot);
+        let proposal = self.dag.messages().iter().find(is_proposal)?.id;
+        let mut refs = vec![proposal];
+        refs.extend(self.last.map(|(id, ..)| id).filter(|id| !self.dag.precedes(id, &proposal)));
+        refs.sort_unstable();
+        self.dag.evaluate(self.me, Body::Vote, &refs).ok()?;
+        Some(Draft { refs })
     }
 }

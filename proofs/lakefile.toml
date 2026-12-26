@@ -1,5 +1,5 @@
 name = "hpaxos"
-defaultTargets = ["HPaxos", "Merge", "Restart"]
+defaultTargets = ["HPaxos", "Merge", "Restart", "Progress"]
 
 [[lean_lib]]
 name = "HPaxos"
@@ -9,6 +9,9 @@ name = "Merge"
 
 [[lean_lib]]
 name = "Restart"
+
+[[lean_lib]]
+name = "Progress"
 
 [[lean_exe]]
 name = "conform"

@@ -177,10 +177,12 @@ impl Net {
             let stable = round > gst;
             if stable {
                 self.drain();
+                self.enter(round);
             }
             let target = Chain::ALL[self.rng.below(2)];
             self.propose((round as usize) % n, round, target);
-            let steps = if stable { 0 } else { self.rng.below(150) };
+            // Faulty validators keep interfering once the network is stable.
+            let steps = self.rng.below(150);
             for _ in 0..steps {
                 if self.rng.chance(15) {
                     self.attack();
@@ -194,6 +196,12 @@ impl Net {
             if stable {
                 self.drain();
             }
+        }
+    }
+
+    fn enter(&mut self, round: u64) {
+        for node in &mut self.nodes {
+            node.enter(round);
         }
     }
 
@@ -379,4 +387,51 @@ fn a_forged_partner_quorum_cannot_release_a_decided_value() {
         assert_eq!(dag.decision(Chain::A).unwrap().ballot.value, 1, "validator {i}");
         assert!(!graph.connected(Chain::A, Chain::B, &dag.known_caught()));
     }
+}
+
+/// A faulty leader gets two validators to vote for many ballots, and completes each quorum in
+/// secret. Then it reveals one to a single voter just before each honest proposal arrives.
+#[test]
+fn hidden_quorums_cannot_stall_a_chain() {
+    let graph = Graph::new(0..4, 0..4).unwrap();
+    let kinds = vec![Kind::Honest, Kind::Honest, Kind::Honest, Kind::Byzantine];
+    let mut net = Net::new(&graph, kinds, 0);
+    let deliver = |net: &mut Net, i: usize, m: &Message<D>| {
+        let k = net.inbox[i].iter().position(|x| x == m).unwrap();
+        net.deliver(i, k);
+    };
+    let mut hidden = vec![];
+    for value in 1..=20 {
+        let p = message(3, Body::Proposal(Ballot { round: 0, value }), vec![]);
+        net.send(p.clone(), Some(&[1, 2]));
+        let mut refs = vec![];
+        for i in [1, 2] {
+            deliver(&mut net, i, &p);
+            refs.push(net.all.messages().last().unwrap().id);
+        }
+        let first = message(3, Body::Vote, vec![p.id]);
+        refs.push(first.id);
+        net.send(first, Some(&[]));
+        hidden.push(message(3, Body::Vote, refs));
+    }
+    // The next leader has not received those votes yet, and proposes something else.
+    for (round, secret) in (1..).zip(hidden) {
+        net.enter(round);
+        let leader = round as usize % 3;
+        let voter = (leader + 1) % 3;
+        net.propose(leader, round, Chain::A);
+        let p = net.all.messages().last().unwrap().clone();
+        net.send(secret.clone(), Some(&[voter]));
+        deliver(&mut net, voter, &secret);
+        for i in 0..3 {
+            deliver(&mut net, i, &p);
+        }
+        net.drain();
+        if net.decisions(Chain::A, &graph).iter().all(Option::is_some) {
+            // Votes from round 0 reach the first leader too late, so it may take a second one.
+            assert!(round <= 2, "stalled for {round} rounds");
+            return;
+        }
+    }
+    panic!("no decision");
 }
