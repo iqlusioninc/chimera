@@ -202,6 +202,7 @@ structure Transfer (n : Nat) where
   src : Fin n
   dst : Fin n
   amount : Nat
+  fee : Nat
   nonce : Nat
   signed : Bool
 
@@ -225,10 +226,11 @@ structure State (n : Nat) where
   nonce : Fin n → Nat
   fees : Nat
   minBid : Nat
+  minFee : Nat
 
 /-- `State::new`. -/
-def State.new (balance : Fin n → Nat) (minBid : Nat) : State n :=
-  ⟨balance, none, 0, 0, 0, fun _ => 0, [], [], fun _ => 0, 0, minBid⟩
+def State.new (balance : Fin n → Nat) (minBid minFee : Nat) : State n :=
+  ⟨balance, none, 0, 0, 0, fun _ => 0, [], [], fun _ => 0, 0, minBid, minFee⟩
 
 def update {α : Type} (f : Fin n → α) (a : Fin n) (x : α) : Fin n → α :=
   fun i => if i = a then x else f i
@@ -241,15 +243,15 @@ def State.locks (c : Chain) (s : State n) (a : Fin n) : Bool :=
 
 /-- `State::transfer`. -/
 def State.transfer (c : Chain) (s : State n) (t : Transfer n) : Option (State n) :=
+  let paid := update s.balance t.src (s.balance t.src - (t.amount + t.fee))
   if t.asset != c || t.nonce != s.nonce t.src || s.locks c t.src || s.locks c t.dst
-      || decide (s.balance t.src < t.amount) || !t.signed then none
-  else if maxU64 < s.balance t.dst + t.amount then none
-  else
-    let s' := { s with nonce := update s.nonce t.src (s.nonce t.src + 1) }
-    if t.src = t.dst then some s'
-    else some { s' with
-      balance := update (update s.balance t.src (s.balance t.src - t.amount)) t.dst
-        (s.balance t.dst + t.amount) }
+      || decide (t.fee < s.minFee) || decide (s.balance t.src < t.amount + t.fee) || !t.signed
+  then none
+  else if maxU64 < paid t.dst + t.amount || maxU64 < s.fees + t.fee then none
+  else some { s with
+    nonce := update s.nonce t.src (s.nonce t.src + 1)
+    balance := update paid t.dst (paid t.dst + t.amount)
+    fees := s.fees + t.fee }
 
 /-- `State::pay`. -/
 def State.pay (c : Chain) (s : State n) (r : Request n) : Option (State n) :=

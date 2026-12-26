@@ -43,8 +43,10 @@ use commonware_storage::journal::{
 use commonware_utils::channel::oneshot;
 use futures::{StreamExt as _, pin_mut};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque},
     num::{NonZeroU64, NonZeroUsize},
+    ops::Bound,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -63,6 +65,8 @@ const FETCH_BLOCKS: usize = 64;
 const EARLY_BLOCKS: usize = 256;
 /// Payments, and requests, that can wait for a block.
 const MAX_POOL: usize = 4096;
+/// Most waiting payments of one account.
+const MAX_QUEUE: usize = 64;
 /// How often to ask again for missing blocks, and to look for lane progress.
 const RETRY: Duration = Duration::from_millis(200);
 /// How often to send waiting transactions again, since peers may have been offline.
@@ -587,12 +591,28 @@ impl Ledger {
                 size += if fits { bytes } else { 0 };
                 fits
             };
-            let transfers: Vec<_> = transfers
-                .values()
-                .filter(|t| fits(t.encode_size()) && state.transfer(asset, t))
-                .take(MAX_ITEMS)
-                .cloned()
-                .collect();
+            // The best fee first, but each payer's payments in order.
+            let mut heads = BinaryHeap::new();
+            let mut last = None;
+            for (key, t) in transfers {
+                if last.replace(key.0) != Some(key.0) {
+                    heads.push((t.fee, Reverse(*key)));
+                }
+            }
+            let mut chosen = Vec::new();
+            while chosen.len() < MAX_ITEMS
+                && let Some((_, Reverse(key))) = heads.pop()
+            {
+                let t = &transfers[&key];
+                if state.expects(asset, t) && fits(t.encode_size()) && state.transfer(asset, t) {
+                    chosen.push(t.clone());
+                }
+                let next = transfers.range((Bound::Excluded(key), Bound::Unbounded)).next();
+                if let Some((after, t)) = next.filter(|(after, _)| after.0 == key.0) {
+                    heads.push((t.fee, Reverse(*after)));
+                }
+            }
+            let transfers = chosen;
             // Between two joins, programs for this chain alone go first. So no merge can keep an
             // oracle from changing its price for long.
             let mut calls = Vec::new();
@@ -722,7 +742,8 @@ impl Ledger {
         }
         self.states.retain(|digest, s| *digest == tip || s.height > state.height);
         self.claims.retain(|seq, _| *seq > state.closed[self.chain.index()]);
-        self.transfers.retain(|(from, nonce, _), _| *nonce >= state.nonce(from));
+        self.transfers
+            .retain(|(from, nonce, _), t| *nonce >= state.nonce(from) && state.affords(t));
         self.requests.retain(|_, request| pending(&state, self.asset, request));
         Ok(Some(state))
     }
@@ -780,7 +801,8 @@ impl Ledger {
         }
         self.executed = digest;
         self.requests.retain(|_, request| pending(&state, self.asset, request));
-        self.transfers.retain(|(from, nonce, _), _| *nonce >= state.nonce(from));
+        self.transfers
+            .retain(|(from, nonce, _), t| *nonce >= state.nonce(from) && state.affords(t));
         self.proofs.clear();
         self.keep(state.height, snapshot.clone());
         self.save(digest, &state, snapshot);
@@ -792,15 +814,34 @@ impl Ledger {
         let id = Sha256::hash(&[transfer.encode().as_ref()]);
         let key = (transfer.from, transfer.nonce, id);
         let Some(state) = self.states.get(&self.executed) else { return false };
-        let new = transfer.nonce >= state.nonce(&key.0)
-            && transfer.asset == self.asset
-            && !self.transfers.contains_key(&key)
-            && self.transfers.len() < MAX_POOL
-            && transfer.verify_with(state.keys());
-        if new {
-            self.transfers.insert(key, transfer);
+        // Payments wait for free, so only those that can pay may.
+        let payer = |nonce, end: u8| (transfer.from, nonce, Digest::from([end; 32]));
+        let queue = self.transfers.range(payer(0, 0)..=payer(u64::MAX, u8::MAX));
+        if transfer.asset != self.asset
+            || transfer.nonce < state.nonce(&transfer.from)
+            || !state.affords(&transfer)
+            || self.transfers.contains_key(&key)
+            || queue.count() >= MAX_QUEUE
+        {
+            return false;
         }
-        new
+        // The lowest fee makes room for a higher one.
+        let mut worst = None;
+        if self.transfers.len() >= MAX_POOL {
+            let lowest = self.transfers.iter().min_by_key(|(_, t)| t.fee).expect("not empty");
+            if transfer.fee <= lowest.1.fee {
+                return false;
+            }
+            worst = Some(*lowest.0);
+        }
+        if !transfer.verify_with(state.keys()) {
+            return false;
+        }
+        if let Some(worst) = worst {
+            self.transfers.remove(&worst);
+        }
+        self.transfers.insert(key, transfer);
+        true
     }
 
     fn add_request(&mut self, request: Request) -> bool {
@@ -1359,6 +1400,68 @@ mod tests {
         assert_eq!(ledger.requests.len(), MAX_POOL);
         assert!(!ledger.requests.contains_key(&worst) && ledger.requests.contains_key(&best));
         assert_eq!(ledger.ranked()[0].id(), better.id());
+    }
+
+    #[test]
+    fn payments_wait_only_if_they_can_pay() {
+        let mut ledger = self::ledger();
+        let state = ledger.states.get_mut(&genesis(Chain::A)).unwrap();
+        state.min_fee = 1;
+        let [rich, poor] = [50, 60].map(PrivateKey::from_seed);
+        for (seed, amount) in [(50, 1000), (51, 1000)] {
+            state.balances.insert(Slot::Native(PrivateKey::from_seed(seed).id()), amount);
+        }
+        let to = poor.id();
+        let pay = |key: &PrivateKey, amount, fee, nonce| {
+            Transfer::sign_known(key, Asset::A, &to, amount, fee, nonce, false)
+        };
+        assert!(!ledger.add_transfer(pay(&poor, 0, 1, 0)), "has nothing");
+        assert!(!ledger.add_transfer(pay(&rich, 1, 0, 0)), "below the minimum");
+        assert!(!ledger.add_transfer(pay(&rich, 1000, 1, 0)), "not enough for the fee");
+        assert!(!ledger.add_transfer(pay(&rich, u64::MAX, 1, 0)), "overflows");
+        assert!(ledger.add_transfer(pay(&rich, 999, 1, 0)), "just enough");
+        for nonce in 1..MAX_QUEUE as u64 {
+            assert!(ledger.add_transfer(pay(&rich, 1, 1, nonce)));
+        }
+        assert!(!ledger.add_transfer(pay(&rich, 1, 1, MAX_QUEUE as u64)), "too many");
+        assert!(ledger.add_transfer(pay(&PrivateKey::from_seed(51), 1, 1, 0)), "others may");
+        // The first payment took everything, so nothing else can pay any more.
+        extend(&mut ledger, 1);
+        assert!(!ledger.transfers.keys().any(|(from, ..)| *from == rich.id()));
+
+        // When the pool is full, the lowest fee gives way. Nothing checks these signatures again.
+        let model = pay(&PrivateKey::from_seed(51), 1, 2, 5);
+        for i in 0..MAX_POOL as u64 {
+            let key = (rich.id(), 1000 + i, Sha256::hash(&[&i.to_be_bytes()]));
+            let fee = if i == 7 { 1 } else { 2 };
+            ledger.transfers.insert(key, Transfer { fee, ..model.clone() });
+        }
+        assert!(!ledger.add_transfer(pay(&PrivateKey::from_seed(51), 1, 1, 1)));
+        assert!(ledger.add_transfer(pay(&PrivateKey::from_seed(51), 1, 3, 1)));
+        assert_eq!(ledger.transfers.len(), MAX_POOL);
+        assert!(ledger.transfers.values().all(|t| t.fee > 1));
+    }
+
+    #[test]
+    fn higher_fees_go_first() {
+        let mut ledger = self::ledger();
+        let state = ledger.states.get_mut(&genesis(Chain::A)).unwrap();
+        let keys = [70, 71, 72].map(PrivateKey::from_seed);
+        for key in &keys {
+            state.balances.insert(Slot::Native(key.id()), 1000);
+        }
+        let to = keys[0].id();
+        // The payer, the fee and the nonce. A payer's own payments stay in order.
+        for (i, fee, nonce) in [(0, 1, 0), (0, 9, 1), (1, 5, 0), (1, 2, 1), (2, 3, 0), (2, 8, 2)] {
+            let key = &keys[i];
+            let t = Transfer::sign_known(key, Asset::A, &to, 1, fee, nonce, false);
+            assert!(ledger.add_transfer(t));
+        }
+        extend(&mut ledger, 1);
+        let fees = ledger.blocks[&ledger.finalized].transfers.iter().map(|t| t.fee);
+        // The last one waits for a payment that nobody sent.
+        assert_eq!(fees.collect::<Vec<_>>(), [5, 3, 2, 1, 9]);
+        assert_eq!(ledger.transfers.len(), 1);
     }
 
     /// Programs for one chain pay as well, and run before a join in the same block locks what they

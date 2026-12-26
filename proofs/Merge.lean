@@ -8,6 +8,7 @@ import Merge.Examples
 #print axioms Merge.locks_are_live
 #print axioms Merge.can_abort_alone
 #print axioms Merge.locks_are_paid
+#print axioms Merge.payments_are_paid
 #print axioms Merge.never_again
 #print axioms Merge.lagging_agrees
 #print axioms Merge.lanes_agree

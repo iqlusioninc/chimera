@@ -42,6 +42,8 @@ pub struct State {
     pub(crate) treasurer: Option<UserId>,
     /// Least bid for each slot. Never changes.
     pub(crate) min_bid: u64,
+    /// Least fee for a payment. Never changes.
+    pub(crate) min_fee: u64,
 }
 
 /// Why a program cannot run now.
@@ -72,6 +74,7 @@ impl Default for State {
             oracle: None,
             treasurer: None,
             min_bid: 0,
+            min_fee: 0,
         }
     }
 }
@@ -92,6 +95,7 @@ impl Write for State {
         self.oracle.write(buf);
         self.treasurer.write(buf);
         self.min_bid.write(buf);
+        self.min_fee.write(buf);
     }
 }
 
@@ -111,6 +115,7 @@ impl EncodeSize for State {
             + self.oracle.encode_size()
             + self.treasurer.encode_size()
             + self.min_bid.encode_size()
+            + self.min_fee.encode_size()
     }
 }
 
@@ -133,6 +138,7 @@ impl Read for State {
             oracle: Option::read(buf)?,
             treasurer: Option::read(buf)?,
             min_bid: u64::read(buf)?,
+            min_fee: u64::read(buf)?,
         })
     }
 }
@@ -183,24 +189,36 @@ impl State {
         self.nonces.get(account).copied().unwrap_or(0)
     }
 
+    /// Whether the payment offers enough, and the payer has enough for it now.
+    pub(crate) fn affords(&self, t: &Transfer) -> bool {
+        let cost = t.amount.checked_add(t.fee);
+        t.fee >= self.min_fee && cost.is_some_and(|cost| cost <= self.balance(&t.from))
+    }
+
+    /// Whether a payment can be next, except for its signature and what the payee has.
+    pub(crate) fn expects(&self, asset: Asset, t: &Transfer) -> bool {
+        let locked = [&t.from, &t.to].iter().any(|user| self.locks.contains(&Slot::Native(**user)));
+        t.asset == asset && t.nonce == self.nonce(&t.from) && !locked && self.affords(t)
+    }
+
     /// Applies a payment, or changes nothing if it is invalid.
     pub fn transfer(&mut self, asset: Asset, t: &Transfer) -> bool {
-        let nonce = self.nonce(&t.from);
-        let (from, to) = (self.balance(&t.from), self.balance(&t.to));
-        let [payer, payee] = [&t.from, &t.to].map(|user| Slot::Native(*user));
-        let locked = self.locks.contains(&payer) || self.locks.contains(&payee);
-        if t.asset != asset || t.nonce != nonce || locked || from < t.amount {
+        if !self.expects(asset, t) {
             return false;
         }
+        let left = self.balance(&t.from) - t.amount - t.fee;
+        let has = if t.from == t.to { left } else { self.balance(&t.to) };
+        let fees = self.get(&Slot::Fees).checked_add(t.fee);
+        let (Some(to), Some(fees)) = (has.checked_add(t.amount), fees) else { return false };
         if !t.verify_with(&self.keys) {
             return false;
         }
-        let Some(to) = to.checked_add(t.amount) else { return false };
-        self.nonces.insert(t.from, nonce + 1);
+        self.nonces.insert(t.from, t.nonce + 1);
         self.keys.learn_payer(t);
-        if t.from != t.to {
-            self.balances.insert(payer, from - t.amount);
-            self.balances.insert(payee, to);
+        self.balances.insert(Slot::Native(t.from), left);
+        self.balances.insert(Slot::Native(t.to), to);
+        if t.fee > 0 {
+            self.balances.insert(Slot::Fees, fees);
         }
         true
     }

@@ -44,11 +44,12 @@ async fn world(context: &Context) -> World {
         oracle: Some(oracle().id()),
         treasurer: Some(trader(0).id()),
         min_bid: 1,
+        min_fee: 1,
         ..Contracts::default()
     };
     let treasurer = Some(trader(0).id());
     let reserves = [10_000_000, 8_440_000];
-    let pool = Contracts { reserves, treasurer, min_bid: 1, ..Contracts::default() };
+    let pool = Contracts { reserves, treasurer, min_bid: 1, min_fee: 1, ..Contracts::default() };
     let purse = |key: PrivateKey, amount| (key.id(), amount);
     let traders = || (0..TRADERS).map(|i| purse(trader(i), 1000));
     let mut accounts = [(); 2].map(|()| traders().collect::<BTreeMap<_, _>>());
