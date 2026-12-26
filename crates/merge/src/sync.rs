@@ -80,8 +80,8 @@ impl Manifest {
 
 /// A state with its proof, ready to be sent to others.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Snapshot {
-    pub manifest: Manifest,
+pub struct Snapshot {
+    pub(crate) manifest: Manifest,
     state: Bytes,
 }
 
@@ -127,7 +127,7 @@ impl Snapshot {
         matches.then_some(state)
     }
 
-    pub fn chunk(&self, index: u64) -> Option<Bytes> {
+    pub(crate) fn chunk(&self, index: u64) -> Option<Bytes> {
         split(&self.state).nth(usize::try_from(index).ok()?)
     }
 }

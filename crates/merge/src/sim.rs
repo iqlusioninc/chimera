@@ -15,7 +15,8 @@ use commonware_p2p::{
     simulated::{self, Link, Network, Oracle},
 };
 use commonware_runtime::{
-    Clock as _, Quota, Supervisor as _, buffer::paged::CacheRef, deterministic::Context,
+    Clock as _, Quota, Storage as _, Supervisor as _, buffer::paged::CacheRef,
+    deterministic::Context,
 };
 use commonware_utils::{NZU16, NZU32, NZUsize, TryCollect as _, ordered::Set, probability};
 use std::{
@@ -87,6 +88,11 @@ impl World {
         }
     }
 
+    /// Sets how long validators that start from now on wait for the partner's join.
+    pub fn set_patience(&mut self, patience: Duration) {
+        self.setup.patience = patience;
+    }
+
     async fn channel(&self, i: usize, channel: u64) -> (Sender, Receiver) {
         // Simplex reserves a queue for this many messages from every peer, so keep it small.
         let quota = Quota::per_second(NZU32!(1_000));
@@ -135,6 +141,14 @@ impl World {
             handle.abort();
             let _ = handle.await;
         }
+    }
+
+    /// How many files the log called `name` of validator `i` has, and whether the first one of
+    /// all is still there.
+    pub async fn files(&self, i: usize, name: &str) -> (usize, bool) {
+        let partition = format!("validator-{i}-{name}_data");
+        let files = self.context.scan(&partition).await.expect("the log exists");
+        (files.len(), files.iter().any(|file| file.iter().all(|byte| *byte == 0)))
     }
 
     /// Submits a payment through one validator of its chain.

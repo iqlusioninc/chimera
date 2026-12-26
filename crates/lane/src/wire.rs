@@ -94,13 +94,13 @@ fn unsigned(key: &Key, signer: u32, content: &Content, refs: &Vec<Digest>) -> Ve
 pub enum Record {
     /// A message that the node took in or signed.
     Message(Signed),
-    /// The node continued a chain from proven application state, without the blocks below.
+    /// The node continues a chain from here after a restart, without the blocks below.
     Skip {
         /// The chain.
         chain: Chain,
         /// The next instance it has to decide.
         next: Key,
-        /// What the application restored.
+        /// What the application restores.
         state: Bytes,
     },
 }

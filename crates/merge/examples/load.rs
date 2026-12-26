@@ -142,7 +142,7 @@ fn costs() {
             max_timeout: Duration::from_secs(5),
             retention: 100,
         };
-        Node::new(config, Merger::new(host(), verifiers, genesis), vec![], start)
+        Node::new(config, Merger::new(host(), verifiers, genesis), 0, vec![], start)
     };
     // Every packet comes at a later time, so that no limit applies.
     let time = |name: &str, node: &mut Node<Merger>, packets: Vec<Bytes>| {
@@ -201,17 +201,20 @@ fn costs() {
     part("verify a request with 64 signatures", &|| assert!(wide.verify()));
     time("submission: known, from a full block", &mut full, small.iter().map(of_block).collect());
 
-    // What every validator does with the state at a checkpoint, and a syncing one once.
-    for users in [10_000, 100_000, 500_000] {
-        let accounts = (0..2 * users as u64).map(|i| (Sha256::hash(&[&i.to_be_bytes()]), i));
-        let map: BTreeMap<Digest, u64> = accounts.collect();
+    // What every validator does with the state at a checkpoint, and after a restart or a sync.
+    for users in [20_000, 200_000, 1_000_000] {
+        let accounts = (0..users).map(|i| (PrivateKey::from_seed(i).public_key(), i));
+        let state = State::new(accounts.collect());
         let begin = Instant::now();
-        let bytes = map.encode();
+        let bytes = state.encode();
         for chunk in bytes.chunks(1 << 17) {
             std::hint::black_box(Sha256::hash(&[chunk]));
         }
         let (time, size) = (begin.elapsed().as_secs_f64() * 1e3, bytes.len() as f64 / 1e6);
-        println!("commit to {} accounts: {time:.1} ms, {size:.1} MB", 2 * users);
+        let begin = Instant::now();
+        assert!(State::decode(bytes).is_ok_and(|other| other == state));
+        let load = begin.elapsed().as_secs_f64() * 1e3;
+        println!("{users} accounts: commit {time:.1} ms, load {load:.1} ms, {size:.1} MB");
     }
 
     let key = Key { height: 1, parent: genesis };

@@ -368,3 +368,101 @@ fn crash_during_sync(seed: u64) {
         assert_supply(&world);
     });
 }
+
+/// The logs do not grow with the chains, and restarts only need what is left of them.
+#[test]
+fn logs_stay_short() {
+    run(7, |context| async move {
+        let mut world = world(&context).await;
+        busy(&context, &world, 0..2).await;
+        for _ in 0..2 {
+            assert!(world.wait(Chain::A, LIMIT, |s, _| s.height > 10).await);
+            let start = world.views(Chain::A)[0].0.height;
+            assert!(world.wait(Chain::A, 2 * LIMIT, |s, _| s.height > start + 150).await);
+            for (i, log) in [(0, "chain_a-blocks"), (3, "chain_a-blocks"), (3, "chain_b-blocks")] {
+                let (files, first) = world.files(i, log).await;
+                assert!(files <= 4 && !first, "validator {i} {log}: {files} files");
+            }
+            // Everyone at once, so that nothing can come from peers that remember more.
+            for i in 0..8 {
+                world.stop(i).await;
+            }
+            for i in 0..8 {
+                world.start(i).await;
+            }
+            world.request(&arbitrage(110, start)); // Any number not used before.
+            for chain in Chain::ALL {
+                let above = |s: &State, h: &History| {
+                    s.height > start + 150 && s.locks.is_empty() && h.height == s.lane_height
+                };
+                assert!(world.wait(chain, LIMIT, above).await, "{chain:?}");
+                assert!(world.synced(3, chain) == 0, "that was no state sync");
+            }
+        }
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, settled(4)).await, "{chain:?}");
+        }
+        assert_supply(&world);
+    });
+}
+
+/// Power loss on every machine at many points while they save states and remove old blocks.
+#[test]
+fn pruning_survives_power_loss() {
+    std::thread::scope(|scope| {
+        for first in 0..4 {
+            scope.spawn(move || (first..24).step_by(4).for_each(power_loss_while_pruning));
+        }
+    });
+}
+
+fn power_loss_while_pruning(seed: u64) {
+    let (before, checkpoint) =
+        deterministic::Runner::seeded(seed).start_and_recover(|context| async move {
+            let world = world(&context).await;
+            world.request(&arbitrage(110, 0));
+            // One checkpoint after the other makes a file obsolete from here on.
+            assert!(world.wait(Chain::A, LIMIT, |s, _| s.height >= 62).await);
+            context.sleep(Duration::from_millis(170 * seed)).await;
+            Chain::ALL.map(|chain| world.views(chain))
+        });
+    deterministic::Runner::from(checkpoint).start(|context| async move {
+        let world = world(&context).await;
+        world.request(&arbitrage(110, 1));
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, settled(2)).await, "seed {seed} {chain:?}");
+            let old = before[chain.index()].iter();
+            let top = old.map(|(state, _)| state.height).max().unwrap();
+            assert!(world.wait(chain, LIMIT, |s, _| s.height > top).await, "seed {seed}");
+        }
+        assert_supply(&world);
+    });
+}
+
+/// The blocks that prove a join may be gone before its merge is settled.
+#[test]
+fn a_waiting_merge_survives_pruning_and_a_restart() {
+    run(8, |context| async move {
+        let mut world = world(&context).await;
+        world.set_patience(Duration::from_secs(60));
+        for i in 0..8 {
+            world.stop(i).await;
+        }
+        for i in 0..5 {
+            world.start(i).await;
+        }
+        world.request(&arbitrage(110, 0));
+        assert!(world.wait(Chain::A, LIMIT, |s, _| !s.locks.is_empty()).await);
+        let joined = world.views(Chain::A)[0].0.height;
+        assert!(world.wait(Chain::A, LIMIT, |s, _| s.height > joined + 120).await);
+        assert!(world.views(Chain::A).iter().all(|(s, _)| !s.locks.is_empty()), "still waiting");
+        for i in 0..5 {
+            assert!(!world.files(i, "chain_a-blocks").await.1, "already pruned");
+            world.stop(i).await;
+        }
+        for i in 0..5 {
+            world.start(i).await;
+        }
+        assert!(world.wait(Chain::A, LIMIT, settled(1)).await, "locked forever");
+    });
+}

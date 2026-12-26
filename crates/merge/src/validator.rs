@@ -22,7 +22,11 @@ use commonware_utils::{
     ordered::{BiMap, Set},
 };
 use rand::CryptoRng;
-use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU64, NonZeroUsize},
+    time::Duration,
+};
 
 /// Network channels every validator must register, numbered from zero.
 pub const CHANNELS: u64 = 9;
@@ -82,6 +86,12 @@ impl Setup {
         }
         hasher.update(&self.checkpoint.to_be_bytes());
         hasher.finalize().1
+    }
+
+    /// Entries per file of the logs. A chain adds about two per block, so that every other
+    /// checkpoint makes a file obsolete.
+    fn section(&self) -> NonZeroU64 {
+        NonZeroU64::new(self.checkpoint.saturating_mul(4)).expect("checkpoints are above zero")
     }
 
     fn namespace(&self, name: &[u8]) -> Vec<u8> {
@@ -158,6 +168,7 @@ impl Validator {
             },
             max_payload: MAX_PAYLOAD,
             partition: format!("{name}-lane"),
+            section: setup.section(),
             page_cache: page_cache.clone(),
             mailbox_size: MAILBOX,
         };
@@ -181,6 +192,7 @@ impl Validator {
                 block_time: setup.block_time,
                 checkpoint: setup.checkpoint,
                 partition: format!("{name}-{label}-blocks"),
+                section: setup.section(),
                 page_cache: page_cache.clone(),
                 mailbox_size: MAILBOX,
             };

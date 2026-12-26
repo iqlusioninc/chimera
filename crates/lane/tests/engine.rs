@@ -12,11 +12,11 @@ use commonware_p2p::{
     simulated::{self, Link, Network, Oracle},
 };
 use commonware_runtime::{
-    Clock as _, Handle, Quota, Runner as _, Spawner as _, Supervisor as _,
+    Clock as _, Handle, Quota, Runner as _, Spawner as _, Storage as _, Supervisor as _,
     buffer::paged::CacheRef,
     deterministic::{self, Context},
 };
-use commonware_utils::{NZU16, NZU32, NZUsize, probability};
+use commonware_utils::{NZU16, NZU32, NZU64, NZUsize, probability};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -61,7 +61,13 @@ impl Application for Log {
         }
         self.blocks.lock().unwrap().push(block);
     }
-    fn restore(&mut self, _: Chain, _: &Key, _: Bytes) {}
+    /// The state is all items so far.
+    fn restore(&mut self, chain: Chain, _: &Key, state: Bytes) {
+        for item in state.chunks(8) {
+            self.pool.remove(item);
+            self.done[chain.index()].insert(Bytes::copy_from_slice(item));
+        }
+    }
 }
 
 struct Validator {
@@ -151,6 +157,7 @@ impl Cluster {
             lane: self.config(i),
             max_payload: MAX_PAYLOAD,
             partition: format!("lane-{i}"),
+            section: NZU64!(8),
             page_cache: CacheRef::new(NZU16!(4096), NZUsize!(64)),
             mailbox_size: NZUsize!(64),
         };
@@ -217,12 +224,17 @@ impl Cluster {
 
     /// Every pair of decisions at one height matches, across nodes and chains.
     fn assert_atomic(&self) {
+        self.assert_agreement();
+        let bound = |node: &Validator, chain| node.chain(chain).iter().all(|b| b.partner_bound);
+        assert!(self.nodes.iter().flatten().all(|n| Chain::ALL.iter().all(|c| bound(n, *c))));
+    }
+
+    fn assert_agreement(&self) {
         let mut agreed: Vec<Decided> = Vec::new();
         for node in self.nodes.iter().flatten() {
             for chain in Chain::ALL {
                 for (i, block) in node.chain(chain).iter().enumerate() {
                     assert_eq!(block.key.height, i as u64 + 1, "heights are consecutive");
-                    assert!(block.partner_bound);
                     match agreed.get(i) {
                         Some(first) => assert_eq!(first.digest, block.digest, "height {}", i + 1),
                         None => agreed.push(block.clone()),
@@ -281,6 +293,74 @@ fn one_chain_survives_and_the_other_catches_up() {
         cluster.wait(Chain::B, 12).await;
         cluster.wait(Chain::A, 12).await;
         cluster.assert_atomic();
+    });
+}
+
+/// A validator only removes blocks that both of its chains are done with. So a chain that was down
+/// finds them with its own validators, even if everyone removed all they could and restarted.
+#[test]
+fn a_chain_that_was_down_still_finds_old_blocks() {
+    for seed in 0..8 {
+        pruned_while_the_partner_was_down(seed);
+    }
+}
+
+fn pruned_while_the_partner_was_down(seed: u64) {
+    run(seed, |context| async move {
+        let mut cluster = Cluster::new(&context, 10).await;
+        cluster.retention = 2;
+        for i in 0..5 {
+            cluster.start(i).await;
+        }
+        for item in 0..24 {
+            cluster.submit(item as usize % 5, item);
+            context.sleep(Duration::from_millis(200)).await;
+        }
+        cluster.wait(Chain::A, 24).await;
+        let files = async |i: usize| context.scan(&format!("lane-{i}_data")).await.unwrap().len();
+        let forget = |cluster: &Cluster, i: usize, chain, blocks: &[Decided]| {
+            let top = blocks.last().unwrap();
+            let next = Key { height: top.key.height + 1, parent: top.digest };
+            let items: Vec<u8> = blocks.iter().flat_map(|b| b.payload.to_vec()).collect();
+            let _ = cluster.node(i).mailbox.skip(chain, next, items.into());
+        };
+        let blocks = cluster.node(0).chain(Chain::A);
+        let (alone, shared) = (files(0).await, files(1).await);
+        assert!(blocks.len() > 8 && alone > 8, "{} blocks, {alone} files", blocks.len());
+        for i in 0..5 {
+            forget(&cluster, i, Chain::A, &blocks);
+        }
+        context.sleep(Duration::from_secs(1)).await;
+        assert!(files(0).await <= alone / 2, "only in chain A");
+        assert!(files(1).await >= shared, "chain B may need them");
+        // These votes for later blocks come before anything that chain B decides.
+        for item in 24..28 {
+            cluster.submit(item as usize % 5, item);
+        }
+        cluster.wait(Chain::A, 28).await;
+        let blocks = cluster.node(0).chain(Chain::A);
+        for i in 0..5 {
+            cluster.stop(i).await;
+        }
+        for i in 0..8 {
+            cluster.start(i).await;
+        }
+        cluster.wait(Chain::B, 28).await;
+        for item in 28..32 {
+            cluster.submit(item as usize % 8, item);
+        }
+        cluster.wait(Chain::B, 32).await;
+        for node in cluster.nodes.iter().flatten() {
+            for block in Chain::ALL.into_iter().flat_map(|chain| node.chain(chain)) {
+                let expected = blocks.get(block.key.height as usize - 1);
+                assert!(block.partner_bound && expected.is_none_or(|b| b.digest == block.digest));
+            }
+        }
+        let (before, blocks) = (files(1).await, cluster.node(7).chain(Chain::B));
+        forget(&cluster, 1, Chain::A, &blocks);
+        forget(&cluster, 1, Chain::B, &blocks);
+        context.sleep(Duration::from_secs(1)).await;
+        assert!(files(1).await <= before / 2, "no chain needs them now");
     });
 }
 
@@ -572,7 +652,8 @@ fn conflicting_messages_do_not_stall_a_chain() {
                 assert!(wait < 600, "stalled with seed {seed}");
                 context.sleep(Duration::from_millis(100)).await;
             }
-            cluster.assert_atomic();
+            // Two faulty shared validators are one more than what binds the partner chain.
+            cluster.assert_agreement();
         });
     }
 }

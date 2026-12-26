@@ -29,9 +29,9 @@ pub struct Resolution {
 pub struct History {
     /// Last decided height.
     pub height: u64,
-    /// Merged blocks by height. Those before a state sync are missing.
+    /// Merged blocks by height. Old ones are missing.
     tips: BTreeMap<u64, Digest>,
-    /// Effects by height. A repeated request has no effect and no entry.
+    /// Effects by height. A repeated request has no effect and no entry. Old ones are missing.
     pub resolutions: BTreeMap<u64, Resolution>,
     /// Height that settled each request.
     settled: HashMap<Digest, u64>,
@@ -100,6 +100,13 @@ impl Merger {
     /// Reads the merged blocks decided by `chain` without copying them.
     pub(crate) fn with_history<T>(&self, chain: Chain, read: impl FnOnce(&History) -> T) -> T {
         read(&self.lock().histories[chain.index()])
+    }
+
+    /// Forgets what the merged blocks below `height` did, but not which requests they settled.
+    pub(crate) fn forget(&self, chain: Chain, height: u64) {
+        let history = &mut self.lock().histories[chain.index()];
+        history.tips = history.tips.split_off(&height);
+        history.resolutions = history.resolutions.split_off(&height);
     }
 
     /// Whether a quorum of `chain` signed this certificate.
@@ -293,8 +300,8 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn certify(block: &Block, signers: &[Scheme]) -> Finalization<Scheme, Digest> {
-        let round = Round::new(Epoch::zero(), ConsensusView::new(5));
-        let proposal = Proposal::new(round, ConsensusView::new(4), block.digest());
+        let round = Round::new(Epoch::zero(), ConsensusView::new(block.height + 1));
+        let proposal = Proposal::new(round, ConsensusView::new(block.height), block.digest());
         let votes: Vec<_> =
             signers.iter().map(|s| Finalize::sign(s, proposal.clone()).unwrap()).collect();
         Finalization::from_finalizes(&signers[0], non_empty![@votes.iter()], &Sequential).unwrap()

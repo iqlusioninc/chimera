@@ -117,6 +117,9 @@ Any base consensus works if it produces finality certificates that the partner c
   durable.
 - **State sync:** a validator that was away or is new, crashes at 24 points of a sync, peers that offer
   forged or outdated states or send wrong chunks, and blocks that commit to a wrong state.
+- **Pruning:** power loss on every machine at 24 points while old blocks are removed, a restart from
+  every possible point of a pruned log, a merge that waits while the blocks that prove its join are
+  removed, and a chain that returns after the other one has moved on.
 - **Application:** forged joins, failing programs, aborts, overlapping requests, and power loss on
   every machine at twelve points around a merge.
 - **Processes:** the demo above, with real sockets, disks and `SIGKILL`.
@@ -202,6 +205,24 @@ In the load test above, a validator was offline for 10 seconds, too short for a 
 | 16 | one silent | 80 | 0.6 s |
 | 128 | one silent | 72 | 2.0 s |
 
+## Old blocks
+
+Validators remove blocks that they no longer need, so their logs do not grow with the chains.
+
+- **Base chains:** a validator saves the state at a checkpoint in its log, along with the proofs of
+  joins that are not settled yet. It then drops all blocks more than two checkpoints older. After a
+  restart it continues from the saved state.
+- **Lane:** a merged block goes once the saved states of all chains the validator belongs to include
+  it, except for the last 100. If one chain is down, its validators keep everything it missed, so it
+  can still catch up later.
+
+A validator never votes again on a merged block that it removed. Everything it signed for later ones
+stays in the log.
+
+Eight validator processes ran with 5 ms block time and 64 blocks per checkpoint for about 5300 blocks
+per chain, then all were killed. One validator's data was 0.6 MB instead of 5.0 MB, and all were back
+after 0.3 s instead of 1.8 s.
+
 ## Limitations
 
 - The proofs are about Lean models, not the Rust code itself. CI compares the two on random inputs,
@@ -218,8 +239,8 @@ In the load test above, a validator was offline for 10 seconds, too short for a 
 - Merged blocks run one at a time, and a request locks its accounts until it is settled. While a
   partner is down, that takes several rounds.
 - The leader chooses when to abort, so a faulty leader can abort a merge that would have succeeded.
-- Logs are never pruned, even after a state sync, and memory also grows while a partner is down. A faulty validator
-  can also grow them by sending many valid messages.
+- Logs and memory grow while a partner is down. A faulty validator can also grow them by sending many
+  valid messages.
 - Every validator keeps the whole state in memory and hashes all of it at each checkpoint, which takes
   about 50 ms for a million accounts. States over 1 GiB cannot be synced. The state includes the ids
   of all merge requests so far, so it only grows.
@@ -227,12 +248,13 @@ In the load test above, a validator was offline for 10 seconds, too short for a 
   only keep the last two states.
 - A state sync does not bring back what a validator signed. One that lost its data must not return
   with the same key.
-- After a state sync, a validator does not know the results of the merges it skipped, and cannot
-  send the skipped blocks to others.
+- Validators forget the results of old merges. After a restart or a state sync, they only know those
+  that came after the state they continue from. They still know which requests are settled.
 - Only the lane limits floods. The base chains answer every request for blocks or states.
 - Never run a validator from an old backup of its data, or on two machines at once. It could
   contradict its earlier votes, and others would then treat it as faulty.
-- A restarted validator replays its whole history, so restarts get slower as the chains grow.
+- After a restart, a validator checks the format of every account's key, which takes about 4 s for a
+  million accounts.
 
 ## License
 

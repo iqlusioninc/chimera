@@ -152,8 +152,9 @@ join it proves, a digest to what it identifies, and a signature list to who vali
 - `Move`, `Replay`, `Step` and `Stable` are not part of the comparison, only `Acceptor` is. The tests
   in `crates/lane` cover crashes and rounds of the Rust code.
 - `partner_bound`, `required_value`, and error reporting.
-- State sync. In the models every validator learns all blocks. The Rust code can skip some, but then
-  never votes on them again, and logs the skip before it votes on later ones.
+- State sync and pruning. In the models every validator learns all blocks and keeps its whole log.
+  The Rust code can skip old blocks or remove them, but then never votes on them again. It logs where
+  it continues before it votes on later blocks or removes anything.
 - Signatures, digests, certificate checks, networking, and the storage library.
 - Choosing what goes into blocks and when to abort. A faulty leader can abort a merge that would have
   succeeded.
