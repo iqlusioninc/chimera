@@ -148,6 +148,9 @@ join it proves, a digest to what it identifies, and a signature list to who vali
 
 - The Rust code itself. The models were transcribed by hand, and `compare.sh` only tests that they
   match. Whoever changes these rules in Rust has to change them here too.
+- Contracts, assets on the other chain, and programs that run on one chain. Programs in the model only
+  pay a chain's own asset and check balances. So `supply_conserved` says nothing about `Cross`, `Swap` or
+  loans. The tests in `crates/merge/src/market.rs` check that random programs conserve both assets.
 - Integer overflow, except where the Rust code checks for it. Models use natural numbers.
 - `Move`, `Replay`, `Step` and `Stable` are not part of the comparison, only `Acceptor` is. The tests
   in `crates/lane` cover crashes and rounds of the Rust code.

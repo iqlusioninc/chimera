@@ -14,13 +14,18 @@
 //! If the partner never joins, the lane decides to abort and the accounts unlock. A chain needs
 //! only its own quorum for that.
 //!
+//! Assets can cross to the other chain, which also has a swap pool and a lending market for them.
+//! See [`market`]. A program that needs just one chain runs there without a merge.
+//!
 //! Only chain A's quorum can certify A's balances, and programs cannot create assets. A captured
-//! partner can lie about its own accounts but cannot mint the other chain's asset.
+//! partner can lie about its own accounts but cannot mint the other chain's asset, or return more
+//! of it than went there.
 //!
 //! [`Validator`](validator::Validator) runs on any Commonware runtime and network. [`sim`] runs
 //! a whole network in one process, and the `chimera-node` crate runs real ones.
 
 pub mod base;
+pub mod market;
 pub mod merger;
 pub mod sim;
 pub mod state;

@@ -1,6 +1,7 @@
 //! Records random blocks and merges, including invalid ones. `proofs/check.sh` replays the record
 //! through the Lean model, so that the model and this crate cannot drift apart.
 use crate::{
+    market::Slot,
     merger::{
         Host, Merger,
         tests::{certify, schemes},
@@ -19,7 +20,7 @@ use commonware_cryptography::{
 };
 use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt::Write as _,
     time::{Duration, SystemTime},
 };
@@ -40,6 +41,7 @@ impl Certificate {
             height: 1,
             lane_height: 0,
             transfers: vec![],
+            calls: vec![],
             joins: vec![],
             state: None,
         };
@@ -56,6 +58,7 @@ impl Certificate {
             height: 1,
             lane_height: 0,
             transfers: vec![],
+            calls: vec![],
             joins,
             state: None,
         };
@@ -126,6 +129,10 @@ impl<'a> World<'a> {
         self.keys.iter().position(|k| k.public_key() == *account).unwrap() as u64
     }
 
+    fn slot(&self, slot: &Slot) -> u64 {
+        self.index(slot.owner().expect("the model has no contracts"))
+    }
+
     fn pick(&mut self) -> usize {
         self.r.random_range(0..self.keys.len())
     }
@@ -139,9 +146,14 @@ impl<'a> World<'a> {
             let (x, y) = (self.pick(), self.pick());
             let (from, to) = (self.keys[x].public_key(), self.keys[y].public_key());
             ops.push(if self.r.random_ratio(3, 4) {
-                Op::Move { asset, from, to, amount: self.r.random_range(0..9) }
+                Op::Move { chain: asset, asset, from, to, amount: self.r.random_range(0..9) }
             } else {
-                Op::Require { asset, account: from, at_least: self.r.random_range(0..9) }
+                Op::Require {
+                    chain: asset,
+                    asset,
+                    account: from,
+                    at_least: self.r.random_range(0..9),
+                }
             });
         }
         let mut request = Request::sign(ops, nonce, &self.keys.iter().collect::<Vec<_>>());
@@ -174,20 +186,20 @@ impl<'a> World<'a> {
         let mut out = vec![request.ops.len() as u64];
         for op in &request.ops {
             match op {
-                Op::Move { asset, from, to, amount } => {
+                Op::Move { asset, from, to, amount, .. } => {
                     out.extend([0, *asset as u64, self.index(from), self.index(to), *amount]);
                 }
-                Op::Require { asset, account, at_least } => {
+                Op::Require { asset, account, at_least, .. } => {
                     out.extend([1, *asset as u64, self.index(account), *at_least]);
                 }
+                _ => unreachable!("the model has no contracts"),
             }
         }
         out.push(request.nonce);
         // Whose signatures are valid. Signing again gives the same signature.
         let all: Vec<_> = self.keys.iter().collect();
         let honest = Request::sign(request.ops.clone(), request.nonce, &all);
-        let accounts = request.footprint().into_iter().map(|(_, a)| a);
-        let owners: Vec<_> = accounts.collect::<BTreeSet<_>>().into_iter().collect();
+        let owners = request.owners();
         assert_eq!(owners.len(), request.signatures.len());
         let signatures = honest.signatures.iter().zip(&request.signatures);
         let valid = owners.iter().zip(signatures).filter(|(_, (a, b))| a == b);
@@ -200,7 +212,7 @@ impl<'a> World<'a> {
     fn show_join(&self, join: &Join) -> Vec<u64> {
         let mut out = self.show_request(&join.request);
         out.push(join.locked.len() as u64);
-        out.extend(join.locked.iter().flat_map(|(a, v)| [self.index(a), *v]));
+        out.extend(join.locked.iter().flat_map(|(a, v)| [self.slot(a), *v]));
         out
     }
 
@@ -231,7 +243,11 @@ impl<'a> World<'a> {
         let accounts: Vec<_> = self.keys.iter().map(|k| k.public_key()).collect();
         let nonce = |id| self.requests.iter().find(|r| r.id() == id).unwrap().nonce;
         let mut out: Vec<u64> = accounts.iter().map(|a| state.balance(a)).collect();
-        out.extend(accounts.iter().map(|a| state.locks.get(a).map_or(0, |id| nonce(*id) + 1)));
+        out.extend(
+            accounts
+                .iter()
+                .map(|a| state.locks.get(&Slot::Native(a.clone())).map_or(0, |id| nonce(*id) + 1)),
+        );
         out.extend([state.lane_height, state.height]);
         out.extend(accounts.iter().map(|a| state.nonce(a)));
         out
@@ -249,7 +265,7 @@ impl<'a> World<'a> {
         let request = self.requests[at].clone();
         let join = self.states[chain.index()].clone().join(chain.into(), &request);
         let output = join.map_or(vec![0], |join| {
-            let locked = join.locked.iter().flat_map(|(a, v)| [self.index(a), *v]);
+            let locked = join.locked.iter().flat_map(|(a, v)| [self.slot(a), *v]);
             [vec![1, 2 * join.locked.len() as u64], locked.collect()].concat()
         });
         self.record("J", &[vec![chain.index() as u64], self.show_request(&request)], &output);
@@ -294,6 +310,7 @@ impl<'a> World<'a> {
             height: state.height + 1,
             lane_height,
             transfers,
+            calls: vec![],
             joins,
             state: None,
         };
@@ -381,7 +398,7 @@ impl<'a> World<'a> {
                 output.push(2);
                 for asset in ASSETS {
                     for key in &self.keys {
-                        match view.get(&(asset, key.public_key())) {
+                        match view.get(&(asset, Slot::Native(key.public_key()))) {
                             Some(balance) => output.extend([1, *balance]),
                             None => output.push(0),
                         }

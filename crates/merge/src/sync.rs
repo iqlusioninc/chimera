@@ -306,6 +306,7 @@ mod tests {
             height,
             lane_height: 0,
             transfers: vec![],
+            calls: vec![],
             joins: vec![],
             state: Some(commitment(&state)),
         };
@@ -390,6 +391,7 @@ mod tests {
         let tip = Block {
             joins: vec![],
             transfers: vec![],
+            calls: vec![],
             chain: Asset::A,
             parent: good.manifest.headers[0].digest(),
             height: 21,

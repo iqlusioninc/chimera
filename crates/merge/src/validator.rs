@@ -1,10 +1,13 @@
 //! Assembles one validator: the lane, and a Simplex engine per base chain it belongs to.
 use crate::{
     base::{self, Actor, Base},
+    market::{self, Contracts},
     merger::{Host, MAX_PAYLOAD, Merger},
+    state::State,
     tx::{Asset, MAX_VALIDATORS, Request, Scheme, Transfer},
 };
 use chimera_lane::{Chain, Engine, EngineConfig, Graph};
+use commonware_codec::Encode as _;
 use commonware_consensus::{
     simplex::{self, ForwardPolicy, SkipBudget, SkipPolicy, elector::RoundRobin},
     types::{Epoch, ViewDelta},
@@ -43,6 +46,8 @@ pub struct Setup {
     pub graph: Graph,
     /// Initial balances on each chain.
     pub accounts: [BTreeMap<PublicKey, u64>; 2],
+    /// What else each chain starts with.
+    pub contracts: [Contracts; 2],
     /// Time a leader waits before offering a block. Must be well below one second.
     pub block_time: Duration,
     /// First round length of a merged block. Should exceed five network delays.
@@ -69,6 +74,13 @@ impl Setup {
         BiMap::from(set)
     }
 
+    /// # Panics
+    ///
+    /// If there is more than `u64::MAX` of an asset.
+    fn genesis(&self) -> [State; 2] {
+        market::genesis(&self.accounts, &self.contracts).expect("the supply fits")
+    }
+
     /// Commits to everything the chains start from, so that validators with different settings
     /// cannot mistake each other's signatures.
     fn digest(&self) -> Digest {
@@ -78,11 +90,9 @@ impl Setup {
             let [a, b] = Chain::ALL.map(|c| self.graph.is_member(c, i) as u8);
             hasher.update(key).update(&[a, b]);
         }
-        for accounts in &self.accounts {
-            hasher.update(&(accounts.len() as u64).to_be_bytes());
-            for (key, balance) in accounts {
-                hasher.update(key).update(&balance.to_be_bytes());
-            }
+        for state in self.genesis() {
+            let state = state.encode();
+            hasher.update(&(state.len() as u64).to_be_bytes()).update(&state);
         }
         hasher.update(&self.checkpoint.to_be_bytes());
         hasher.finalize().1
@@ -148,6 +158,7 @@ impl Validator {
         let public = signer.public_key();
         let index = setup.validators.iter().position(|v| *v == public).expect("not a validator");
         let genesis = setup.digest();
+        let start = setup.genesis();
         let verifiers =
             Chain::ALL.map(|c| Scheme::verifier(&setup.chain_namespace(c), setup.committee(c)));
         let clock = context.child("clock");
@@ -188,7 +199,7 @@ impl Validator {
             let context = context.child(label);
             let config = base::Config {
                 chain,
-                balances: setup.accounts[chain.index()].clone(),
+                genesis: start[chain.index()].clone(),
                 block_time: setup.block_time,
                 checkpoint: setup.checkpoint,
                 partition: format!("{name}-{label}-blocks"),
@@ -243,14 +254,53 @@ impl Validator {
         base.as_ref().map(|base| base.transfer(transfer)).is_some()
     }
 
-    /// Asks every chain this validator belongs to for a merged block.
+    /// Asks every chain this validator belongs to for a merged block. If the program only concerns
+    /// one chain, asks just that one to run it.
     pub fn request(&self, request: &Request) {
-        for base in self.bases.iter().flatten() {
-            base.request(request.clone());
+        let local = request.local();
+        for (base, chain) in self.bases.iter().zip(Chain::ALL) {
+            if let Some(base) = base
+                && local.is_none_or(|only| only == chain.into())
+            {
+                base.request(request.clone());
+            }
         }
     }
 }
 
 fn discard(context: impl Spawner, mut receiver: impl Receiver) -> Handle<()> {
     context.spawn(move |_| async move { while receiver.recv().await.is_ok() {} })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn networks_that_start_differently_do_not_mix() {
+        let key = |seed| PrivateKey::from_seed(seed).public_key();
+        let setup = Setup {
+            validators: (0..8).map(key).collect(),
+            graph: Graph::new(0..7, 1..8).unwrap(),
+            accounts: [[(key(9), 5)].into(), BTreeMap::new()],
+            contracts: Default::default(),
+            block_time: Duration::ZERO,
+            merge_timeout: Duration::ZERO,
+            patience: Duration::ZERO,
+            checkpoint: 1,
+        };
+        let changes: [fn(&mut Setup); 6] = [
+            |s| s.accounts[0].clear(),
+            |s| s.accounts.swap(0, 1),
+            |s| s.contracts[0].cash = 1,
+            |s| s.contracts[1].reserves = [1, 1],
+            |s| s.contracts[0].price = 1,
+            |s| s.contracts[0].oracle = Some(s.validators[0].clone()),
+        ];
+        for change in changes {
+            let mut other = setup.clone();
+            change(&mut other);
+            assert_ne!(other.digest(), setup.digest());
+        }
+    }
 }

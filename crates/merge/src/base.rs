@@ -5,7 +5,7 @@
 //! claims for the lane.
 use crate::{
     merger::{MAX_PAYLOAD, Merger},
-    state::State,
+    state::{Refusal, State},
     sync::{Ask, Manifest, Snapshot, Sync},
     tx::{
         Asset, Block, Claim, Header, MAX_ITEMS, MAX_VALIDATORS, Request, Scheme, Transfer, record,
@@ -284,7 +284,8 @@ impl Base {
         let _ = self.sender.enqueue(Message::Transfer(transfer));
     }
 
-    /// Queues a merge request and passes it on to the chain's validators.
+    /// Queues a merge request, or a program for this chain alone, and passes it on to the chain's
+    /// validators.
     pub fn request(&self, request: Request) {
         let _ = self.sender.enqueue(Message::Request(request));
     }
@@ -334,8 +335,8 @@ impl Reporter for Base {
 pub struct Config {
     /// The chain.
     pub chain: Chain,
-    /// Initial balances.
-    pub balances: BTreeMap<PublicKey, u64>,
+    /// The state before the first block.
+    pub genesis: State,
     /// Shortest time between this validator starting a proposal and offering it. Paces the chain.
     pub block_time: Duration,
     /// Blocks from one state commitment to the next.
@@ -420,12 +421,7 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn new(
-        chain: Chain,
-        balances: BTreeMap<PublicKey, u64>,
-        merger: Merger,
-        checkpoint: u64,
-    ) -> Self {
+    fn new(chain: Chain, start: State, merger: Merger, checkpoint: u64) -> Self {
         let genesis = genesis(chain);
         Self {
             asset: chain.into(),
@@ -433,7 +429,7 @@ impl Ledger {
             merger,
             blocks: HashMap::new(),
             early: VecDeque::new(),
-            states: HashMap::from([(genesis, State::new(balances))]),
+            states: HashMap::from([(genesis, start)]),
             finalized: genesis,
             round: None,
             ahead: None,
@@ -588,16 +584,31 @@ impl Ledger {
                 .take(MAX_ITEMS)
                 .cloned()
                 .collect();
-            // A join is its request plus at most one balance per signature.
-            let joins = requests
-                .iter()
-                .filter(|(id, r)| !history.settled(id, lane_height) && fits(2 * r.encode_size()))
-                .filter_map(|(_, r)| state.join(asset, r))
+            let calls: Vec<_> = requests
+                .values()
+                .filter(|r| r.local().is_some())
+                .filter(|r| state.preview(asset, r).is_ok() && fits(r.encode_size()))
                 .take(MAX_ITEMS)
+                .cloned()
                 .collect();
+            let calls = calls.into_iter().filter(|r| state.call(asset, r)).collect();
+            // A join is its request and the value of each slot.
+            let size = |r: &Request| r.encode_size() + 48 * r.footprint().len();
+            let mut joins = Vec::new();
+            for (id, request) in requests {
+                // Requests that wait for a lock must not use up the space of others.
+                if joins.len() < MAX_ITEMS
+                    && request.local().is_none()
+                    && !history.settled(id, lane_height)
+                    && state.available(asset, request)
+                    && fits(size(request))
+                {
+                    joins.extend(state.join(asset, request));
+                }
+            }
             state.height += 1;
             let (height, state) = (state.height, state.commitment(self.checkpoint));
-            Ok(Block { chain: asset, parent, height, lane_height, transfers, joins, state })
+            Ok(Block { chain: asset, parent, height, lane_height, transfers, calls, joins, state })
         })?;
         let digest = block.digest();
         self.arrived(block, true);
@@ -694,7 +705,13 @@ impl Ledger {
         self.claims.retain(|request, _| !state.settled.contains(request));
         self.transfers.retain(|(from, nonce, _), _| *nonce >= state.nonce(from));
         self.merger.with_history(self.chain, |history| {
-            self.requests.retain(|id, _| !history.settled(id, state.lane_height));
+            self.requests.retain(|id, request| match request.local() {
+                // Programs that would fail have to be sent again. Otherwise they would pile up.
+                Some(_) => {
+                    matches!(state.preview(self.asset, request), Ok(_) | Err(Refusal::Locked))
+                }
+                None => !history.settled(id, state.lane_height),
+            });
         });
         Ok(Some(state))
     }
@@ -779,8 +796,18 @@ impl Ledger {
         let id = request.id();
         let new = !self.requests.contains_key(&id)
             && self.requests.len() < MAX_POOL
-            && !self.merger.with_history(self.chain, |h| h.settled(&id, u64::MAX))
-            && request.verify();
+            && match request.local() {
+                Some(_) => {
+                    let state = self.states.get(&self.executed);
+                    let preview = state.map(|state| state.preview(self.asset, &request));
+                    matches!(preview, Some(Ok(_) | Err(Refusal::Locked)))
+                        && request.verify_local(self.asset)
+                }
+                None => {
+                    !self.merger.with_history(self.chain, |h| h.settled(&id, u64::MAX))
+                        && request.verify()
+                }
+            };
         if new {
             self.requests.insert(id, request);
         }
@@ -803,7 +830,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
     /// Creates an actor and the handle that feeds it.
     pub fn new(context: E, config: Config, merger: Merger, lane: Lane) -> (Self, Base) {
         let (sender, mailbox) = mailbox::new(context.child("mailbox"), config.mailbox_size);
-        let state = State::new(config.balances.clone());
+        let state = config.genesis.clone();
         let finalized = Arc::new(Mutex::new(state));
         let synced = Arc::new(AtomicU64::new(0));
         let base = Base { sender, finalized: finalized.clone(), synced: synced.clone() };
@@ -849,7 +876,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
         .await?;
         let mut ledger = Ledger::new(
             self.config.chain,
-            self.config.balances,
+            self.config.genesis,
             self.merger,
             self.config.checkpoint,
         );
@@ -1156,7 +1183,7 @@ mod tests {
         let merger = Merger::new(host, verifiers, Sha256::hash(&[b"lane"]));
         let balances =
             [1, 50, 51].map(|seed| (PrivateKey::from_seed(seed).public_key(), 10)).into();
-        Ledger::new(Chain::A, balances, merger, CHECKPOINT)
+        Ledger::new(Chain::A, State::new(balances), merger, CHECKPOINT)
     }
 
     /// Extends the chain by `n` finalized blocks.

@@ -1,0 +1,620 @@
+//! What each chain holds besides plain accounts: the partner's asset, a swap pool, and a lending
+//! market. Their rules decide who may change them, so nobody has to sign for them.
+//!
+//! Everything is a [`Slot`] with one number in it. A merge locks slots, whatever they stand for.
+use crate::{
+    state::State,
+    tx::{Asset, Op, View},
+};
+use bytes::BufMut;
+use commonware_codec::{Buf, EncodeSize, Error, Read, ReadExt as _, Write};
+use commonware_cryptography::ed25519::PublicKey;
+use std::collections::BTreeMap;
+
+/// The value of one unit of collateral is `price / PRICE_SCALE` units of the asset lent.
+pub const PRICE_SCALE: u64 = 1_000_000;
+/// Percent of the collateral's value that can be borrowed.
+pub const BORROW_PERCENT: u64 = 75;
+/// A debt above this percentage of the collateral's value can be liquidated.
+pub const LIQUIDATION_PERCENT: u64 = 80;
+/// Value of the collateral that a liquidator gets, in percent of the debt repaid.
+pub const REWARD_PERCENT: u64 = 105;
+/// What a swap pool keeps of each payment, in thousandths.
+pub const SWAP_FEE: u64 = 3;
+
+/// One number in a chain's state.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Slot {
+    /// A user's balance of the chain's own asset.
+    Native(PublicKey),
+    /// A user's balance of the partner's asset.
+    Bridged(PublicKey),
+    /// What the swap pool has of an asset.
+    Reserve(Asset),
+    /// What the lending market can lend. It lends the partner's asset.
+    Cash,
+    /// What a user pledged to the lending market, in the chain's own asset.
+    Collateral(PublicKey),
+    /// What a user owes the lending market.
+    Debt(PublicKey),
+    /// Price of the collateral, set by the chain's oracle.
+    Price,
+    /// Units of the chain's own asset that are on the partner chain. The partner can never send
+    /// back more, so if it is captured, it cannot create this asset.
+    Abroad,
+}
+
+impl Slot {
+    /// Where `chain` keeps a user's balance of `asset`.
+    pub fn balance(chain: Asset, asset: Asset, user: &PublicKey) -> Self {
+        if chain == asset { Self::Native(user.clone()) } else { Self::Bridged(user.clone()) }
+    }
+
+    /// The user who has to agree to any change.
+    pub fn owner(&self) -> Option<&PublicKey> {
+        match self {
+            Self::Native(user) | Self::Bridged(user) => Some(user),
+            _ => None,
+        }
+    }
+
+    /// The user it is about, if any.
+    pub fn user(&self) -> Option<&PublicKey> {
+        match self {
+            Self::Native(user)
+            | Self::Bridged(user)
+            | Self::Collateral(user)
+            | Self::Debt(user) => Some(user),
+            _ => None,
+        }
+    }
+
+    fn tag(&self) -> u8 {
+        match self {
+            Self::Native(_) => 0,
+            Self::Bridged(_) => 1,
+            Self::Reserve(_) => 2,
+            Self::Cash => 3,
+            Self::Collateral(_) => 4,
+            Self::Debt(_) => 5,
+            Self::Price => 6,
+            Self::Abroad => 7,
+        }
+    }
+}
+
+impl Write for Slot {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.tag().write(buf);
+        match self {
+            Self::Native(user)
+            | Self::Bridged(user)
+            | Self::Collateral(user)
+            | Self::Debt(user) => user.write(buf),
+            Self::Reserve(asset) => asset.write(buf),
+            Self::Cash | Self::Price | Self::Abroad => {}
+        }
+    }
+}
+
+impl EncodeSize for Slot {
+    fn encode_size(&self) -> usize {
+        1 + match self {
+            Self::Native(user)
+            | Self::Bridged(user)
+            | Self::Collateral(user)
+            | Self::Debt(user) => user.encode_size(),
+            Self::Reserve(asset) => asset.encode_size(),
+            Self::Cash | Self::Price | Self::Abroad => 0,
+        }
+    }
+}
+
+impl Read for Slot {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        Ok(match u8::read(buf)? {
+            0 => Self::Native(PublicKey::read(buf)?),
+            1 => Self::Bridged(PublicKey::read(buf)?),
+            2 => Self::Reserve(Asset::read(buf)?),
+            3 => Self::Cash,
+            4 => Self::Collateral(PublicKey::read(buf)?),
+            5 => Self::Debt(PublicKey::read(buf)?),
+            6 => Self::Price,
+            7 => Self::Abroad,
+            tag => return Err(Error::InvalidEnum(tag)),
+        })
+    }
+}
+
+/// What a chain starts with besides its users' balances of its own asset.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Contracts {
+    /// Balances of the partner's asset.
+    pub bridged: BTreeMap<PublicKey, u64>,
+    /// What the swap pool has of assets A and B. Without both there is no pool.
+    pub reserves: [u64; 2],
+    /// What the lending market can lend, in the partner's asset.
+    pub cash: u64,
+    /// Price of the collateral, see [`PRICE_SCALE`].
+    pub price: u64,
+    /// Who may change the price.
+    pub oracle: Option<PublicKey>,
+}
+
+/// The state of both chains before their first block, or `None` if there is more than `u64::MAX`
+/// of an asset.
+pub fn genesis(
+    accounts: &[BTreeMap<PublicKey, u64>; 2],
+    contracts: &[Contracts; 2],
+) -> Option<[State; 2]> {
+    fn sum(mut amounts: impl Iterator<Item = u64>) -> Option<u64> {
+        amounts.try_fold(0u64, |total, amount| total.checked_add(amount))
+    }
+    let mut states = Vec::new();
+    for chain in [Asset::A, Asset::B] {
+        let (own, partner) = (&contracts[chain as usize], &contracts[chain.other() as usize]);
+        let held = [partner.reserves[chain as usize], partner.cash];
+        let abroad = sum(partner.bridged.values().copied().chain(held))?;
+        let here = [abroad, own.reserves[chain as usize]];
+        sum(accounts[chain as usize].values().copied().chain(here))?;
+        let bridged = own.bridged.iter().map(|(user, x)| (Slot::Bridged(user.clone()), *x));
+        let mut state = State::new(accounts[chain as usize].clone());
+        state.balances.extend(bridged);
+        state.balances.extend(
+            [
+                (Slot::Reserve(Asset::A), own.reserves[0]),
+                (Slot::Reserve(Asset::B), own.reserves[1]),
+                (Slot::Cash, own.cash),
+                (Slot::Price, own.price),
+                (Slot::Abroad, abroad),
+            ]
+            .into_iter()
+            .filter(|(_, amount)| *amount > 0),
+        );
+        state.oracle = own.oracle.clone();
+        states.push(state);
+    }
+    states.try_into().ok()
+}
+
+/// What a swap pool pays for `amount`, keeping the product of its reserves from shrinking.
+pub fn swap_output(pays: u64, gets: u64, amount: u64) -> Option<u64> {
+    // An empty side would sell everything on the other side for any price.
+    (pays > 0 && gets > 0).then_some(())?;
+    let (pays, gets) = (u128::from(pays), u128::from(gets));
+    let amount = u128::from(amount) * u128::from(1000 - SWAP_FEE);
+    let output = gets.checked_mul(amount)?.checked_div(pays * 1000 + amount)?;
+    u64::try_from(output).ok()
+}
+
+/// Whether `debt` is at most this percentage of what the collateral is worth.
+fn covered(collateral: u64, price: u64, debt: u64, percent: u64) -> Option<bool> {
+    let limit = (u128::from(collateral) * u128::from(price)).checked_mul(percent.into())?;
+    Some(u128::from(debt) * u128::from(100 * PRICE_SCALE) <= limit)
+}
+
+/// Whether the collateral is worth no more than what repaying this much debt earns.
+fn earned(collateral: u64, price: u64, repaid: u64) -> Option<bool> {
+    let value = (u128::from(collateral) * u128::from(price)).checked_mul(100)?;
+    Some(value <= u128::from(repaid) * u128::from(REWARD_PERCENT * PRICE_SCALE))
+}
+
+/// A program that is running. Every method returns `None` if the step fails.
+struct Run {
+    view: View,
+    /// Flash loans: the chain, who got them, and how much.
+    owed: Vec<(Asset, PublicKey, u64)>,
+}
+
+impl Run {
+    fn get(&self, chain: Asset, slot: Slot) -> Option<u64> {
+        self.view.get(&(chain, slot)).copied()
+    }
+
+    fn take(&mut self, chain: Asset, slot: Slot, amount: u64) -> Option<()> {
+        let value = self.view.get_mut(&(chain, slot))?;
+        *value = value.checked_sub(amount)?;
+        Some(())
+    }
+
+    fn put(&mut self, chain: Asset, slot: Slot, amount: u64) -> Option<()> {
+        let value = self.view.get_mut(&(chain, slot))?;
+        *value = value.checked_add(amount)?;
+        Some(())
+    }
+
+    fn step(&mut self, op: &Op) -> Option<()> {
+        match op {
+            Op::Move { chain, asset, from, to, amount } => {
+                self.take(*chain, Slot::balance(*chain, *asset, from), *amount)?;
+                self.put(*chain, Slot::balance(*chain, *asset, to), *amount)
+            }
+            Op::Require { chain, asset, account, at_least } => {
+                let balance = self.get(*chain, Slot::balance(*chain, *asset, account))?;
+                (balance >= *at_least).then_some(())
+            }
+            Op::Cross { asset, to, from, payee, amount } => {
+                let source = to.other();
+                self.take(source, Slot::balance(source, *asset, from), *amount)?;
+                if source == *asset {
+                    self.put(source, Slot::Abroad, *amount)?;
+                } else {
+                    self.take(*to, Slot::Abroad, *amount)?;
+                }
+                self.put(*to, Slot::balance(*to, *asset, payee), *amount)
+            }
+            Op::Swap { chain, account, pays, amount, at_least } => {
+                let gets = pays.other();
+                let reserves = [*pays, gets].map(|asset| self.get(*chain, Slot::Reserve(asset)));
+                let output = swap_output(reserves[0]?, reserves[1]?, *amount)?;
+                (output >= *at_least).then_some(())?;
+                self.take(*chain, Slot::balance(*chain, *pays, account), *amount)?;
+                self.put(*chain, Slot::Reserve(*pays), *amount)?;
+                self.take(*chain, Slot::Reserve(gets), output)?;
+                self.put(*chain, Slot::balance(*chain, gets, account), output)
+            }
+            Op::Flash { chain, account, amount } => {
+                self.take(*chain, Slot::Cash, *amount)?;
+                self.put(*chain, Slot::Bridged(account.clone()), *amount)?;
+                self.owed.push((*chain, account.clone(), *amount));
+                Some(())
+            }
+            Op::Borrow { chain, account, amount, collateral } => {
+                self.take(*chain, Slot::Native(account.clone()), *collateral)?;
+                self.put(*chain, Slot::Collateral(account.clone()), *collateral)?;
+                self.take(*chain, Slot::Cash, *amount)?;
+                self.put(*chain, Slot::Bridged(account.clone()), *amount)?;
+                self.put(*chain, Slot::Debt(account.clone()), *amount)?;
+                self.healthy(*chain, account, BORROW_PERCENT)?.then_some(())
+            }
+            Op::Repay { chain, account, amount, collateral } => {
+                self.take(*chain, Slot::Bridged(account.clone()), *amount)?;
+                self.put(*chain, Slot::Cash, *amount)?;
+                self.take(*chain, Slot::Debt(account.clone()), *amount)?;
+                self.take(*chain, Slot::Collateral(account.clone()), *collateral)?;
+                self.put(*chain, Slot::Native(account.clone()), *collateral)?;
+                // Anyone may pay back at any time, but not take out what secures the rest.
+                (*collateral == 0 || self.healthy(*chain, account, BORROW_PERCENT)?).then_some(())
+            }
+            Op::Liquidate { chain, borrower, account, repay, seize } => {
+                let price = self.get(*chain, Slot::Price)?;
+                let healthy = self.healthy(*chain, borrower, LIQUIDATION_PERCENT)?;
+                (price > 0 && !healthy && earned(*seize, price, *repay)?).then_some(())?;
+                self.take(*chain, Slot::Bridged(account.clone()), *repay)?;
+                self.put(*chain, Slot::Cash, *repay)?;
+                self.take(*chain, Slot::Debt(borrower.clone()), *repay)?;
+                self.take(*chain, Slot::Collateral(borrower.clone()), *seize)?;
+                self.put(*chain, Slot::Native(account.clone()), *seize)
+            }
+            Op::SetPrice { chain, price, .. } => {
+                *self.view.get_mut(&(*chain, Slot::Price))? = *price;
+                Some(())
+            }
+        }
+    }
+
+    fn healthy(&self, chain: Asset, user: &PublicKey, percent: u64) -> Option<bool> {
+        let collateral = self.get(chain, Slot::Collateral(user.clone()))?;
+        let debt = self.get(chain, Slot::Debt(user.clone()))?;
+        covered(collateral, self.get(chain, Slot::Price)?, debt, percent)
+    }
+}
+
+/// Runs a program over the slots it touches. Returns their new values, or `None` if a step fails
+/// or a flash loan cannot be returned at the end.
+pub fn execute(ops: &[Op], view: View) -> Option<View> {
+    let mut run = Run { view, owed: Vec::new() };
+    ops.iter().try_for_each(|op| run.step(op))?;
+    for (chain, account, amount) in std::mem::take(&mut run.owed) {
+        run.take(chain, Slot::Bridged(account), amount)?;
+        run.put(chain, Slot::Cash, amount)?;
+    }
+    Some(run.view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{state::Refusal, tx::Request};
+    use commonware_codec::{Decode as _, Encode as _};
+    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+    use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
+
+    const CHAINS: [Asset; 2] = [Asset::A, Asset::B];
+
+    fn key(seed: u64) -> PrivateKey {
+        PrivateKey::from_seed(seed)
+    }
+
+    fn user(seed: u64) -> PublicKey {
+        key(seed).public_key()
+    }
+
+    /// User 1 has 100 A. Chain A lends B, and chain B has a swap pool. User 9 is the oracle.
+    fn start() -> [State; 2] {
+        let lending = Contracts {
+            cash: 1000,
+            price: 1_100_000,
+            oracle: Some(user(9)),
+            ..Contracts::default()
+        };
+        let pool = Contracts { reserves: [100_000, 84_400], ..Contracts::default() };
+        genesis(&[[(user(1), 100)].into(), BTreeMap::new()], &[lending, pool]).unwrap()
+    }
+
+    /// Runs a program over both chains at once.
+    fn run(states: &mut [State; 2], ops: &[Op]) -> bool {
+        let request = Request { ops: ops.to_vec(), nonce: 0, signatures: Vec::new() };
+        let view = request.footprint().into_iter().map(|key| {
+            let value = states[key.0 as usize].get(&key.1);
+            (key, value)
+        });
+        let Some(view) = execute(ops, view.collect()) else { return false };
+        for ((chain, slot), value) in view {
+            states[chain as usize].balances.insert(slot, value);
+        }
+        true
+    }
+
+    fn borrow(amount: u64, collateral: u64) -> Op {
+        Op::Borrow { chain: Asset::A, account: user(1), amount, collateral }
+    }
+
+    fn repay(amount: u64, collateral: u64) -> Op {
+        Op::Repay { chain: Asset::A, account: user(1), amount, collateral }
+    }
+
+    fn price(price: u64) -> Op {
+        Op::SetPrice { chain: Asset::A, oracle: user(9), price }
+    }
+
+    /// User 2 has nothing, and signs alone.
+    fn liquidation(repay: u64, seize: u64, output: u64) -> Vec<Op> {
+        let (a, b, account) = (Asset::A, Asset::B, user(2));
+        let cross = |asset, to: Asset, amount| {
+            let (from, payee) = (user(2), user(2));
+            Op::Cross { asset, to, from, payee, amount }
+        };
+        vec![
+            Op::Flash { chain: a, account: account.clone(), amount: repay },
+            Op::Liquidate { chain: a, borrower: user(1), account: account.clone(), repay, seize },
+            cross(a, b, seize),
+            Op::Swap {
+                chain: b,
+                account: account.clone(),
+                pays: a,
+                amount: seize,
+                at_least: output,
+            },
+            cross(b, a, output),
+            Op::Require { chain: a, asset: b, account, at_least: repay + 3 },
+        ]
+    }
+
+    /// Total supply of each asset, after checking that every unit abroad exists exactly once.
+    fn supply(states: &[State; 2]) -> [u128; 2] {
+        CHAINS.map(|asset| {
+            let (home, other) = (&states[asset as usize], &states[asset.other() as usize]);
+            let abroad = u128::from(home.get(&Slot::Abroad));
+            assert_eq!(other.holdings(asset.other(), asset), abroad);
+            home.holdings(asset, asset) + abroad
+        })
+    }
+
+    #[test]
+    fn a_liquidation_needs_no_capital_and_no_borrower() {
+        let mut states = start();
+        let before = supply(&states);
+        assert!(run(&mut states, &[borrow(80, 100)]));
+        let healthy = states.clone();
+        assert!(!run(&mut states, &liquidation(80, 100, 84)), "the loan is healthy");
+        assert!(run(&mut states, &[price(840_000)]));
+        let unhealthy = states.clone();
+        assert!(!run(&mut states, &liquidation(79, 100, 84)), "takes over 5% extra");
+        assert!(!run(&mut states, &liquidation(80, 100, 85)), "the pool pays only 84");
+        let too_much = liquidation(80, 100, 82);
+        assert!(!run(&mut states, &too_much), "82 is not enough profit");
+        assert_eq!(states, unhealthy, "a program that fails changes nothing");
+
+        let ops = liquidation(80, 100, 84);
+        let request = Request::sign(ops.clone(), 0, &[&key(2)]);
+        assert!(request.verify(), "only the liquidator signs");
+        assert!(run(&mut states, &ops));
+        let [a, b] = &states;
+        assert_eq!(a.get(&Slot::Bridged(user(2))), 4, "the profit");
+        assert_eq!(a.get(&Slot::Cash), 1000);
+        assert_eq!(a.get(&Slot::Debt(user(1))) + a.get(&Slot::Collateral(user(1))), 0);
+        assert_eq!(a.get(&Slot::Bridged(user(1))), 80, "the borrower keeps the loan");
+        assert_eq!(b.get(&Slot::Reserve(Asset::A)), 100_100);
+        assert_eq!(b.get(&Slot::Reserve(Asset::B)), 84_400 - 84);
+        assert_eq!(supply(&states), before);
+        assert_ne!(healthy, states);
+    }
+
+    #[test]
+    fn only_unhealthy_loans_can_be_liquidated() {
+        let mut states = start();
+        states[0].balances.insert(Slot::Bridged(user(2)), 80);
+        assert!(run(&mut states, &[borrow(80, 100)]));
+        // Repays the whole loan and takes less than it is worth.
+        let (chain, borrower, account) = (Asset::A, user(1), user(2));
+        let ops = [Op::Liquidate { chain, borrower, account, repay: 80, seize: 1 }];
+        assert!(run(&mut states, &[price(1_000_000)]));
+        assert!(!run(&mut states, &ops), "the debt is exactly 80% of the value");
+        assert!(run(&mut states, &[price(999_999)]));
+        assert!(run(&mut states, &ops));
+        assert_eq!(states[0].get(&Slot::Collateral(user(1))), 99, "the rest stays the borrower's");
+    }
+
+    #[test]
+    fn loans_stay_covered() {
+        let mut states = start();
+        assert!(!run(&mut states, &[borrow(83, 100)]), "over 75% of 110");
+        assert!(run(&mut states, &[borrow(82, 100)]));
+        assert!(!run(&mut states, &[repay(1, 100)]), "takes out what secures the rest");
+        assert!(!run(&mut states, &[repay(83, 0)]), "more than the debt");
+        assert!(run(&mut states, &[price(500_000)]));
+        assert!(run(&mut states, &[repay(40, 0)]), "paying back is always possible");
+        assert!(!run(&mut states, &[repay(1, 1)]), "still not covered");
+        assert!(run(&mut states, &[repay(42, 100)]));
+        assert_eq!(states[0].balance(&user(1)), 100);
+        assert_eq!(states[0].get(&Slot::Cash), 1000);
+        // Without a price, nothing can be borrowed or seized.
+        assert!(run(&mut states, &[price(0)]));
+        assert!(!run(&mut states, &[borrow(1, 100)]));
+    }
+
+    #[test]
+    fn flash_loans_are_returned_or_nothing_happens() {
+        let mut states = start();
+        let flash = |amount| Op::Flash { chain: Asset::A, account: user(2), amount };
+        let pay =
+            Op::Move { chain: Asset::A, asset: Asset::B, from: user(2), to: user(1), amount: 1 };
+        let before = states.clone();
+        assert!(!run(&mut states, &[flash(5), pay]));
+        assert!(!run(&mut states, &[flash(1001)]));
+        assert_eq!(states, before);
+        assert!(run(&mut states, &[flash(600), flash(400)]));
+        assert_eq!(supply(&states), supply(&before));
+        assert_eq!(states[0].get(&Slot::Cash), 1000);
+    }
+
+    #[test]
+    fn swaps_never_shrink_the_product() {
+        assert_eq!(swap_output(100_000, 84_400, 100), Some(84));
+        assert_eq!(swap_output(0, 100, 5), None, "no pool");
+        assert_eq!(swap_output(100, 0, 5), None, "no pool");
+        assert!(swap_output(u64::MAX, u64::MAX, u64::MAX).is_none_or(|x| x < u64::MAX));
+        let mut r = StdRng::seed_from_u64(1);
+        for _ in 0..10_000 {
+            let [pays, gets, amount] =
+                [0; 3].map(|_| r.random_range(1..u64::MAX) >> r.random_range(1..64));
+            let (pays, gets) = (pays.max(1), gets.max(1));
+            let Some(output) = swap_output(pays, gets, amount) else { continue };
+            assert!(output < gets);
+            let product = |x: u64, y: u64| u128::from(x) * u128::from(y);
+            assert!(product(pays + amount, gets - output) >= product(pays, gets));
+        }
+    }
+
+    /// Whatever users do, no unit of an asset appears or disappears.
+    #[test]
+    fn random_programs_conserve_assets() {
+        let mut worked = [0; 9];
+        for seed in 0..200 {
+            let mut r = StdRng::seed_from_u64(seed);
+            let contracts = [(); 2].map(|()| Contracts {
+                bridged: (1..4).map(|i| (user(i), r.random_range(0..200))).collect(),
+                reserves: [r.random_range(0..500), r.random_range(0..500)],
+                cash: r.random_range(0..500),
+                price: r.random_range(0..3_000_000),
+                oracle: Some(user(9)),
+            });
+            let accounts =
+                [(); 2].map(|()| (1..4).map(|i| (user(i), r.random_range(0..200))).collect());
+            let mut states = genesis(&accounts, &contracts).unwrap();
+            let before = supply(&states);
+            for _ in 0..100 {
+                let mut kinds = Vec::new();
+                let ops: Vec<Op> = (0..r.random_range(1..4))
+                    .map(|_| {
+                        let mut pick = || user(r.random_range(1..4));
+                        let (from, to) = (pick(), pick());
+                        let mut asset = || CHAINS[r.random_range(0..2)];
+                        let (chain, asset) = (asset(), asset());
+                        let amount = r.random_range(0..60);
+                        let other = r.random_range(0..60);
+                        let account = from.clone();
+                        let kind = r.random_range(0..9);
+                        kinds.push(kind);
+                        match kind {
+                            0 => Op::Move { chain, asset, from, to, amount },
+                            1 => Op::Require { chain, asset, account, at_least: other },
+                            2 => Op::Cross { asset, to: chain, from, payee: to, amount },
+                            3 => Op::Swap { chain, account, pays: asset, amount, at_least: 0 },
+                            4 => Op::Flash { chain, account, amount },
+                            5 => Op::Borrow { chain, account, amount, collateral: other },
+                            6 => Op::Repay { chain, account, amount, collateral: other / 4 },
+                            7 => {
+                                let (repay, seize) = (amount, other / 2);
+                                Op::Liquidate { chain, borrower: to, account, repay, seize }
+                            }
+                            _ => Op::SetPrice { chain, oracle: user(9), price: amount * 50_000 },
+                        }
+                    })
+                    .collect();
+                if run(&mut states, &ops) {
+                    kinds.into_iter().for_each(|kind| worked[kind] += 1);
+                }
+                assert_eq!(supply(&states), before, "seed {seed}: {ops:?}");
+            }
+        }
+        assert!(worked.iter().all(|n| *n >= 30), "steps that worked: {worked:?}");
+    }
+
+    /// Chain B lies about what it holds, and claims to have more of asset A than ever went there.
+    #[test]
+    fn a_captured_partner_cannot_return_more_than_it_got() {
+        let mut states = start();
+        states[1].balances.insert(Slot::Native(user(2)), u64::MAX);
+        states[1].balances.insert(Slot::Bridged(user(2)), u64::MAX);
+        let back = |amount| Op::Cross {
+            asset: Asset::A,
+            to: Asset::A,
+            from: user(2),
+            payee: user(2),
+            amount,
+        };
+        let abroad = states[0].get(&Slot::Abroad);
+        assert_eq!(abroad, 100_000);
+        assert!(!run(&mut states, &[back(abroad + 1)]));
+        assert!(run(&mut states, &[back(abroad)]));
+        assert!(!run(&mut states, &[back(1)]));
+    }
+
+    #[test]
+    fn one_chain_runs_its_own_programs() {
+        let [mut state, _] = start();
+        let sign = |ops: Vec<Op>, nonce, seed| Request::sign(ops, nonce, &[&key(seed)]);
+        let loan = sign(vec![borrow(80, 100)], 0, 1);
+        assert_eq!(loan.local(), Some(Asset::A));
+        assert!(!loan.verify(), "nothing to merge");
+        assert!(!state.call(Asset::B, &loan), "another chain's program");
+        let mut forged = loan.clone();
+        forged.signatures = sign(vec![borrow(1, 100)], 0, 1).signatures;
+        assert!(!state.call(Asset::A, &forged));
+        assert!(state.call(Asset::A, &loan));
+        assert_eq!(state.preview(Asset::A, &loan), Err(Refusal::Repeated));
+        assert!(!state.call(Asset::A, &loan));
+
+        // Only the chain's own oracle sets prices, and never in a merged block.
+        let imposter = Op::SetPrice { chain: Asset::A, oracle: user(1), price: 1 };
+        assert!(!state.call(Asset::A, &sign(vec![imposter.clone()], 0, 1)));
+        let both = Request::sign(vec![price(1), imposter], 0, &[&key(1), &key(9)]);
+        assert!(!state.call(Asset::A, &both));
+        assert!(state.call(Asset::A, &sign(vec![price(840_000)], 0, 9)));
+        assert_eq!(state.get(&Slot::Price), 840_000);
+        let mut ops = liquidation(80, 100, 84);
+        ops.insert(0, price(1));
+        assert!(!Request::sign(ops, 0, &[&key(2), &key(9)]).verify());
+
+        // A merge holds the loan, the market and its price until it is settled.
+        let merge = sign(liquidation(80, 100, 84), 0, 2);
+        assert!(state.join(Asset::A, &merge).is_some());
+        assert_eq!(state.preview(Asset::A, &sign(vec![price(5)], 1, 9)), Err(Refusal::Locked),);
+        assert!(!state.available(Asset::A, &sign(liquidation(80, 100, 84), 1, 2)));
+
+        let copy = State::decode_cfg(state.encode(), &()).unwrap();
+        assert_eq!(copy, state);
+    }
+
+    #[test]
+    fn a_chain_cannot_start_with_too_much() {
+        let accounts = [[(user(1), u64::MAX)].into(), BTreeMap::new()];
+        let mut contracts = [Contracts::default(), Contracts::default()];
+        assert!(genesis(&accounts, &contracts).is_some());
+        contracts[1].reserves[0] = 1;
+        assert!(genesis(&accounts, &contracts).is_none());
+    }
+}

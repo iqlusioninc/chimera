@@ -1,5 +1,6 @@
 //! Runs every validator of both chains in one process, on a simulated network and clock.
 use crate::{
+    market::Contracts,
     merger::History,
     state::State,
     tx::{Request, Transfer},
@@ -48,6 +49,15 @@ pub struct World {
 impl World {
     /// Sets up the network. `accounts` are the initial balances on each chain.
     pub async fn new(context: &Context, accounts: [BTreeMap<PublicKey, u64>; 2]) -> Self {
+        Self::with_contracts(context, accounts, Default::default()).await
+    }
+
+    /// Like [`Self::new`], with swap pools, lending markets and assets that are on the other chain.
+    pub async fn with_contracts(
+        context: &Context,
+        accounts: [BTreeMap<PublicKey, u64>; 2],
+        contracts: [Contracts; 2],
+    ) -> Self {
         let keys: Vec<_> = (0..VALIDATORS as u64).map(PrivateKey::from_seed).collect();
         let peers: Vec<_> = keys.iter().map(|k| k.public_key()).collect();
         let config = simulated::Config {
@@ -76,6 +86,7 @@ impl World {
                 validators: peers,
                 graph: Graph::new(0..7, 1..8).expect("valid overlap"),
                 accounts,
+                contracts,
                 block_time: Duration::from_millis(100),
                 merge_timeout: Duration::from_millis(500),
                 patience: Duration::from_secs(10),
@@ -156,7 +167,8 @@ impl World {
         let _ = self.validators.iter().flatten().any(|v| v.transfer(transfer.clone()));
     }
 
-    /// Asks both chains for a merged block, through one validator that belongs to both.
+    /// Asks both chains for a merged block, or one to run a program, through one validator that
+    /// belongs to both.
     pub fn request(&self, request: &Request) {
         let shared = |v: &&Validator| v.bases.iter().all(Option::is_some);
         self.validators.iter().flatten().find(shared).expect("one is running").request(request);
