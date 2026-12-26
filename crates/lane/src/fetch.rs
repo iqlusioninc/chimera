@@ -1,6 +1,6 @@
 //! Fetching what is missing, and bounds on what faulty validators can make the others store and
 //! send.
-use crate::wire::{Content, Key, Signed};
+use crate::wire::{Content, Key, Record, Signed};
 use commonware_codec::EncodeSize as _;
 use commonware_cryptography::sha256::Digest;
 use std::{
@@ -194,23 +194,28 @@ pub(crate) struct Index {
 }
 
 impl Index {
-    /// Notes that a message was appended to the log.
-    pub fn append(&mut self, signed: &Signed) {
-        let (positions, bytes) = self.instances.entry(signed.key).or_default();
-        positions.push(self.next);
-        *bytes += signed.encode_size();
+    /// Notes that a record was appended to the log.
+    pub fn append(&mut self, record: &Record) {
+        if let Record::Message(signed) = record {
+            let (positions, bytes) = self.instances.entry(signed.key).or_default();
+            positions.push(self.next);
+            *bytes += signed.encode_size();
+        }
         self.next += 1;
     }
 
     /// Positions of all messages from `height` on, and their size. Stops after the instance that
-    /// exceeds `limit` bytes, so that there is progress whatever the size of an instance.
+    /// exceeds `limit` bytes, so that there is progress whatever the size of an instance, and
+    /// before heights that this validator skipped, since what follows would be of no use.
     pub fn from(&self, height: u64, limit: usize) -> (Vec<u64>, usize) {
         let (mut found, mut total) = (Vec::new(), 0);
         let first = Key { height, parent: Digest::from([0; 32]) };
-        for (positions, bytes) in self.instances.range(first..).map(|(_, stored)| stored) {
-            if total >= limit {
+        let mut next = height;
+        for (key, (positions, bytes)) in self.instances.range(first..) {
+            if total >= limit || key.height > next {
                 break;
             }
+            next = key.height.saturating_add(1);
             found.extend(positions);
             total += bytes;
         }

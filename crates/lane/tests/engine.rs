@@ -61,6 +61,7 @@ impl Application for Log {
         }
         self.blocks.lock().unwrap().push(block);
     }
+    fn restore(&mut self, _: Chain, _: &Key, _: Bytes) {}
 }
 
 struct Validator {

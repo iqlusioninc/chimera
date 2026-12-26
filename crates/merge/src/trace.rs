@@ -37,9 +37,11 @@ impl Certificate {
         let block = Block {
             chain: Asset::A,
             parent: Sha256::hash(&[b"any"]),
+            height: 1,
             lane_height: 0,
             transfers: vec![],
             joins: vec![],
+            state: None,
         };
         let finalization = certify(&block, &schemes(Asset::A)[..3]);
         Self { verifiers: ASSETS.map(|c| schemes(c).swap_remove(0)), finalization }
@@ -48,7 +50,15 @@ impl Certificate {
     fn claim(&self, chain: Asset, join: &Join) -> Claim {
         let (parent, finalization) = (Sha256::hash(&[b"any"]), self.finalization.clone());
         let joins = vec![join.clone()];
-        let block = Block { chain, parent, lane_height: 0, transfers: vec![], joins };
+        let block = Block {
+            chain,
+            parent,
+            height: 1,
+            lane_height: 0,
+            transfers: vec![],
+            joins,
+            state: None,
+        };
         Claim { request: join.request.id(), block, headers: vec![], finalization }
     }
 }
@@ -281,9 +291,11 @@ impl<'a> World<'a> {
         let block = Block {
             chain: if wrong { ASSETS[1 - chain.index()] } else { asset },
             parent: Sha256::hash(&[b"any"]),
+            height: state.height + 1,
             lane_height,
             transfers,
             joins,
+            state: None,
         };
         let result = state.execute(asset, &history, &block);
         let output = match &result {

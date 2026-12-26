@@ -103,9 +103,11 @@ fn claim(namespace: &[u8], requests: &[Request], users: u64) -> Claim {
     let block = Block {
         chain: Asset::A,
         parent: Sha256::hash(&[b"parent"]),
+        height: 1,
         lane_height: 0,
         transfers: vec![],
         joins: requests.iter().map(|r| state.join(Asset::A, r).unwrap()).collect(),
+        state: None,
     };
     let signers = schemes(namespace, 7);
     let round = Round::new(Epoch::zero(), View::new(5));
@@ -198,6 +200,19 @@ fn costs() {
     let wide = swap(0, 32, 0);
     part("verify a request with 64 signatures", &|| assert!(wide.verify()));
     time("submission: known, from a full block", &mut full, small.iter().map(of_block).collect());
+
+    // What every validator does with the state at a checkpoint, and a syncing one once.
+    for users in [10_000, 100_000, 500_000] {
+        let accounts = (0..2 * users as u64).map(|i| (Sha256::hash(&[&i.to_be_bytes()]), i));
+        let map: BTreeMap<Digest, u64> = accounts.collect();
+        let begin = Instant::now();
+        let bytes = map.encode();
+        for chunk in bytes.chunks(1 << 17) {
+            std::hint::black_box(Sha256::hash(&[chunk]));
+        }
+        let (time, size) = (begin.elapsed().as_secs_f64() * 1e3, bytes.len() as f64 / 1e6);
+        println!("commit to {} accounts: {time:.1} ms, {size:.1} MB", 2 * users);
+    }
 
     let key = Key { height: 1, parent: genesis };
     let have = |tips: usize| {
@@ -341,6 +356,7 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
             block_time: Duration::from_millis(200),
             merge_timeout: Duration::from_millis(500),
             patience: Duration::from_secs(5),
+            checkpoint: 256,
         };
         let traffic = TrafficLog::default();
         let quota = Quota::per_second(NZU32!(10_000));

@@ -6,10 +6,11 @@
 use crate::{
     merger::{MAX_PAYLOAD, Merger},
     state::State,
-    tx::{Asset, Block, Claim, MAX_ITEMS, MAX_VALIDATORS, Request, Scheme, Transfer},
+    sync::{Ask, Manifest, Snapshot, Sync},
+    tx::{Asset, Block, Claim, Header, MAX_ITEMS, MAX_VALIDATORS, Request, Scheme, Transfer},
 };
-use bytes::BufMut;
-use chimera_lane::{Chain, Mailbox as Lane};
+use bytes::{BufMut, Bytes};
+use chimera_lane::{Chain, Key, Mailbox as Lane};
 use commonware_actor::{
     Feedback,
     mailbox::{self, Policy},
@@ -40,7 +41,10 @@ use futures::{StreamExt as _, pin_mut};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     num::{NonZeroU64, NonZeroUsize},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 use tracing::{debug, error, info};
@@ -59,6 +63,11 @@ const MAX_POOL: usize = 4096;
 const RETRY: Duration = Duration::from_millis(200);
 /// How often to send waiting transactions again, since peers may have been offline.
 const REGOSSIP: Duration = Duration::from_secs(3);
+/// How long a validator may make no progress, or wait for a state sync to replace the blocks it
+/// misses, before it tries the other way as well.
+const STUCK: Duration = Duration::from_secs(5);
+/// States kept for others. A download takes a while, and a new state should not cut it off.
+const SNAPSHOTS: usize = 2;
 
 /// Digest of a chain's empty first block.
 pub fn genesis(chain: Chain) -> Digest {
@@ -74,6 +83,13 @@ enum Packet {
     Want(Digest),
     Transfer(Transfer),
     Request(Request),
+    /// Asks for the newest state after this height.
+    WantState(u64),
+    /// Offers a state.
+    State(Manifest),
+    /// Asks for a chunk of the state with this commitment.
+    WantChunk(Digest, u64),
+    Chunk(Digest, u64, Bytes),
 }
 
 impl Write for Packet {
@@ -95,6 +111,25 @@ impl Write for Packet {
                 3u8.write(buf);
                 request.write(buf);
             }
+            Self::WantState(height) => {
+                4u8.write(buf);
+                height.write(buf);
+            }
+            Self::State(manifest) => {
+                5u8.write(buf);
+                manifest.write(buf);
+            }
+            Self::WantChunk(state, index) => {
+                6u8.write(buf);
+                state.write(buf);
+                index.write(buf);
+            }
+            Self::Chunk(state, index, chunk) => {
+                7u8.write(buf);
+                state.write(buf);
+                index.write(buf);
+                chunk.write(buf);
+            }
         }
     }
 }
@@ -106,6 +141,12 @@ impl EncodeSize for Packet {
             Self::Want(digest) => digest.encode_size(),
             Self::Transfer(transfer) => transfer.encode_size(),
             Self::Request(request) => request.encode_size(),
+            Self::WantState(height) => height.encode_size(),
+            Self::State(manifest) => manifest.encode_size(),
+            Self::WantChunk(state, index) => state.encode_size() + index.encode_size(),
+            Self::Chunk(state, index, chunk) => {
+                state.encode_size() + index.encode_size() + chunk.encode_size()
+            }
         }
     }
 }
@@ -118,18 +159,28 @@ impl Read for Packet {
             1 => Ok(Self::Want(Digest::read(buf)?)),
             2 => Ok(Self::Transfer(Transfer::read(buf)?)),
             3 => Ok(Self::Request(Request::read(buf)?)),
+            4 => Ok(Self::WantState(u64::read(buf)?)),
+            5 => Ok(Self::State(Manifest::read(buf)?)),
+            6 => Ok(Self::WantChunk(Digest::read(buf)?, u64::read(buf)?)),
+            7 => {
+                let limit = RangeCfg::from(..=MAX_MESSAGE);
+                let (state, index) = (Digest::read(buf)?, u64::read(buf)?);
+                Ok(Self::Chunk(state, index, Bytes::read_cfg(buf, &limit)?))
+            }
             tag => Err(Error::InvalidEnum(tag)),
         }
     }
 }
 
 /// An entry of the chain's log.
-#[derive(Clone)]
+#[allow(clippy::large_enum_variant)] // Short-lived.
 enum Record {
     /// A block this validator may have voted for, or needs to execute.
     Block(Block),
     /// The chain finalized a block. It and its ancestors are earlier in the log.
     Finalized(Finalization<Scheme, Digest>),
+    /// A state that this validator continued from, without the blocks before it.
+    Snapshot(Snapshot),
 }
 
 impl Write for Record {
@@ -143,6 +194,10 @@ impl Write for Record {
                 1u8.write(buf);
                 finalization.write(buf);
             }
+            Self::Snapshot(snapshot) => {
+                2u8.write(buf);
+                snapshot.write(buf);
+            }
         }
     }
 }
@@ -152,6 +207,7 @@ impl EncodeSize for Record {
         1 + match self {
             Self::Block(block) => block.encode_size(),
             Self::Finalized(finalization) => finalization.encode_size(),
+            Self::Snapshot(snapshot) => snapshot.encode_size(),
         }
     }
 }
@@ -162,6 +218,7 @@ impl Read for Record {
         match u8::read(buf)? {
             0 => Ok(Self::Block(Block::read(buf)?)),
             1 => Ok(Self::Finalized(Finalization::read_cfg(buf, &MAX_VALIDATORS)?)),
+            2 => Ok(Self::Snapshot(Snapshot::read(buf)?)),
             tag => Err(Error::InvalidEnum(tag)),
         }
     }
@@ -190,12 +247,18 @@ impl Policy for Message {
 pub struct Base {
     sender: mailbox::Sender<Message>,
     finalized: Arc<Mutex<State>>,
+    synced: Arc<AtomicU64>,
 }
 
 impl Base {
     /// Accounts after the last finalized block that this validator has executed.
     pub fn finalized(&self) -> State {
         self.finalized.lock().expect("no panics while held").clone()
+    }
+
+    /// Height of the last state sync. Zero if this validator has executed every block itself.
+    pub fn synced(&self) -> u64 {
+        self.synced.load(Ordering::Relaxed)
     }
 
     /// Queues a payment and passes it on to the chain's validators.
@@ -257,6 +320,8 @@ pub struct Config {
     pub balances: BTreeMap<PublicKey, u64>,
     /// Shortest time between this validator starting a proposal and offering it. Paces the chain.
     pub block_time: Duration,
+    /// Blocks from one state commitment to the next.
+    pub checkpoint: u64,
     /// Storage partition, unique per chain and validator.
     pub partition: String,
     /// Page cache for the log.
@@ -305,7 +370,15 @@ struct Ledger {
     ahead: Option<Finalization<Scheme, Digest>>,
     /// Last finalized block that was executed.
     executed: Digest,
-    genesis: Digest,
+    /// Where the blocks here start: the first block, or the one whose state was synced last.
+    floor: (Digest, u64),
+    /// Largest height known to be finalized.
+    seen: u64,
+    checkpoint: u64,
+    /// Proofs for finalized states that were not executed yet, by height.
+    proofs: BTreeMap<u64, (Vec<Header>, Finalization<Scheme, Digest>)>,
+    /// Newest finalized states, by height.
+    snapshots: BTreeMap<u64, Snapshot>,
     /// Payments by payer, nonce and digest. One that cannot succeed must not block a corrected
     /// one with the same nonce.
     transfers: BTreeMap<(PublicKey, u64, Digest), Transfer>,
@@ -315,7 +388,12 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn new(chain: Chain, balances: BTreeMap<PublicKey, u64>, merger: Merger) -> Self {
+    fn new(
+        chain: Chain,
+        balances: BTreeMap<PublicKey, u64>,
+        merger: Merger,
+        checkpoint: u64,
+    ) -> Self {
         let genesis = genesis(chain);
         Self {
             asset: chain.into(),
@@ -328,7 +406,11 @@ impl Ledger {
             round: None,
             ahead: None,
             executed: genesis,
-            genesis,
+            floor: (genesis, 0),
+            seen: 0,
+            checkpoint,
+            proofs: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
             transfers: BTreeMap::new(),
             requests: BTreeMap::new(),
             records: Vec::new(),
@@ -364,15 +446,23 @@ impl Ledger {
         }
     }
 
+    /// The parent of a block, unless the blocks here do not reach down to it.
+    fn below(&mut self, digest: Digest) -> Result<Digest, Unknown> {
+        let (floor, height) = self.floor;
+        if digest == floor {
+            return Err(Unknown::Invalid);
+        }
+        let block = self.block(digest)?;
+        // Forks off below the last finalized block.
+        if block.height <= height { Err(Unknown::Invalid) } else { Ok(block.parent) }
+    }
+
     /// Accounts after a block, executing whatever lies between it and a known state.
     fn state(&mut self, digest: Digest) -> Result<&State, Unknown> {
         let (mut path, mut cursor) = (Vec::new(), digest);
         while !self.states.contains_key(&cursor) {
-            if cursor == self.genesis {
-                return Err(Unknown::Invalid); // Forks off below the finalized block.
-            }
             path.push(cursor);
-            cursor = self.block(cursor)?.parent;
+            cursor = self.below(cursor)?;
         }
         for digest in path.into_iter().rev() {
             let block = &self.blocks[&digest];
@@ -383,6 +473,9 @@ impl Ledger {
                 }
                 state.execute(self.asset, history, block).ok_or(Unknown::Invalid)
             })?;
+            if (block.height, block.state) != (state.height, state.commitment(self.checkpoint)) {
+                return Err(Unknown::Invalid);
+            }
             self.states.insert(digest, state);
         }
         Ok(&self.states[&digest])
@@ -416,7 +509,9 @@ impl Ledger {
                 .filter_map(|(_, r)| state.join(asset, r))
                 .take(MAX_ITEMS)
                 .collect();
-            Ok(Block { chain: asset, parent, lane_height, transfers, joins })
+            state.height += 1;
+            let (height, state) = (state.height, state.commitment(self.checkpoint));
+            Ok(Block { chain: asset, parent, height, lane_height, transfers, joins, state })
         })?;
         let digest = block.digest();
         self.arrived(block, true);
@@ -440,14 +535,17 @@ impl Ledger {
     fn finalize(&mut self) -> Result<Vec<Claim>, Unknown> {
         let Some(finalization) = self.ahead.clone() else { return Ok(Vec::new()) };
         let tip = finalization.proposal.payload;
+        self.seen = self.seen.max(self.block(tip)?.height);
         let (mut path, mut cursor) = (Vec::new(), tip);
         while cursor != self.finalized {
-            if cursor == self.genesis {
-                self.ahead = None;
-                return Err(Unknown::Invalid); // Conflicts with a finalized block.
-            }
             path.push(cursor);
-            cursor = self.block(cursor)?.parent;
+            cursor = match self.below(cursor) {
+                Err(Unknown::Invalid) => {
+                    self.ahead = None;
+                    return Err(Unknown::Invalid); // Conflicts with a finalized block.
+                }
+                below => below?,
+            };
         }
         self.ahead = None;
         if path.is_empty() {
@@ -459,6 +557,14 @@ impl Ledger {
         path.reverse();
         let mut claims = Vec::new();
         for (i, digest) in path.iter().enumerate() {
+            let block = &self.blocks[digest];
+            if block.state.is_some() && path.len() - i <= MAX_ITEMS {
+                let headers = path[i..].iter().map(|d| self.blocks[d].header()).collect();
+                self.proofs.insert(block.height, (headers, finalization.clone()));
+                while self.proofs.len() > SNAPSHOTS {
+                    self.proofs.pop_first();
+                }
+            }
             for join in &self.blocks[digest].joins {
                 let request = join.request.id();
                 let done = self.merger.with_history(self.chain, |h| h.settled(&request, u64::MAX));
@@ -482,12 +588,65 @@ impl Ledger {
         let tip = self.finalized;
         let state = self.state(tip)?.clone();
         self.executed = tip;
+        for (height, (headers, finalization)) in std::mem::take(&mut self.proofs) {
+            let state = self.states.get(&headers[0].digest());
+            if let Some(snapshot) = state.and_then(|s| Snapshot::new(s, headers, finalization)) {
+                self.keep(height, snapshot);
+            }
+        }
         self.states.retain(|digest, s| *digest == tip || s.height > state.height);
         self.transfers.retain(|(from, nonce, _), _| *nonce >= state.nonce(from));
         self.merger.with_history(self.chain, |history| {
             self.requests.retain(|id, _| !history.settled(id, state.lane_height));
         });
         Ok(Some(state))
+    }
+
+    fn keep(&mut self, height: u64, snapshot: Snapshot) {
+        self.snapshots.insert(height, snapshot);
+        while self.snapshots.len() > SNAPSHOTS {
+            self.snapshots.pop_first();
+        }
+    }
+
+    /// Height of the last block that was executed.
+    fn height(&self) -> u64 {
+        self.states[&self.executed].height
+    }
+
+    /// Whether to replace the missing blocks by a state sync. A newer state then surely exists.
+    fn far_behind(&self) -> bool {
+        self.seen > self.height().saturating_add(2 * self.checkpoint)
+    }
+
+    /// Continues from a proven state, unless this validator is as far already. Returns what the
+    /// lane needs to do the same.
+    fn restore(&mut self, snapshot: Snapshot) -> Option<(Key, Bytes)> {
+        let state = snapshot.state()?;
+        if state.height <= self.height() {
+            return None;
+        }
+        let digest = snapshot.manifest.block().digest();
+        let round = snapshot.manifest.finalization.round();
+        self.floor = (digest, state.height);
+        self.seen = self.seen.max(state.height);
+        // A finalized block above this one may be known, but not be executed.
+        let known = self.blocks.get(&self.finalized).is_some_and(|b| b.height >= state.height);
+        if !known {
+            self.finalized = digest;
+            self.round = self.round.max(Some(round));
+        }
+        self.ahead.take_if(|ahead| Some(ahead.round()) <= self.round);
+        self.executed = digest;
+        let next = Key { height: state.lane_height + 1, parent: state.lane_tip };
+        let settled = state.settled.encode();
+        self.requests.retain(|id, _| !state.settled.contains(id));
+        self.transfers.retain(|(from, nonce, _), _| *nonce >= state.nonce(from));
+        self.proofs.clear();
+        self.keep(state.height, snapshot.clone());
+        self.states = HashMap::from([(digest, state)]);
+        self.records.push(Record::Snapshot(snapshot));
+        Some((next, settled))
     }
 
     fn add_transfer(&mut self, transfer: Transfer) -> bool {
@@ -526,6 +685,7 @@ pub struct Actor<E> {
     lane: Lane,
     mailbox: mailbox::Receiver<Message>,
     finalized: Arc<Mutex<State>>,
+    synced: Arc<AtomicU64>,
 }
 
 impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
@@ -534,8 +694,9 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
         let (sender, mailbox) = mailbox::new(context.child("mailbox"), config.mailbox_size);
         let state = State::new(config.balances.clone());
         let finalized = Arc::new(Mutex::new(state));
-        let base = Base { sender, finalized: finalized.clone() };
-        (Self { context, config, merger, lane, mailbox, finalized }, base)
+        let synced = Arc::new(AtomicU64::new(0));
+        let base = Base { sender, finalized: finalized.clone(), synced: synced.clone() };
+        (Self { context, config, merger, lane, mailbox, finalized, synced }, base)
     }
 
     /// Replays the log and starts serving consensus.
@@ -543,10 +704,10 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
         self,
         network: (impl Sender<Name = PublicKey>, impl Receiver<Name = PublicKey>),
     ) -> Handle<()> {
-        let Self { context, config, merger, lane, mailbox, finalized } = self;
+        let Self { context, config, merger, lane, mailbox, finalized, synced } = self;
         context.spawn(move |context| async move {
-            let actor =
-                Self { context: context.child("log"), config, merger, lane, mailbox, finalized };
+            let log = context.child("log");
+            let actor = Self { context: log, config, merger, lane, mailbox, finalized, synced };
             if let Err(error) = actor.run(context, network).await {
                 error!(%error, "chain stopped");
             }
@@ -575,7 +736,12 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
             },
         )
         .await?;
-        let mut ledger = Ledger::new(self.config.chain, self.config.balances, self.merger);
+        let mut ledger = Ledger::new(
+            self.config.chain,
+            self.config.balances,
+            self.merger,
+            self.config.checkpoint,
+        );
         {
             let stream = journal.replay(0..journal.size(), BUFFER, ReadOptions::default()).await?;
             pin_mut!(stream);
@@ -592,6 +758,12 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                                 let _ = self.lane.submit(claim.encode());
                             }
                         }
+                        Record::Snapshot(snapshot) => {
+                            // The lane may not have heard of it before the restart.
+                            if let Some((next, settled)) = ledger.restore(snapshot) {
+                                let _ = self.lane.skip(ledger.chain, next, settled);
+                            }
+                        }
                     }
                 }
             }
@@ -601,6 +773,11 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
         let mut proposals: Vec<Proposal> = Vec::new();
         let mut checks: Vec<Check> = Vec::new();
         let mut wanted: HashSet<Digest> = HashSet::new();
+        let mut sync = Sync::new(ledger.asset);
+        let mut skip = None;
+        // Since when this validator has been far behind, and since when it made no progress.
+        let mut behind: Option<SystemTime> = None;
+        let mut stuck: Option<(SystemTime, u64)> = None;
         let mut retry = context.current() + RETRY;
         let mut regossip = context.current() + REGOSSIP;
         loop {
@@ -610,11 +787,15 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                 retry = now + RETRY;
                 wanted.clear(); // Ask again.
             }
+            behind = ledger.far_behind().then(|| behind.unwrap_or(now));
+            // Do not fetch blocks that a state sync is about to replace.
+            let replaced = behind.is_some_and(|since| now < since + STUCK);
             let mut missing = HashSet::new();
             let mut waiting = false;
             let mut note = |unknown: Unknown| {
                 waiting = true;
                 match unknown {
+                    Unknown::Missing(_) if replaced => {}
                     Unknown::Missing(digest) => {
                         missing.insert(digest);
                     }
@@ -627,7 +808,10 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                 Vec::new()
             });
             match ledger.execute() {
-                Ok(Some(state)) => *self.finalized.lock().expect("no panics while held") = state,
+                Ok(Some(state)) => {
+                    self.synced.store(ledger.floor.1, Ordering::Relaxed);
+                    *self.finalized.lock().expect("no panics while held") = state;
+                }
                 Ok(None) => {}
                 Err(unknown) => note(unknown),
             }
@@ -661,6 +845,20 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                 }
             }
 
+            let height = ledger.height();
+            stuck = match stuck {
+                _ if ledger.executed == ledger.finalized && ledger.ahead.is_none() => None,
+                Some((since, at)) if at == height => Some((since, at)),
+                _ => Some((now, height)),
+            };
+            let asks = if behind.is_some() || stuck.is_some_and(|(since, _)| now >= since + STUCK) {
+                waiting = true;
+                sync.step(height, now)
+            } else {
+                sync.stop();
+                Vec::new()
+            };
+
             // A vote promises that this validator can produce the block later.
             let records = std::mem::take(&mut ledger.records);
             if !records.is_empty() {
@@ -668,6 +866,19 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                     (journal, _) = journal.append(record).await?;
                 }
                 journal = journal.commit().await?;
+            }
+            // Only now, so that a restart finds the state that the lane continues from.
+            if let Some((next, settled)) = skip.take() {
+                let _ = self.lane.skip(ledger.chain, next, settled);
+            }
+            for ask in asks {
+                let (to, packet) = match ask {
+                    Ask::Offers(height) => (Recipients::All, Packet::WantState(height)),
+                    Ask::Chunk(peer, state, index) => {
+                        (Recipients::One(peer), Packet::WantChunk(state, index))
+                    }
+                };
+                let _ = sender.send(to, packet.encode(), true);
             }
             for claim in claims {
                 let request = claim.request;
@@ -762,6 +973,34 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                         Ok(Packet::Request(request)) => {
                             ledger.add_request(request);
                         }
+                        Ok(Packet::WantState(height)) => {
+                            if let Some((newest, snapshot)) = ledger.snapshots.last_key_value()
+                                && *newest > height
+                            {
+                                let packet = Packet::State(snapshot.manifest.clone()).encode();
+                                let _ = sender.send(Recipients::One(peer), packet, true);
+                            }
+                        }
+                        Ok(Packet::State(manifest)) => {
+                            sync.offer(&peer, manifest, |f| ledger.merger.certified(ledger.chain, f));
+                        }
+                        Ok(Packet::WantChunk(state, index)) => {
+                            let mut snapshots = ledger.snapshots.values();
+                            let snapshot =
+                                snapshots.find(|s| s.manifest.block().state == Some(state));
+                            if let Some(chunk) = snapshot.and_then(|s| s.chunk(index)) {
+                                let packet = Packet::Chunk(state, index, chunk).encode();
+                                let _ = sender.send(Recipients::One(peer), packet, true);
+                            }
+                        }
+                        Ok(Packet::Chunk(state, index, chunk)) => {
+                            let done = sync.chunk(state, index, chunk, context.current());
+                            if let Some(snapshot) = done {
+                                let height = snapshot.manifest.block().height;
+                                info!(chain = ?ledger.chain, height, "synced the state");
+                                skip = ledger.restore(snapshot);
+                            }
+                        }
                         Err(error) => debug!(?peer, %error, "undecodable packet"),
                     }
                 },
@@ -783,5 +1022,106 @@ impl Ledger {
             blocks.push(block.clone());
         }
         blocks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merger::{
+        Host,
+        tests::{certify, claim, request, schemes},
+    };
+    use crate::tx::Merge;
+    use chimera_lane::{Application as _, Decided, block_digest};
+    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+
+    const CHECKPOINT: u64 = 4;
+
+    fn ledger() -> Ledger {
+        let host = Host {
+            now: Box::new(|| SystemTime::UNIX_EPOCH),
+            connect: Box::new(|_| {}),
+            patience: Duration::ZERO,
+        };
+        let verifiers = [Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0));
+        let merger = Merger::new(host, verifiers, Sha256::hash(&[b"lane"]));
+        let balances = BTreeMap::from([(PrivateKey::from_seed(1).public_key(), 5)]);
+        Ledger::new(Chain::A, balances, merger, CHECKPOINT)
+    }
+
+    /// Extends the chain by `n` finalized blocks.
+    fn extend(ledger: &mut Ledger, n: u64) {
+        for _ in 0..n {
+            let block = ledger.build(ledger.finalized).unwrap();
+            let certificate = certify(&ledger.blocks[&block], &schemes(Asset::A)[..3]);
+            ledger.ahead = Some(certificate);
+            ledger.finalize().unwrap();
+            ledger.execute().unwrap();
+        }
+    }
+
+    #[test]
+    fn blocks_commit_to_the_state_at_checkpoints() {
+        let mut ledger = ledger();
+        for height in 1..=2 * CHECKPOINT {
+            let parent = ledger.finalized;
+            let digest = ledger.build(parent).unwrap();
+            let good = ledger.blocks[&digest].clone();
+            assert_eq!(good.height, height);
+            assert_eq!(good.state.is_some(), height % CHECKPOINT == 0);
+            let wrong = Some(Sha256::hash(&[b"other state"]));
+            let missing = good.state.map_or(wrong, |_| None);
+            for bad in [
+                Block { state: wrong, ..good.clone() },
+                Block { state: missing, ..good.clone() },
+                Block { height: height + 1, ..good.clone() },
+                Block { height: height - 1, ..good.clone() },
+            ] {
+                let digest = bad.digest();
+                ledger.arrived(bad, true);
+                assert_eq!(ledger.check(parent, digest), Ok(false), "height {height}");
+            }
+            assert_eq!(ledger.check(parent, digest), Ok(true));
+            extend(&mut ledger, 1);
+        }
+        assert_eq!(ledger.snapshots.keys().copied().collect::<Vec<_>>(), [4, 8]);
+    }
+
+    #[test]
+    fn a_chain_continues_from_a_snapshot() {
+        let (mut old, mut new) = (ledger(), ledger());
+        // A merged block that aborts a request.
+        let request = request(0);
+        let abort = |key: Key| {
+            let payload = Merge::Abort(claim(Asset::A, &request)).encode();
+            let digest = block_digest(&key, &payload);
+            Decided { chain: Chain::A, key, digest, payload, partner_bound: true }
+        };
+        let first = Key { height: 1, parent: Sha256::hash(&[b"lane"]) };
+        old.merger.decided(abort(first));
+        extend(&mut old, 9);
+        let fork = new.build(genesis(Chain::A)).unwrap();
+        let snapshot = old.snapshots[&8].clone();
+        let (next, settled) = new.restore(snapshot.clone()).unwrap();
+        assert_eq!((next.height, new.height(), new.floor.1), (2, 8, 8));
+        new.merger.restore(Chain::A, &next, settled);
+        // Both know that the request is settled, so doing it again has no effect.
+        for ledger in [&mut old, &mut new] {
+            ledger.merger.decided(abort(next));
+            let history = ledger.merger.history(Chain::A);
+            assert!(history.height == 2 && !history.resolutions.contains_key(&2));
+            assert!(history.settled(&request.id(), 1));
+        }
+        assert!(new.restore(snapshot).is_none(), "not ahead of it any more");
+        assert_eq!(new.check(genesis(Chain::A), fork), Ok(false), "forks off below");
+        // It executes what the others built on top, and can serve the state itself.
+        let tip = old.blocks[&old.finalized].clone();
+        new.arrived(tip.clone(), true);
+        assert_eq!(new.check(tip.parent, tip.digest()), Ok(true));
+        new.ahead = Some(certify(&tip, &schemes(Asset::A)[..3]));
+        new.finalize().unwrap();
+        assert_eq!(new.execute().unwrap(), old.states.get(&old.finalized).cloned());
+        assert_eq!(new.snapshots[&8], old.snapshots[&8]);
     }
 }

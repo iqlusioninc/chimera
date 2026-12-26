@@ -55,9 +55,12 @@ pub struct ChainStatus {
     pub height: u64,
     /// Merged blocks applied.
     pub merged_height: u64,
+    /// Height of the last state sync, or zero. The validator never saw some of the blocks before.
+    pub synced_height: u64,
     /// Accounts by public key.
     pub accounts: BTreeMap<String, Account>,
-    /// Whether each settled merge request took effect, by request id.
+    /// Whether each settled merge request took effect, by request id. Can lack those before the
+    /// last state sync.
     pub merges: BTreeMap<String, bool>,
 }
 
@@ -88,6 +91,7 @@ fn status(validator: &Validator) -> Status {
         let status = ChainStatus {
             height: state.height,
             merged_height: state.lane_height,
+            synced_height: base.synced(),
             accounts: state.balances.keys().map(|k| (hex(&k.encode()), account(k))).collect(),
             merges: applied.map(|(_, r)| (hex(&r.request), r.writes.is_some())).collect(),
         };

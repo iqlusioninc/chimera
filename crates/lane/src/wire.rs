@@ -1,4 +1,5 @@
 use bytes::{BufMut, Bytes};
+use chimera_hpaxos::Chain;
 use commonware_codec::{Buf, Encode, EncodeSize, Error, RangeCfg, Read, ReadExt, Write};
 use commonware_cryptography::{
     Hasher, Sha256, Signer as _, Verifier as _,
@@ -86,6 +87,28 @@ fn unsigned(key: &Key, signer: u32, content: &Content, refs: &Vec<Digest>) -> Ve
     content.write(&mut buf);
     refs.write(&mut buf);
     buf
+}
+
+/// An entry of a node's log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    /// A message that the node took in or signed.
+    Message(Signed),
+    /// The node continued a chain from proven application state, without the blocks below.
+    Skip {
+        /// The chain.
+        chain: Chain,
+        /// The next instance it has to decide.
+        next: Key,
+        /// What the application restored.
+        state: Bytes,
+    },
+}
+
+impl From<Signed> for Record {
+    fn from(signed: Signed) -> Self {
+        Self::Message(signed)
+    }
 }
 
 /// A summary of what a node knows about an instance, so that peers can fill gaps.
@@ -211,6 +234,48 @@ impl Read for Signed {
             refs: read_ids(buf)?,
             signature: Signature::read(buf)?,
         })
+    }
+}
+
+impl Write for Record {
+    fn write(&self, buf: &mut impl BufMut) {
+        match self {
+            Self::Message(signed) => {
+                0u8.write(buf);
+                signed.write(buf);
+            }
+            Self::Skip { chain, next, state } => {
+                1u8.write(buf);
+                (*chain == Chain::B).write(buf);
+                next.write(buf);
+                state.write(buf);
+            }
+        }
+    }
+}
+
+impl EncodeSize for Record {
+    fn encode_size(&self) -> usize {
+        1 + match self {
+            Self::Message(signed) => signed.encode_size(),
+            Self::Skip { next, state, .. } => 1 + next.encode_size() + state.encode_size(),
+        }
+    }
+}
+
+impl Read for Record {
+    /// Largest payload in bytes.
+    type Cfg = usize;
+    fn read_cfg(buf: &mut impl Buf, max: &usize) -> Result<Self, Error> {
+        match u8::read(buf)? {
+            0 => Ok(Self::Message(Signed::read_cfg(buf, max)?)),
+            1 => Ok(Self::Skip {
+                chain: if bool::read(buf)? { Chain::B } else { Chain::A },
+                next: Key::read(buf)?,
+                state: Bytes::read_cfg(buf, &RangeCfg::from(..))?,
+            }),
+            tag => Err(Error::InvalidEnum(tag)),
+        }
     }
 }
 

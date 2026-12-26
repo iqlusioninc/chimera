@@ -1,6 +1,6 @@
 use crate::{
     fetch::{Allowance, Area, Fetch, Index},
-    wire::{Content, Have, Key, MAX_REFS, Packet, Signed, block_digest},
+    wire::{Content, Have, Key, MAX_REFS, Packet, Record, Signed, block_digest},
 };
 use bytes::Bytes;
 use chimera_hpaxos::{Acceptor, Ballot, Body, Chain, Draft, Graph, Message};
@@ -49,6 +49,10 @@ pub trait Application: Send + 'static {
     /// Applies a chain's next block. Called in height order for each chain this validator
     /// belongs to, and again from height 1 after a restart.
     fn decided(&mut self, block: Decided);
+
+    /// Replaces everything it knows about `chain` with `state`, which includes the effect of all
+    /// blocks below `next`. Follows a call to [`Node::skip`], and again after a restart.
+    fn restore(&mut self, chain: Chain, next: &Key, state: Bytes);
 }
 
 /// What became of an item for a future block.
@@ -116,7 +120,7 @@ pub enum Target {
 #[derive(Debug, Default)]
 pub struct Output {
     /// Append these to the log.
-    pub records: Vec<Signed>,
+    pub records: Vec<Record>,
     /// Make the log durable before sending anything.
     pub sync: bool,
     /// Then send the messages at these positions of the log. The first record ever is at zero.
@@ -235,7 +239,7 @@ impl<A: Application> Node<A> {
     /// # Panics
     ///
     /// If the signer is not a validator, or the log is not from this node.
-    pub fn new(config: Config, app: A, log: Vec<Signed>, now: SystemTime) -> Self {
+    pub fn new(config: Config, app: A, log: Vec<Record>, now: SystemTime) -> Self {
         let public = config.signer.public_key();
         let me = config.validators.iter().position(|v| *v == public).expect("not a validator");
         assert!(config.graph.is_acceptor(me), "validator belongs to neither chain");
@@ -267,8 +271,15 @@ impl<A: Application> Node<A> {
         // A crash can cut off the message for whose sake a conflicting one was taken in. Then
         // nothing relied on it yet, so set it aside until something does.
         let mut aside: BTreeMap<Key, Area> = BTreeMap::new();
-        for signed in log {
-            node.index.append(&signed);
+        for record in log {
+            node.index.append(&record);
+            let signed = match record {
+                Record::Message(signed) => signed,
+                Record::Skip { chain, next, state } => {
+                    node.jump(chain, next, state);
+                    continue;
+                }
+            };
             let key = signed.key;
             // Finished instances may have been dropped again during replay.
             let Some(instance) = node.instances.get_mut(&key) else { continue };
@@ -328,6 +339,49 @@ impl<A: Application> Node<A> {
             self.tick(now);
         }
         new
+    }
+
+    /// Continues `chain` at `next` without the blocks below. Does nothing if this validator is
+    /// not behind, or not in the chain.
+    ///
+    /// The caller must have proof that the chain decided the block below `next`, and that the
+    /// blocks up to it have the effect `state`. For the skipped blocks this validator never votes
+    /// again, so what it said about them before stays true.
+    pub fn skip(&mut self, chain: Chain, next: Key, state: Bytes, now: SystemTime) {
+        if self.jump(chain, next, state.clone()) {
+            info!(?chain, height = next.height, "skipped blocks");
+            // It has to be in the log before any vote on what follows. Otherwise a restart would
+            // not find the instances of those votes, and forget them.
+            self.record(Record::Skip { chain, next, state });
+            self.output.sync = true;
+            self.fetch = None;
+            for key in self.active() {
+                self.announce(key, Target::All, false);
+            }
+        }
+        self.tick(now);
+    }
+
+    /// Moves a chain ahead, and returns whether it did.
+    fn jump(&mut self, chain: Chain, next: Key, state: Bytes) -> bool {
+        let cursor = &mut self.cursors[chain.index()];
+        if cursor.is_none_or(|key| key.height >= next.height) {
+            return false;
+        }
+        *cursor = Some(next);
+        self.open(next);
+        self.app.restore(chain, &next, state);
+        // Nobody will finish the instances that were skipped.
+        let low = self.active().iter().map(|k| k.height).min().unwrap_or(0);
+        self.instances.retain(|key, _| key.height >= low);
+        // The partner chain may have finished this height already.
+        self.advance(next);
+        true
+    }
+
+    fn record(&mut self, record: Record) {
+        self.index.append(&record);
+        self.output.records.push(record);
     }
 
     /// Handles a packet from an authenticated peer.
@@ -736,8 +790,9 @@ impl<A: Application> Node<A> {
                     let mut draft = None;
                     for (id, signed) in history {
                         draft = instance.adopt(id, signed.clone());
-                        self.index.append(&signed);
-                        self.output.records.push(signed);
+                        let record = Record::Message(signed);
+                        self.index.append(&record);
+                        self.output.records.push(record);
                     }
                     self.vote(key, draft);
                     signer = 0; // This may have completed anyone's history.
@@ -785,8 +840,7 @@ impl<A: Application> Node<A> {
         );
         instance.signed.insert(message.id, signed.clone());
         let draft = instance.acceptor.sent(message).expect("own message is valid");
-        self.index.append(&signed);
-        self.output.records.push(signed.clone());
+        self.record(Record::Message(signed.clone()));
         self.output.sync = true;
         self.broadcast(Packet::Message(signed));
         draft

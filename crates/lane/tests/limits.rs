@@ -31,6 +31,7 @@ impl Application for App {
         vec![]
     }
     fn decided(&mut self, _: Decided) {}
+    fn restore(&mut self, _: Chain, _: &Key, _: Bytes) {}
 }
 
 fn private(i: usize) -> PrivateKey {
@@ -47,6 +48,10 @@ fn key() -> Key {
 
 /// Validator 0 of eight, where chain A is 0..7 and chain B is 1..8.
 fn node(log: Vec<Signed>) -> Node<App> {
+    restart(log.into_iter().map(Record::from).collect())
+}
+
+fn restart(log: Vec<Record>) -> Node<App> {
     let config = Config {
         namespace: NAMESPACE.to_vec(),
         signer: private(0),
@@ -81,7 +86,15 @@ fn proposals() -> [Signed; 2] {
 fn deliver(node: &mut Node<App>, message: &Signed) -> Vec<Signed> {
     let from = peer(message.signer as usize);
     node.receive(&from, Packet::Message(message.clone()), START);
-    node.take_output().records
+    messages(node.take_output())
+}
+
+fn messages(output: Output) -> Vec<Signed> {
+    let message = |record| match record {
+        Record::Message(signed) => Some(signed),
+        Record::Skip { .. } => None,
+    };
+    output.records.into_iter().filter_map(message).collect()
 }
 
 #[test]
@@ -290,7 +303,8 @@ fn a_fetched_conflict_is_not_requested_again() {
         node.receive(&peer(3), Packet::Message(message.clone()), START);
     }
     let output = node.take_output();
-    assert!(output.records.contains(&high) && output.records.contains(&vote));
+    let has = |m: &Signed| output.records.contains(&m.clone().into());
+    assert!(has(&high) && has(&vote));
     let requests = output.packets.iter().filter(|(_, p)| matches!(p, Packet::Request(..)));
     assert_eq!(requests.count(), 0);
 }
@@ -310,4 +324,37 @@ fn whole_blocks_count_toward_the_limit_on_answers() {
     let answers = ask(3, 1);
     assert_eq!(answers, vec![(peer(3), vec![0, 1]); 16], "4 MiB");
     assert!(ask(4, 2).iter().all(|(_, positions)| positions.is_empty()), "nothing there yet");
+}
+
+/// After skipping blocks, a validator that restarts still knows how it voted since.
+#[test]
+fn votes_after_a_skip_survive_a_restart() {
+    let next = Key { height: 9, parent: Sha256::hash(&[b"block 8"]) };
+    let sign = |signer: usize, content| {
+        Signed::sign(NAMESPACE, &private(signer), signer as u32, next, content, vec![])
+    };
+    // Validator 1 leads round 0 of height 9, too, and proposes twice.
+    let [low, high] =
+        [1u64, 2].map(|i| sign(1, Content::Proposal { round: 0, payload: i.encode() }));
+    let mut first = node(vec![]);
+    let state = Bytes::from_static(b"state");
+    first.skip(Chain::A, next, state.clone(), START);
+    assert_eq!(first.cursor(Chain::A), Some(next));
+    let output = first.take_output();
+    let skip = Record::Skip { chain: Chain::A, next, state: state.clone() };
+    assert!(output.sync && output.records == [skip.clone()], "durable before any vote");
+    let voted = deliver(&mut first, &low);
+    assert_eq!(voted.len(), 2, "the proposal and a vote");
+    // It is no longer behind, or was not in the chain.
+    let earlier = Key { height: 4, ..next };
+    for (chain, key) in [(Chain::A, next), (Chain::A, earlier), (Chain::B, next)] {
+        first.skip(chain, key, state.clone(), START);
+        assert_eq!(first.take_output().records, []);
+        assert_eq!(first.cursor(Chain::A), Some(next));
+    }
+    let log = [skip].into_iter().chain(voted.into_iter().map(Record::from)).collect();
+    let mut again = restart(log);
+    assert_eq!(again.cursor(Chain::A), Some(next));
+    let _ = again.take_output();
+    assert_eq!(deliver(&mut again, &high), [], "no second vote in the round");
 }
