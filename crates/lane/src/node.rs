@@ -1,19 +1,27 @@
-use crate::wire::{Content, Have, Key, MAX_REFS, Packet, Signed, block_digest};
+use crate::{
+    fetch::{Allowance, Area},
+    wire::{Content, Have, Key, MAX_REFS, Packet, Signed, block_digest},
+};
 use bytes::Bytes;
-use chimera_hpaxos::{Acceptor, Ballot, Body, Chain, Draft, Graph, InsertError, Message};
+use chimera_hpaxos::{Acceptor, Ballot, Body, Chain, Draft, Graph, Message};
 use commonware_cryptography::{
     Signer as _,
     ed25519::{PrivateKey, PublicKey},
     sha256::Digest,
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     time::{Duration, SystemTime},
 };
 use tracing::{debug, info, warn};
 
-/// Messages from one signer that may wait for missing references, per instance.
-const MAX_PENDING_PER_SIGNER: usize = 256;
+/// Items accepted from each peer per second. Checking one can be expensive.
+const SUBMISSIONS: u32 = 100;
+/// Summaries answered for each peer per second.
+const SUMMARIES: u32 = 1000;
+/// Requested messages sent to each peer per second.
+const REPLIES: u32 = 4096;
 
 /// The replicated application above the lane.
 pub trait Application: Send + 'static {
@@ -99,8 +107,11 @@ struct Instance {
     acceptor: Acceptor<Digest>,
     /// Signed form of every message the acceptor knows.
     signed: HashMap<Digest, Signed>,
-    /// Authentic messages waiting for references or for a later round.
-    waiting: BTreeMap<Digest, Signed>,
+    /// For each signer, authentic messages waiting for references or for a later round.
+    waiting: Vec<Area>,
+    /// Signers that broke the rules. Their messages are only taken in as part of the history of
+    /// someone else's.
+    distrusted: Vec<bool>,
     round: u64,
     /// When the round ends. `None` while the instance is idle.
     deadline: Option<SystemTime>,
@@ -114,10 +125,64 @@ struct Instance {
     proposed: Option<u64>,
 }
 
+/// Whether to take in a message.
+enum Verdict {
+    /// Yes, after everything it references.
+    Adopt,
+    /// Only if someone else's message references it, because its signer sent a conflicting one.
+    Conflict,
+    /// Never. It, or something it references, breaks the rules.
+    Invalid(&'static str),
+}
+
 impl Instance {
-    fn has(&self, id: &Digest) -> bool {
-        self.signed.contains_key(id) || self.waiting.contains_key(id)
+    /// Judges the last message of `history`, which starts with the messages it needs first.
+    fn judge(&self, history: &[(Digest, Signed)]) -> Verdict {
+        let mut dag = Cow::Borrowed(self.acceptor.dag());
+        for (i, (_, signed)) in history.iter().enumerate() {
+            let message = to_message(signed);
+            let info = match dag.evaluate(message.signer, message.body, &message.refs) {
+                Ok(info) => info,
+                Err(error) => {
+                    debug!(?error, "invalid message");
+                    return Verdict::Invalid("invalid message");
+                }
+            };
+            if let Err(why) = dag.check_conduct(&message, &info) {
+                return Verdict::Invalid(why);
+            }
+            if i + 1 < history.len() {
+                dag.to_mut().insert(message).expect("just evaluated");
+            } else if dag.conflicts(&message, &info) {
+                return Verdict::Conflict;
+            }
+        }
+        Verdict::Adopt
     }
+
+    /// Adds a message whose references are known, and returns the vote it calls for.
+    fn adopt(&mut self, id: Digest, signed: Signed) -> Option<Draft<Digest>> {
+        let draft = self.acceptor.receive(to_message(&signed)).expect("judged");
+        self.signed.insert(id, signed);
+        for area in &mut self.waiting {
+            area.adopted(&id);
+        }
+        draft
+    }
+
+    fn distrust(&mut self, signer: usize) {
+        self.distrusted[signer] = true;
+        self.waiting[signer].clear();
+    }
+}
+
+/// How much a peer may still ask for.
+struct Peer {
+    /// Whether it sent a forged message, which correct validators never pass on.
+    ignored: bool,
+    submissions: Allowance,
+    summaries: Allowance,
+    replies: Allowance,
 }
 
 /// One validator's lane state.
@@ -128,6 +193,7 @@ pub struct Node<A> {
     instances: BTreeMap<Key, Instance>,
     /// Next undecided instance of each chain this validator belongs to.
     cursors: [Option<Key>; 2],
+    peers: Vec<Peer>,
     heartbeat: SystemTime,
     /// Time of the last call that passed one.
     now: SystemTime,
@@ -146,33 +212,54 @@ impl<A: Application> Node<A> {
         assert!(config.graph.is_acceptor(me), "validator belongs to neither chain");
         let first = Key { height: 1, parent: config.genesis };
         let cursors = Chain::ALL.map(|c| config.graph.is_member(c, me).then_some(first));
+        let peer = |_| Peer {
+            ignored: false,
+            submissions: Allowance::new(SUBMISSIONS, now),
+            summaries: Allowance::new(SUMMARIES, now),
+            replies: Allowance::new(REPLIES, now),
+        };
+        let peers = (0..config.validators.len()).map(peer).collect();
         let mut node = Self {
             config,
             me,
             app,
             instances: BTreeMap::new(),
             cursors,
+            peers,
             heartbeat: now,
             now,
             output: Output::default(),
         };
         node.open(first);
+        // A crash can cut off the message for whose sake a conflicting one was taken in. Then
+        // nothing relied on it yet, so set it aside until something does.
+        let mut aside: BTreeMap<Key, Area> = BTreeMap::new();
         for signed in log {
             let key = signed.key;
             // Finished instances may have been dropped again during replay.
-            if let Some(instance) = node.instances.get_mut(&key) {
-                let message = to_message(&signed);
+            let Some(instance) = node.instances.get_mut(&key) else { continue };
+            let (id, signer) = (signed.id(), signed.signer);
+            if instance.signed.contains_key(&id) {
+                continue;
+            }
+            let area = aside.entry(key).or_default();
+            area.insert(id, signed, &instance.signed);
+            let history = area.history(id, &instance.signed).expect("log out of order");
+            if signer as usize != me && matches!(instance.judge(&history), Verdict::Conflict) {
+                continue;
+            }
+            for (id, signed) in history {
                 if let Content::Proposal { round, .. } = signed.content {
                     instance.round = instance.round.max(round);
                     if signed.signer as usize == me {
                         instance.proposed = instance.proposed.max(Some(round));
                     }
                 }
-                instance.signed.insert(message.id, signed);
+                area.adopted(&id);
                 // A vote drafted here is either next in the log or was never sent.
-                let _ = instance.acceptor.receive(message).expect("log out of order");
-                node.advance(key);
+                let _ = instance.adopt(id, signed);
             }
+            node.advance(key);
         }
         for key in node.instances.keys().copied().collect::<Vec<_>>() {
             let instance = node.instances.get_mut(&key).expect("listed");
@@ -213,19 +300,30 @@ impl<A: Application> Node<A> {
     pub fn receive(&mut self, from: &PublicKey, packet: Packet, now: SystemTime) {
         self.now = now;
         let Some(peer) = self.config.validators.iter().position(|v| v == from) else { return };
+        let limits = &mut self.peers[peer];
+        if limits.ignored {
+            return;
+        }
         match packet {
-            Packet::Message(signed) => self.on_message(from, signed),
-            Packet::Have(have) => self.on_have(from, peer, have, now),
+            Packet::Message(signed) => self.on_message(from, peer, signed),
+            Packet::Have(have) => {
+                if limits.summaries.take(now) {
+                    self.on_have(from, peer, have, now);
+                }
+            }
             Packet::Request(key, ids) => {
                 if let Some(instance) = self.instances.get(&key) {
-                    for signed in ids.iter().filter_map(|id| instance.signed.get(id)) {
+                    let known = ids.iter().filter_map(|id| instance.signed.get(id));
+                    for signed in known.take_while(|_| limits.replies.take(now)) {
                         let packet = Packet::Message(signed.clone());
                         self.output.packets.push((Target::One(from.clone()), packet));
                     }
                 }
             }
             Packet::Submit(item) => {
-                let _ = self.app.submit(item);
+                if limits.submissions.take(now) {
+                    let _ = self.app.submit(item);
+                }
             }
         }
         self.tick(now);
@@ -260,7 +358,10 @@ impl<A: Application> Node<A> {
             let length = self.round_length(round);
             let instance = self.instances.get_mut(&key).expect("open instance");
             let Some(deadline) = instance.deadline else {
-                if work || !instance.signed.is_empty() || !instance.waiting.is_empty() {
+                if work
+                    || !instance.signed.is_empty()
+                    || instance.waiting.iter().any(|area| !area.is_empty())
+                {
                     self.enter(key, round, now);
                 } else {
                     self.propose(key);
@@ -294,7 +395,9 @@ impl<A: Application> Node<A> {
         self.instances.entry(key).or_insert_with(|| Instance {
             acceptor: Acceptor::new(me, graph.clone()),
             signed: HashMap::new(),
-            waiting: BTreeMap::new(),
+            waiting: (0..n).map(|_| Area::default()).collect(),
+            // Everything this validator signed is in its log already.
+            distrusted: (0..n).map(|i| i == me).collect(),
             round: 0,
             deadline: None,
             expired: false,
@@ -374,41 +477,70 @@ impl<A: Application> Node<A> {
         }
     }
 
-    /// References of `messages` that this node has never received.
-    fn unknown_refs<'a>(
-        instance: &Instance,
-        messages: impl Iterator<Item = &'a Signed>,
-    ) -> Vec<Digest> {
-        messages.flat_map(|m| &m.refs).filter(|r| !instance.has(r)).copied().collect()
-    }
-
-    fn on_message(&mut self, from: &PublicKey, signed: Signed) {
+    fn on_message(&mut self, from: &PublicKey, peer: usize, signed: Signed) {
         let key = signed.key;
         let Some(instance) = self.instances.get(&key) else { return };
-        let id = signed.id();
-        if instance.has(&id) {
+        let (id, signer) = (signed.id(), signed.signer as usize);
+        if instance.signed.contains_key(&id) {
             return;
         }
-        let signer = signed.signer as usize;
-        let Some(public) = self.config.validators.get(signer) else { return };
-        if !signed.verify(&self.config.namespace, public) {
-            warn!(?from, "bad signature");
-            return;
-        }
-        if let Content::Proposal { round, payload } = &signed.content
-            && (self.leader(key.height, *round) != signer || !self.app.verify(&key, payload))
+        // Hold it for every signer whose messages need it, and for its own unless that broke the
+        // rules or this is a proposal from far ahead.
+        let n = self.config.validators.len();
+        let mut areas: Vec<usize> = (0..n).filter(|&i| instance.waiting[i].wants(&id)).collect();
+        let far = instance.round.saturating_add(n as u64);
+        let mut conflict = false;
+        let early = matches!(signed.content, Content::Proposal { round, .. } if round > far);
+        if signer < n
+            && !early
+            && !instance.distrusted[signer]
+            && !instance.waiting[signer].contains(&id)
+            && !areas.contains(&signer)
         {
-            debug!(signer, round, "rejected proposal");
+            let ready = signed.refs.iter().all(|r| instance.signed.contains_key(r));
+            let judged = ready.then(|| instance.judge(&[(id, signed.clone())]));
+            conflict = matches!(judged, Some(Verdict::Conflict));
+            if !conflict {
+                areas.push(signer);
+            }
+        }
+        if areas.is_empty() && !conflict {
             return;
         }
-        let queued = instance.waiting.values().filter(|m| m.signer == signed.signer).count();
-        if queued >= MAX_PENDING_PER_SIGNER {
+        let public = self.config.validators.get(signer);
+        if !public.is_some_and(|public| signed.verify(&self.config.namespace, public)) {
+            warn!(?from, "forged message, ignoring this peer from now on");
+            self.peers[peer].ignored = true;
             return;
         }
-        self.instances.get_mut(&key).expect("checked").waiting.insert(id, signed);
-        self.settle(key);
+        let valid = match &signed.content {
+            Content::Proposal { round, payload } => {
+                self.leader(key.height, *round) == signer && self.app.verify(&key, payload)
+            }
+            Content::Vote => true,
+        };
+        let instance = self.instances.get_mut(&key).expect("checked");
+        if !valid {
+            // Whoever references it broke the rules as well.
+            debug!(signer, "rejected proposal");
+            instance.distrust(signer);
+            areas.into_iter().for_each(|i| instance.distrust(i));
+            return;
+        }
+        if conflict {
+            instance.distrust(signer);
+        }
+        for i in &areas {
+            instance.waiting[*i].insert(id, signed.clone(), &instance.signed);
+        }
+        // With a gap below it, it cannot complete anything.
+        let gap = |i: &usize| signed.refs.iter().any(|r| instance.waiting[*i].wants(r));
+        if areas.iter().any(|i| !gap(i)) {
+            self.settle(key);
+        }
         if let Some(instance) = self.instances.get(&key) {
-            let missing = Self::unknown_refs(instance, instance.waiting.get(&id).into_iter());
+            let missing = |r: &&Digest| areas.iter().any(|i| instance.waiting[*i].wants(r));
+            let missing = signed.refs.iter().filter(missing).copied().collect();
             self.request(from, key, missing);
         }
     }
@@ -422,8 +554,12 @@ impl<A: Application> Node<A> {
 
         // Ask again for every gap, since earlier requests or replies may have been lost.
         let instance = &self.instances[&key];
-        let mut wanted = Self::unknown_refs(instance, instance.waiting.values());
-        wanted.extend(have.tips.iter().filter(|tip| !instance.has(tip)));
+        // Every signer gets the same share, so that no one crowds out the others.
+        let share = MAX_REFS / (self.config.validators.len() + 1);
+        let held = |id: &Digest| instance.waiting.iter().any(|area| area.contains(id));
+        let new = |id: &&Digest| !instance.signed.contains_key(id) && !held(id);
+        let mut wanted: Vec<Digest> = have.tips.iter().filter(new).take(share).copied().collect();
+        wanted.extend(instance.waiting.iter().flat_map(|area| area.wanted().take(share)));
         self.request(from, key, wanted);
         let instance = &self.instances[&key];
         let behind = have.round < instance.round
@@ -436,25 +572,37 @@ impl<A: Application> Node<A> {
         }
     }
 
-    /// Adds every waiting message whose references are known, voting as needed.
+    /// Takes in every waiting message whose references are known, voting as needed.
     fn settle(&mut self, key: Key) {
-        loop {
-            let Some(instance) = self.instances.get_mut(&key) else { return };
-            let round = instance.round;
-            let ready = instance.waiting.iter().find(|(_, m)| {
-                m.refs.iter().all(|r| instance.signed.contains_key(r))
-                    && !matches!(m.content, Content::Proposal { round: r, .. } if r > round)
-            });
-            let Some(id) = ready.map(|(id, _)| *id) else { break };
-            let signed = instance.waiting.remove(&id).expect("just found");
-            match instance.acceptor.receive(to_message(&signed)) {
-                Ok(draft) => {
-                    instance.signed.insert(id, signed.clone());
-                    self.output.records.push(signed);
+        let mut signer = 0;
+        while let Some(instance) = self.instances.get_mut(&key)
+            && signer < instance.waiting.len()
+        {
+            let area = &instance.waiting[signer];
+            let ready = area.complete(signer as u32, instance.round, &instance.signed);
+            let Some(history) = ready else {
+                signer += 1;
+                continue;
+            };
+            match instance.judge(&history) {
+                Verdict::Adopt => {
+                    // Vote only once all of it is in.
+                    let mut draft = None;
+                    for (id, signed) in history {
+                        draft = instance.adopt(id, signed.clone());
+                        self.output.records.push(signed);
+                    }
                     self.vote(key, draft);
+                    signer = 0; // This may have completed anyone's history.
                 }
-                Err(InsertError::Invalid(why)) => debug!(signer = signed.signer, why, "invalid"),
-                Err(InsertError::Missing(_)) => unreachable!("references checked"),
+                Verdict::Conflict => {
+                    warn!(signer, "validator sent conflicting messages");
+                    instance.distrust(signer);
+                }
+                Verdict::Invalid(why) => {
+                    warn!(signer, why, "validator broke the rules");
+                    instance.distrust(signer);
+                }
             }
         }
         self.advance(key);
@@ -472,6 +620,10 @@ impl<A: Application> Node<A> {
         let signed = Signed::sign(namespace, signer, self.me as u32, key, content, refs);
         let message = to_message(&signed);
         let instance = self.instances.get_mut(&key).expect("open instance");
+        debug_assert!(
+            matches!(instance.judge(&[(message.id, signed.clone())]), Verdict::Adopt),
+            "own message breaks the rules"
+        );
         instance.signed.insert(message.id, signed.clone());
         let draft = instance.acceptor.sent(message).expect("own message is valid");
         self.output.records.push(signed.clone());

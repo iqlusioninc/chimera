@@ -26,6 +26,7 @@
 
 mod acceptor;
 mod bits;
+mod conduct;
 mod dag;
 mod graph;
 #[cfg(test)]

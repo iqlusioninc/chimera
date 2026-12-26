@@ -1,10 +1,11 @@
 //! Whole engines on a simulated network, with real signatures and a real write-ahead log.
 use bytes::Bytes;
 use chimera_lane::*;
-use commonware_codec::Encode as _;
+use commonware_codec::{Decode as _, Encode as _};
 use commonware_cryptography::{
     Hasher as _, Sha256, Signer as _,
     ed25519::{PrivateKey, PublicKey},
+    sha256::Digest,
 };
 use commonware_p2p::{
     Receiver as _, Recipients, Sender as _,
@@ -429,4 +430,140 @@ fn a_validator_that_ran_ahead_does_not_block_the_others() {
         cluster.wait(Chain::A, 1).await;
         cluster.assert_atomic();
     });
+}
+
+/// Runs chain A with exactly a quorum of honest validators, while faulty validator 1, the leader of
+/// round 0, sends `messages` to each of `victims`.
+fn flooded(seed: u64, victims: &[usize], messages: impl Fn(&Config) -> Vec<Signed>) {
+    run(seed, |context| async move {
+        let mut cluster = Cluster::new(&context, 10).await;
+        let honest = [0, 2, 3, 4, 5];
+        for i in honest {
+            cluster.start(i).await;
+        }
+        let (mut sender, mut receiver) = cluster.network(1).await;
+        let config = cluster.config(1);
+        let flood = messages(&config);
+        for i in victims {
+            for message in &flood {
+                let bytes = Packet::Message(message.clone()).encode();
+                sender.send(Recipients::One(config.validators[*i].clone()), bytes, true);
+            }
+        }
+        // Validator 1 also answers requests, so that nobody waits for what it withholds.
+        context.child("faulty").spawn(|_| async move {
+            while let Ok((peer, bytes)) = receiver.recv().await {
+                let Ok(Packet::Request(_, ids)) = Packet::decode_cfg(bytes, &MAX_PAYLOAD) else {
+                    continue;
+                };
+                for message in flood.iter().filter(|m| ids.contains(&m.id())) {
+                    let bytes = Packet::Message(message.clone()).encode();
+                    sender.send(Recipients::One(peer.clone()), bytes, true);
+                }
+            }
+        });
+        cluster.submit(2, 0);
+        let start = context.current();
+        let item = 0u64.encode();
+        let decided = |i: usize| {
+            let blocks = cluster.node(i).chain(Chain::A);
+            blocks.iter().any(|b| b.payload.chunks(8).any(|c| c == item))
+        };
+        while !honest.iter().all(|&i| decided(i)) {
+            context.sleep(Duration::from_millis(100)).await;
+            let took = context.current().duration_since(start).unwrap();
+            assert!(took < Duration::from_secs(20), "stalled");
+        }
+        cluster.assert_atomic();
+    });
+}
+
+/// `n` proposals for round 0 of the first height, in increasing order of their ballots.
+fn payloads(config: &Config, n: u64) -> (Key, Vec<Bytes>) {
+    let key = Key { height: 1, parent: config.genesis };
+    let mut payloads: Vec<Bytes> = (1..=n).map(|i| (i << 32).encode()).collect();
+    payloads.sort_by_key(|p| block_digest(&key, p));
+    (key, payloads)
+}
+
+/// Competing proposals that nothing else references would each need a reference in later votes.
+#[test]
+fn a_wide_flood_does_not_stall_a_chain() {
+    flooded(4, &[0, 2, 3, 4, 5], |config| {
+        let (key, payloads) = payloads(config, 5000);
+        let sign = |payload| {
+            let content = Content::Proposal { round: 0, payload };
+            Signed::sign(NAMESPACE, &config.signer, 1, key, content, vec![])
+        };
+        payloads.into_iter().map(sign).collect()
+    });
+}
+
+/// Only validator 0 gets a long chain of proposals. The others would need all of it, one step per
+/// round trip, to understand what validator 0 says next.
+#[test]
+fn a_deep_flood_does_not_stall_a_chain() {
+    flooded(5, &[0], |config| {
+        let (key, payloads) = payloads(config, 3000);
+        let mut chain: Vec<Signed> = Vec::new();
+        for payload in payloads {
+            let refs = chain.last().map(Signed::id).into_iter().collect();
+            let content = Content::Proposal { round: 0, payload };
+            chain.push(Signed::sign(NAMESPACE, &config.signer, 1, key, content, refs));
+        }
+        chain
+    });
+}
+
+/// Validators 1 and 6 show every validator a different proposal, and different votes for it, while
+/// the correct ones keep restarting. The correct ones pass the conflicts on to each other.
+#[test]
+fn conflicting_messages_do_not_stall_a_chain() {
+    for seed in 0..6 {
+        run(seed, |context| async move {
+            let mut cluster = Cluster::new(&context, 10).await;
+            let honest = [0, 2, 3, 4, 5];
+            for i in honest {
+                cluster.start(i).await;
+            }
+            let (mut sender, mut receiver) = cluster.network(1).await;
+            context.child("drain").spawn(|_| async move { while receiver.recv().await.is_ok() {} });
+            let config = cluster.config(1);
+            let (key, payloads) = payloads(&config, 40);
+            let sign = |signer: usize, content, mut refs: Vec<Digest>| {
+                refs.sort_unstable();
+                let private = &cluster.keys[signer];
+                Signed::sign(NAMESPACE, private, signer as u32, key, content, refs)
+            };
+            for (i, payload) in payloads.into_iter().enumerate() {
+                let proposal = sign(1, Content::Proposal { round: 0, payload }, vec![]);
+                let first = sign(1, Content::Vote, vec![proposal.id()]);
+                let second = sign(6, Content::Vote, vec![proposal.id()]);
+                let to = config.validators[honest[i % 5]].clone();
+                for message in [proposal, first, second] {
+                    let bytes = Packet::Message(message).encode();
+                    sender.send(Recipients::One(to.clone()), bytes, true);
+                }
+            }
+            for victim in honest {
+                context.sleep(Duration::from_millis(20 + 13 * seed)).await;
+                cluster.stop(victim).await;
+                cluster.start(victim).await;
+            }
+            cluster.submit(2, 0);
+            let item = 0u64.encode();
+            for wait in 0.. {
+                let decided = |i: &usize| {
+                    let blocks = cluster.node(*i).chain(Chain::A);
+                    blocks.iter().any(|b| b.payload.chunks(8).any(|c| c == item))
+                };
+                if honest.iter().all(decided) {
+                    break;
+                }
+                assert!(wait < 600, "stalled with seed {seed}");
+                context.sleep(Duration::from_millis(100)).await;
+            }
+            cluster.assert_atomic();
+        });
+    }
 }

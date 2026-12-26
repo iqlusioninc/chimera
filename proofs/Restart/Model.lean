@@ -55,6 +55,12 @@ def Acceptor.voted (a : Acceptor) (ballot : Ballot) : Option (Both Nat) :=
   | some (_, b, depth) => if b = ballot then some depth else none
   | none => none
 
+/-- Whether the last vote was for a ballot of round `r`. -/
+def Acceptor.votedIn (a : Acceptor) (r : Nat) : Bool :=
+  match a.last with
+  | some (_, b, _) => b.round == r
+  | none => false
+
 /-- References of the first vote in a ballot, given its proposal: the proposal and the last vote. -/
 def Acceptor.firstRefs (a : Acceptor) (p : Entry) : List Nat :=
   match a.last with
@@ -77,7 +83,8 @@ def Acceptor.poll (G : Graph) (me round : Nat) (a : Acceptor) : Option (List Nat
       | some info =>
         if depth.a < info.depth.a ∨ depth.b < info.depth.b then some a.tips else none
     | none =>
-      match a.node.dag.find? (·.msg.body == some ballot) with
+      if a.votedIn ballot.round then none
+      else match a.node.dag.find? (·.msg.body == some ballot) with
       | none => none
       | some p =>
         (evaluate G G.maxDepth a.node.dag ⟨0, me, none, a.firstRefs p⟩).map fun _ => a.firstRefs p

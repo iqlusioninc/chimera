@@ -110,8 +110,10 @@ Any base consensus works if it produces finality certificates that the partner c
 - **Consensus core:** randomized schedules with equivocating leaders and voters, dead validators and
   a captured partner that keep interfering after the network is stable, plus scripted attacks that
   forge a partner quorum or reveal hidden quorums at the worst moment.
-- **Engine:** a dead partner that returns, 30% message loss, rolling restarts, a
-  validator that ran ahead alone, an equivocating leader, and simultaneous power loss that discards everything not yet durable.
+- **Engine:** a dead partner that returns, 30% message loss, rolling restarts, floods of 5000
+  competing or 3000 chained proposals, conflicting messages during restarts, a validator that ran
+  ahead alone, an equivocating leader, and simultaneous power loss that discards everything not yet
+  durable.
 - **Application:** forged joins, failing programs, aborts, overlapping requests, and power loss on
   every machine at twelve points around a merge.
 - **Processes:** the demo above, with real sockets, disks and `SIGKILL`.
@@ -139,14 +141,32 @@ validator restarts, of leader rounds and of merges:
 CI also replays random runs of the Rust code through the models and fails on any difference. The
 [proof README](proofs/README.md) lists the assumptions and what is not covered.
 
+## Flooding
+
+Validators cannot just drop messages above some rate: once a correct validator has referenced a
+message, all others need it. So the lane limits what gets that far.
+
+- Every message must follow rules that correct validators always follow, for example one ballot per
+  round and no direct references to conflicting messages. Others are refused, along with everything
+  that builds on them.
+- When a validator sends conflicting messages, the others take in the first one they see. They take
+  in another only if a third validator's message references it.
+- Messages that wait for missing history are stored separately for each signer, so a faulty one
+  cannot use up the space of the others.
+- Each peer can submit 100 items, get 1000 summaries answered and get 4096 requested messages per
+  second and validator. A peer that sends a forged signature is ignored until the next restart.
+
 ## Limitations
 
 - The proofs are about Lean models, not the Rust code itself. CI compares the two on random inputs,
   which can miss differences. The engine's crash, replay and round steps are modeled but not compared.
   Storage is assumed to keep what it synced, and networking is not modeled.
 - Progress is proven for the blocks that both chains decide together, not for a whole merge, and with
-  no bound on the time. It assumes that messages arrive with their history in bounded time, which a
-  faulty validator can violate by flooding the others. There is no rate limit yet.
+  no bound on the time. It assumes that messages arrive with their history in bounded time.
+- Floods are limited, not free. What faulty validators can add per round is finite, but several of
+  them together can still build large branching histories, which the others must fetch one step per
+  round trip. A validator that is missing over 32 MiB of one signer's history for a block cannot
+  catch up on that block.
 - Exactly two chains with fixed validator sets and one vote per validator.
 - Votes are individual Ed25519 signatures, with no aggregation.
 - Merged blocks run one at a time, and a request locks its accounts until it is settled. While a

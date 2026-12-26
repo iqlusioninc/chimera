@@ -136,6 +136,25 @@ theorem firstRefs_eq (p : Proper G me a) (l : Led X m b old a.node.dag) (v : Vot
       rw [hid] at this
       simp [this]
 
+/-- A vote in the round of an honest leader is for the only ballot there is. -/
+theorem votedIn_eq (p : Proper G me a) (l : Led X m b old a.node.dag) (hv : a.voted b = none) :
+    a.votedIn b.round = false := by
+  simp only [Acceptor.votedIn]
+  cases hl : a.last with
+  | none => rfl
+  | some x =>
+    obtain ⟨id, bl, dp⟩ := x
+    obtain ⟨e, he, _, _, hbl, _⟩ := p.last id bl dp hl
+    have hne : bl ≠ b := by
+      intro h; simp [Acceptor.voted, hl, h] at hv
+    simp only [beq_eq_false_iff_ne]
+    intro hr
+    obtain ⟨q, hq, hqb⟩ := has_proposal p.sound.built e he
+    have h1 : e.info.ballot = ⟨b.round, bl.value⟩ := by rw [hbl, ← hr]
+    have hqm := l.only q hq bl.value (h1 ▸ hqb)
+    rw [hqm, l.body, Option.some.injEq] at hqb
+    exact hne (hbl.symm.trans hqb.symm)
+
 theorem find_proposal (l : Led X m b old a.node.dag) {q : Entry}
     (h : a.node.dag.find? (·.msg.body == some b) = some q) : q ∈ a.node.dag ∧ q.msg = m := by
   have h1 := List.mem_of_find?_eq_some h
@@ -214,6 +233,8 @@ theorem Act.votes {a' : Acceptor} (h : Act G leader me b.round a a')
       · rename_i hv
         split at hpoll
         · cases hpoll
+        split at hpoll
+        · cases hpoll
         rename_i q' hf
         obtain ⟨hq', hqm'⟩ := find_proposal l0 hf
         simp only [Option.map_eq_some_iff] at hpoll
@@ -273,7 +294,7 @@ theorem must_vote (hme : ∃ c, G.mem c me = true) (p : Proper G me a) (u : Upto
   cases hv : a.voted b with
   | none =>
     exfalso
-    simp only [hv] at hpoll
+    simp only [hv, votedIn_eq p l hv, Bool.false_eq_true, ite_false] at hpoll
     split at hpoll
     · rename_i hf
       have := List.find?_eq_none.mp hf q hq

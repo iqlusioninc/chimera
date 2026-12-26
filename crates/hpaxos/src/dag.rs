@@ -56,7 +56,7 @@ impl<D: fmt::Debug> std::error::Error for InsertError<D> {}
 #[derive(Clone, Debug)]
 pub struct Info<D> {
     /// The message and everything it references, directly or not, as [`Dag`] positions.
-    history: Bits,
+    pub(crate) history: Bits,
     /// Highest ballot in the history.
     pub ballot: Ballot<D>,
     /// Validators whose equivocation is visible in the history.
@@ -125,6 +125,11 @@ impl<D: Copy + Ord + Hash + fmt::Debug> Dag<D> {
     /// Known messages, references first.
     pub fn messages(&self) -> &[Message<D>] {
         &self.messages
+    }
+
+    /// What the message at a position proves.
+    pub(crate) fn info(&self, position: usize) -> Option<&Info<D>> {
+        self.info.get(position)
     }
 
     /// The chain's decision, if reached. Never changes once set.

@@ -96,6 +96,8 @@ theorem poll_covers {a : Acceptor} {round : Nat} {refs : List Nat} (s : Sound G 
       · cases h
   · split at h
     · cases h
+    split at h
+    · cases h
     rename_i p hp
     simp only [Option.map_eq_some_iff] at h
     obtain ⟨_, _, rfl⟩ := h
