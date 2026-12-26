@@ -3,7 +3,7 @@ use crate::{
     market::Slot,
     merger::History,
     sync,
-    tx::{Asset, Block, Join, Request, Transfer, View},
+    tx::{Asset, Block, Join, MAX_TRIES, Program, Request, Transfer, View},
 };
 use bytes::BufMut;
 use commonware_codec::{
@@ -17,21 +17,27 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct State {
     /// Users' balances and what contracts hold. Zero if missing.
     pub balances: BTreeMap<Slot, u64>,
-    /// Slots frozen by a merge, and the request that froze them.
-    pub locks: BTreeMap<Slot, Digest>,
+    /// What the open join has locked.
+    pub locks: BTreeSet<Slot>,
     /// Merged blocks up to this lane height have been applied.
     pub lane_height: u64,
     /// Number of blocks applied.
     pub height: u64,
-    /// Requests that this chain joined or ran.
-    joined: BTreeSet<Digest>,
+    /// Number of joins that this chain made.
+    pub(crate) joined: u64,
+    /// Number of joins of each chain that those merged blocks closed.
+    pub(crate) closed: [u64; 2],
+    /// How often this chain joined programs that are not settled yet. They have paid.
+    pub(crate) tries: BTreeMap<Digest, u8>,
+    /// Requests that ran, failed or were aborted.
+    pub(crate) spent: BTreeSet<Digest>,
     nonces: BTreeMap<PublicKey, u64>,
     /// The merged block at `lane_height`.
     pub(crate) lane_tip: Digest,
-    /// Requests that those merged blocks settled.
-    pub(crate) settled: BTreeSet<Digest>,
     /// Who may set prices. Never changes.
     pub(crate) oracle: Option<PublicKey>,
+    /// Least bid for each slot. Never changes.
+    pub(crate) min_bid: u64,
 }
 
 /// Why a program cannot run now.
@@ -49,14 +55,17 @@ impl Default for State {
     fn default() -> Self {
         Self {
             balances: BTreeMap::new(),
-            locks: BTreeMap::new(),
+            locks: BTreeSet::new(),
             lane_height: 0,
             height: 0,
-            joined: BTreeSet::new(),
+            joined: 0,
+            closed: [0; 2],
+            tries: BTreeMap::new(),
+            spent: BTreeSet::new(),
             nonces: BTreeMap::new(),
             lane_tip: Digest::from([0; Digest::SIZE]),
-            settled: BTreeSet::new(),
             oracle: None,
+            min_bid: 0,
         }
     }
 }
@@ -68,10 +77,13 @@ impl Write for State {
         self.lane_height.write(buf);
         self.height.write(buf);
         self.joined.write(buf);
+        (self.closed[0], self.closed[1]).write(buf);
+        self.tries.write(buf);
+        self.spent.write(buf);
         self.nonces.write(buf);
         self.lane_tip.write(buf);
-        self.settled.write(buf);
         self.oracle.write(buf);
+        self.min_bid.write(buf);
     }
 }
 
@@ -82,28 +94,33 @@ impl EncodeSize for State {
             + self.lane_height.encode_size()
             + self.height.encode_size()
             + self.joined.encode_size()
+            + (self.closed[0], self.closed[1]).encode_size()
+            + self.tries.encode_size()
+            + self.spent.encode_size()
             + self.nonces.encode_size()
             + self.lane_tip.encode_size()
-            + self.settled.encode_size()
             + self.oracle.encode_size()
+            + self.min_bid.encode_size()
     }
 }
 
-/// Only for states that a quorum vouched for, so it sets no limits.
 impl Read for State {
     type Cfg = ();
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
         let any = RangeCfg::from(..);
         Ok(Self {
             balances: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
-            locks: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
+            locks: BTreeSet::read_cfg(buf, &(any, ()))?,
             lane_height: u64::read(buf)?,
             height: u64::read(buf)?,
-            joined: BTreeSet::read_cfg(buf, &(any, ()))?,
+            joined: u64::read(buf)?,
+            closed: <(u64, u64)>::read_cfg(buf, &((), ()))?.into(),
+            tries: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
+            spent: BTreeSet::read_cfg(buf, &(any, ()))?,
             nonces: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
             lane_tip: Digest::read(buf)?,
-            settled: BTreeSet::read_cfg(buf, &(any, ()))?,
             oracle: Option::read(buf)?,
+            min_bid: u64::read(buf)?,
         })
     }
 }
@@ -130,7 +147,7 @@ impl State {
     /// is on the partner chain, see [`Slot::Abroad`].
     pub fn holdings(&self, chain: Asset, asset: Asset) -> u128 {
         let counts = |slot: &Slot| match slot {
-            Slot::Native(_) | Slot::Collateral(_) => asset == chain,
+            Slot::Native(_) | Slot::Collateral(_) | Slot::Fees => asset == chain,
             Slot::Bridged(_) | Slot::Cash => asset != chain,
             Slot::Reserve(of) => *of == asset,
             Slot::Debt(_) | Slot::Price | Slot::Abroad => false,
@@ -139,9 +156,9 @@ impl State {
         held.map(|(_, amount)| u128::from(*amount)).sum()
     }
 
-    /// Whether the chain joined or ran this request.
+    /// Whether this request ran, failed or was aborted. It then never runs again.
     pub fn done(&self, request: &Digest) -> bool {
-        self.joined.contains(request)
+        self.spent.contains(request)
     }
 
     /// Nonce of the account's next payment.
@@ -154,7 +171,7 @@ impl State {
         let nonce = self.nonce(&t.from);
         let (from, to) = (self.balance(&t.from), self.balance(&t.to));
         let [payer, payee] = [&t.from, &t.to].map(|user| Slot::Native(user.clone()));
-        let locked = self.locks.contains_key(&payer) || self.locks.contains_key(&payee);
+        let locked = self.locks.contains(&payer) || self.locks.contains(&payee);
         if t.asset != asset || t.nonce != nonce || locked || from < t.amount || !t.verify() {
             return false;
         }
@@ -167,21 +184,37 @@ impl State {
         true
     }
 
+    /// What paying for the program would change, or `None` if it bids too little or the payer does
+    /// not have enough.
+    fn pay(&self, asset: Asset, request: &Request) -> Option<Vec<(Slot, u64)>> {
+        (request.bid(asset) >= self.min_bid).then_some(())?;
+        let cost = request.cost(asset)?;
+        let Some(fee) = request.fee.as_ref().filter(|_| cost > 0) else { return Some(vec![]) };
+        let payer = Slot::Native(fee.payer.clone());
+        let left = self.get(&payer).checked_sub(cost)?;
+        Some(vec![(payer, left), (Slot::Fees, self.get(&Slot::Fees).checked_add(cost)?)])
+    }
+
     /// What a program would change if this chain ran it now. Does not check signatures.
     pub fn preview(&self, asset: Asset, request: &Request) -> Result<View, Refusal> {
         let footprint = request.footprint();
-        if self.joined.contains(&request.id()) {
-            Err(Refusal::Repeated)
-        } else if footprint.iter().any(|(chain, _)| *chain != asset)
+        if self.done(&request.id()) {
+            return Err(Refusal::Repeated);
+        }
+        if footprint.iter().any(|(chain, _)| *chain != asset)
             || request.oracles().any(|oracle| Some(oracle) != self.oracle.as_ref())
         {
-            Err(Refusal::Failed)
-        } else if footprint.iter().any(|(_, slot)| self.locks.contains_key(slot)) {
-            Err(Refusal::Locked)
-        } else {
-            let view = footprint.into_iter().map(|key| (key.clone(), self.get(&key.1))).collect();
-            request.execute(view).ok_or(Refusal::Failed)
+            return Err(Refusal::Failed);
         }
+        let paid = self.pay(asset, request).ok_or(Refusal::Failed)?;
+        let mut used = footprint.iter().map(|(_, slot)| slot).chain(paid.iter().map(|(s, _)| s));
+        if used.any(|slot| self.locks.contains(slot)) {
+            return Err(Refusal::Locked);
+        }
+        let mut view: View =
+            footprint.into_iter().map(|key| (key.clone(), self.get(&key.1))).collect();
+        view.extend(paid.into_iter().map(|(slot, value)| ((asset, slot), value)));
+        request.execute(view).ok_or(Refusal::Failed)
     }
 
     /// Runs a program that only concerns this chain, or changes nothing if it fails.
@@ -190,34 +223,58 @@ impl State {
         if !request.verify_local(asset) {
             return false;
         }
-        self.joined.insert(request.id());
+        self.spent.insert(request.id());
         self.balances.extend(view.into_iter().map(|((_, slot), value)| (slot, value)));
         true
     }
 
-    /// Whether the chain has not joined this merge, and nothing it needs here is locked.
-    pub fn available(&self, asset: Asset, request: &Request) -> bool {
-        let footprint = request.footprint();
-        let mut own = footprint.iter().filter(|(chain, _)| *chain == asset);
-        !self.joined.contains(&request.id()) && own.all(|(_, slot)| !self.locks.contains_key(slot))
+    /// Whether no join is open, so that the chain can make the next one.
+    pub fn idle(&self, asset: Asset) -> bool {
+        self.joined == self.closed[asset as usize]
     }
 
-    /// Commits to a merge, locking this chain's side of its footprint.
-    pub fn join(&mut self, asset: Asset, request: &Request) -> Option<Join> {
+    /// Whether the next join may contain this program, as far as this chain is concerned.
+    pub fn ready(&self, asset: Asset, request: &Request) -> bool {
         let id = request.id();
-        let own: Vec<Slot> = request
-            .footprint()
-            .into_iter()
-            .filter(|(a, _)| *a == asset)
-            .map(|(_, slot)| slot)
-            .collect();
-        if !self.available(asset, request) || !request.verify() {
+        !self.done(&id) && (self.tries.contains_key(&id) || self.pay(asset, request).is_some())
+    }
+
+    /// Charges a program for the next join. If the other chain left it out before, it has paid.
+    pub(crate) fn admit(&mut self, asset: Asset, request: &Request) -> Option<Program> {
+        let id = request.id();
+        if self.done(&id) || !request.verify() {
             return None;
         }
-        self.joined.insert(id);
-        self.locks.extend(own.iter().map(|a| (a.clone(), id)));
-        let locked = own.into_iter().map(|a| (a.clone(), self.get(&a))).collect();
-        Some(Join { request: request.clone(), locked })
+        let tries = match self.tries.get(&id) {
+            Some(tries) => tries + 1,
+            None => {
+                self.balances.extend(self.pay(asset, request)?);
+                1
+            }
+        };
+        self.tries.insert(id, tries);
+        Some(Program { request: request.clone(), last: tries >= MAX_TRIES })
+    }
+
+    /// Locks everything that these programs touch on this chain.
+    pub(crate) fn lock(&mut self, asset: Asset, programs: Vec<Program>) -> Join {
+        self.joined += 1;
+        self.locks = programs.iter().flat_map(|p| p.request.slots(asset)).collect();
+        let locked = self.locks.iter().map(|slot| (slot.clone(), self.get(slot))).collect();
+        Join { seq: self.joined, programs, locked }
+    }
+
+    /// Commits to running these programs in the next merged block, best bid first. If this returns
+    /// `None`, the state must not be used any more.
+    pub fn join(&mut self, asset: Asset, requests: Vec<Request>) -> Option<Join> {
+        if !self.idle(asset)
+            || requests.is_empty()
+            || !requests.is_sorted_by(|a, b| a.rank() < b.rank())
+        {
+            return None;
+        }
+        let programs = requests.iter().map(|r| self.admit(asset, r)).collect::<Option<_>>()?;
+        Some(self.lock(asset, programs))
     }
 
     /// Applies this chain's half of the merged blocks up to lane height `to`, and unlocks.
@@ -229,17 +286,20 @@ impl State {
         let Some(tip) = history.tip(to) else { return false };
         self.lane_tip = tip;
         for (_, resolution) in history.resolutions.range(self.lane_height + 1..to + 1) {
-            self.settled.insert(resolution.request);
-            let Self { balances, locks, .. } = self;
-            locks.retain(|slot, request| {
-                if *request != resolution.request {
-                    return true;
+            for id in resolution.outcomes.keys() {
+                self.tries.remove(id);
+                self.spent.insert(*id);
+            }
+            for (closed, closes) in self.closed.iter_mut().zip(resolution.closes) {
+                *closed += u64::from(closes);
+            }
+            if resolution.closes[asset as usize] {
+                for slot in std::mem::take(&mut self.locks) {
+                    if let Some(value) = resolution.writes.get(&(asset, slot.clone())) {
+                        self.balances.insert(slot, *value);
+                    }
                 }
-                if let Some(writes) = &resolution.writes {
-                    balances.insert(slot.clone(), writes[&(asset, slot.clone())]);
-                }
-                false
-            });
+            }
         }
         self.lane_height = to;
         true
@@ -259,10 +319,9 @@ impl State {
         self.height += 1;
         let valid = block.transfers.iter().all(|t| self.transfer(asset, t))
             && block.calls.iter().all(|call| self.call(asset, call))
-            && block.joins.iter().all(|join| {
-                // Joining after the merge was settled would lock the accounts forever.
-                !history.settled(&join.request.id(), block.lane_height)
-                    && self.join(asset, &join.request).as_ref() == Some(join)
+            && block.join.as_ref().is_none_or(|join| {
+                let requests = join.programs.iter().map(|p| p.request.clone()).collect();
+                self.join(asset, requests).as_ref() == Some(join)
             });
         valid.then_some(self)
     }

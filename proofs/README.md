@@ -98,14 +98,16 @@ Take a chain within its fault limit. Its partner can be faulty as a whole.
 
 | Theorem | Statement |
 | --- | --- |
-| `merge_is_atomic` | An executed merge changes both chains exactly as running its program once over both chains' real balances would. If a step fails, neither changes. All its accounts are unlocked. |
+| `merge_is_atomic` | An executed merge changes both chains exactly as running the programs that both joins contain, one after the other, over both chains' real balances would. A program with a failing step changes neither. Both joins are closed, and these programs are spent. |
 | `abort_only_unlocks` | An abort releases the accounts and changes no balance. |
-| `supply_conserved` | Payments and merges never create or destroy a chain's asset, whatever the partner claims. |
-| `locks_are_live` | An account is only ever locked by an unsettled request that its owner signed. |
-| `can_abort_alone` | A chain's own join is all it needs for a valid abort. |
+| `supply_conserved` | Payments, fees and merges never create or destroy a chain's asset, whatever the partner claims. |
+| `locks_are_live` | An account is only ever locked by the chain's one open join, for a program that its owner signed. |
+| `locks_are_paid` | When a chain joins, each program that it did not join before pays its bid for every account it uses, at no less than the minimum. |
+| `never_again` | Once a chain has applied the merged block that settles a request, it never joins it again. |
+| `can_abort_alone` | A chain's own open join is all it needs for a valid abort. |
 | `lagging_agrees` | Learning more merged blocks never changes accounts already computed. |
 | `lanes_agree` | `cross_agreement` provides the agreement that `merge_is_atomic` assumes. |
-| `Examples.good_merge` | The assumptions of `merge_is_atomic` hold in a concrete merge. |
+| `Examples.good_merge` | The assumptions of `merge_is_atomic` hold in a concrete merge of three programs. One takes effect, one fails, and one waits because only one chain joined it. |
 | `Examples.forged_claim_mints` | Without the last assumption below, a merge could create assets. |
 
 `merge_is_atomic` assumes that the chains agree on every merged block they both decided. Beyond the
@@ -116,8 +118,8 @@ For each chain concerned, the theorems also assume `Finalized`:
 
 - `valid`: its finalized blocks form one sequence, and each executes.
 - `verified`: the merged blocks it decided pass `verify_merge`.
-- `genuine`: a certificate for the chain only exists for its finalized blocks, so an executed merge
-  carries a join the chain really made.
+- `genuine`: a certificate for the chain only exists for its finalized blocks, so a merge only
+  carries joins the chain really made.
 
 These hold if the chain is within its fault limit, because honest validators check blocks before
 voting. That step, and the base chain's own consensus (Simplex), are assumed here and not proven.
@@ -151,6 +153,8 @@ join it proves, a digest to what it identifies, and a signature list to who vali
 - Contracts, assets on the other chain, and programs that run on one chain. Programs in the model only
   pay a chain's own asset and check balances. So `supply_conserved` says nothing about `Cross`, `Swap` or
   loans. The tests in `crates/merge/src/market.rs` check that random programs conserve both assets.
+- The order of programs. The model runs them in the order of chain A's join. That joins of both chains
+  follow the bids is tested.
 - Integer overflow, except where the Rust code checks for it. Models use natural numbers.
 - `Move`, `Replay`, `Step` and `Stable` are not part of the comparison, only `Acceptor` is. The tests
   in `crates/lane` cover crashes and rounds of the Rust code.

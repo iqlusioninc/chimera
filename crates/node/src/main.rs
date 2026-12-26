@@ -69,6 +69,8 @@ enum Command {
         /// "repay A 80 for 100 dave", "liquidate A 80 for 100 dave maker", "price A 0.84 oracle"
         #[arg(required = true)]
         ops: Vec<String>,
+        #[command(flatten)]
+        fee: client::FeeArgs,
     },
     /// Start a network of processes, merge, kill validators, and recover.
     Demo {
@@ -106,9 +108,9 @@ fn main() -> Result<()> {
         Command::Transfer { dir, asset, amount, from, to } => {
             client::Client::open(&dir)?.transfer(asset.0, amount, &from, &to)
         }
-        Command::Merge { dir, ops } => {
+        Command::Merge { dir, ops, fee } => {
             let client = client::Client::open(&dir)?;
-            let request = client.merge(&ops)?;
+            let request = client.merge(&ops, &fee)?;
             println!("{}", client.outcome(&request, std::time::Duration::from_secs(120))?);
             Ok(())
         }

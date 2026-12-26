@@ -3,55 +3,67 @@ import Merge.Lemmas
 /-!
 # What holds of a chain's accounts after every valid block
 
-`Inv` says that a lock belongs to exactly one unsettled join, and that the balances recorded by the
-join are still the real ones.
+`Inv` says that a chain has at most one open join, and that the balances it recorded are still the
+real ones.
 -/
 
 namespace Merge
 open HPaxos (Chain)
 variable {n : Nat}
 
-/-- `done` tells which requests have been settled so far. -/
-structure Inv (c : Chain) (done : Id n → Prop) (s : State n) : Prop where
-  once : ∀ j ∈ s.joined, ∀ j' ∈ s.joined, j.id = j'.id → j = j'
-  verified : ∀ j ∈ s.joined, verifyJoin c j = true
-  held : ∀ j ∈ s.joined, ¬ done j.id → ∀ p ∈ j.locked, s.lock p.1 = some j.id ∧ s.balance p.1 = p.2
-  locked : ∀ a id, s.lock a = some id →
-    ¬ done id ∧ ∃ j ∈ s.joined, j.id = id ∧ a ∈ j.locked.map (·.1)
+/-- Units of the chain's asset that users have or paid as fees. -/
+def State.supply (s : State n) : Nat := total s.balance + s.fees
 
-theorem Inv.congr {c : Chain} {d d' : Id n → Prop} {s : State n} (h : Inv c d s)
-    (e : ∀ id, d id ↔ d' id) : Inv c d' s := by
-  have : d = d' := funext fun id => propext (e id)
-  exact this ▸ h
+structure Held (c : Chain) (s : State n) (j : Join n) : Prop where
+  joined : s.joined = s.closed c + 1
+  verified : verifyJoin c j = true
+  seq : j.seq = s.closed c + 1
+  real : ∀ p ∈ j.locked, s.balance p.1 = p.2
+
+structure Inv (c : Chain) (s : State n) : Prop where
+  idle : s.openJoin = none → s.joined = s.closed c
+  held : ∀ j, s.openJoin = some j → Held c s j
+
+theorem Inv.joined_le {c : Chain} {s : State n} (h : Inv c s) : s.joined ≤ s.closed c + 1 := by
+  cases e : s.openJoin with
+  | none => have := h.idle e; omega
+  | some j => have := (h.held j e).joined; omega
 
 theorem locked_eq {c : Chain} {j : Join n} (h : verifyJoin c j = true) :
-    j.locked.map (·.1) = footprint j.request.ops c := by
+    j.locked.map (·.1) = (List.finRange n).filter (used j.programs c) := by
   simp only [verifyJoin, Bool.and_eq_true, beq_iff_eq] at h; exact h.2
 
-theorem Inv.apply {c : Chain} {done : Id n → Prop} {s : State n} (h : Inv c done s)
-    (r : Resolution n) : Inv c (fun id => done id ∨ id = r.request) (s.apply c r) where
-  once := h.once
-  verified := h.verified
-  held j hj hd p hp := by
-    simp only [not_or] at hd
-    have := h.held j hj hd.1 p hp
-    have ne : ¬ s.lock p.1 = some r.request := by rw [this.1]; simpa using hd.2
-    simpa [State.apply, ne] using this
-  locked a id hl := by
-    simp only [State.apply] at hl
-    split at hl
-    · simp at hl
-    · rename_i ne
-      have := h.locked a id hl
-      refine ⟨?_, this.2⟩
-      rintro (hd | rfl)
-      · exact this.1 hd
-      · exact ne hl
+theorem mem_locked {c : Chain} {j : Join n} (h : verifyJoin c j = true) {a : Fin n} :
+    a ∈ j.locked.map (·.1) ↔ used j.programs c a = true := by simp [locked_eq h]
 
-theorem Inv.transfer {c : Chain} {done : Id n → Prop} {s s' : State n} (h : Inv c done s)
-    {t : Transfer n} (ht : s.transfer c t = some s') :
-    Inv c done s' ∧ total s'.balance = total s.balance ∧ s'.joined = s.joined
-      ∧ s'.laneHeight = s.laneHeight := by
+/-- While a join is open, the balances it recorded are the real ones. -/
+theorem Held.lookup {c : Chain} {s : State n} {j : Join n} (h : Held c s j) (a : Fin n) :
+    j.lookup a = if used j.programs c a then some (s.balance a) else none := by
+  split
+  · rename_i hu
+    have hm := (mem_locked h.verified).mpr hu
+    unfold Join.lookup
+    cases hf : j.locked.find? (·.1 == a) with
+    | none =>
+      rw [List.find?_eq_none] at hf
+      obtain ⟨p, hp, e⟩ := List.mem_map.mp hm
+      exact absurd (by simpa using e) (hf p hp)
+    | some p =>
+      have e : p.1 = a := by simpa using List.find?_some hf
+      have := h.real p (List.mem_of_find?_eq_some hf)
+      rw [e] at this; simp [this]
+  · rename_i hu
+    simp only [Join.lookup, Option.map_eq_none_iff, List.find?_eq_none, beq_iff_eq]
+    intro p hp e
+    exact hu ((mem_locked h.verified).mp (e ▸ List.mem_map_of_mem hp))
+
+/-! ## Payments and fees -/
+
+theorem transfer_spec {c : Chain} {s s' : State n} {t : Transfer n}
+    (ht : s.transfer c t = some s') :
+    s'.openJoin = s.openJoin ∧ s'.laneHeight = s.laneHeight ∧ s'.joined = s.joined ∧
+      s'.closed = s.closed ∧ s'.spent = s.spent ∧ s'.supply = s.supply ∧
+      ∀ a, s.locks c a = true → s'.balance a = s.balance a := by
   simp only [State.transfer] at ht
   split at ht
   · simp at ht
@@ -61,206 +73,409 @@ theorem Inv.transfer {c : Chain} {done : Id n → Prop} {s s' : State n} (h : In
   split at ht
   · simp at ht
   split at ht
-  · simp at ht; subst ht; exact ⟨⟨h.once, h.verified, h.held, h.locked⟩, rfl, rfl, rfl⟩
+  · simp at ht; subst ht; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩
   rename_i ne
   simp at ht; subst ht
-  refine ⟨⟨h.once, h.verified, ?_, h.locked⟩, ?_, rfl, rfl⟩
-  · intro j hj hn p hp
-    have := h.held j hj hn p hp
-    have e1 : p.1 ≠ t.src := fun e => by rw [e] at this; simp [this.1] at hs
-    have e2 : p.1 ≠ t.dst := fun e => by rw [e] at this; simp [this.1] at hd
-    simpa [update, e1, e2] using this
+  refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
   · have h1 := total_update s.balance t.src (s.balance t.src - t.amount)
     have h2 := total_update (update s.balance t.src (s.balance t.src - t.amount)) t.dst
       (s.balance t.dst + t.amount)
     have : update s.balance t.src (s.balance t.src - t.amount) t.dst = s.balance t.dst := by
       simp [update, Ne.symm ne]
     rw [this] at h2
-    simp only; omega
+    simp only [State.supply]; omega
+  · intro a ha
+    have e1 : a ≠ t.src := fun e => by rw [e, hs] at ha; cases ha
+    have e2 : a ≠ t.dst := fun e => by rw [e, hd] at ha; cases ha
+    simp [update, e1, e2]
 
-theorem Inv.join {c : Chain} {done : Id n → Prop} {s s' : State n} (h : Inv c done s)
-    {r : Request n} {j : Join n} (hn : ¬ done r.id) (hj : s.join c r = some (s', j)) :
-    Inv c done s' ∧ s'.balance = s.balance ∧ s'.joined = j :: s.joined
-      ∧ s'.laneHeight = s.laneHeight ∧ j.id = r.id := by
-  simp only [State.join] at hj
-  split at hj
-  · simp at hj
+theorem Inv.keep {c : Chain} {s s' : State n} (h : Inv c s) (ho : s'.openJoin = s.openJoin)
+    (hj : s'.joined = s.joined) (hc : s'.closed = s.closed)
+    (hb : ∀ a, s.locks c a = true → s'.balance a = s.balance a) : Inv c s' where
+  idle e := by rw [hj, hc]; exact h.idle (ho ▸ e)
+  held j e := by
+    have e := ho ▸ e
+    have g := h.held j e
+    refine ⟨by rw [hj, hc]; exact g.joined, g.verified, by rw [hc]; exact g.seq, fun p hp => ?_⟩
+    rw [hb p.1 (by
+      simp only [State.locks, e]; exact (mem_locked g.verified).mp (List.mem_map_of_mem hp))]
+    exact g.real p hp
+
+theorem transfers_spec {c : Chain} (l : List (Transfer n)) {s s' : State n}
+    (h : l.foldlM (State.transfer c) s = some s') :
+    s'.laneHeight = s.laneHeight ∧ s'.joined = s.joined ∧ s'.closed = s.closed ∧
+      s'.openJoin = s.openJoin ∧ s'.spent = s.spent ∧ s'.supply = s.supply ∧
+      (Inv c s → Inv c s') := by
+  induction l generalizing s with
+  | nil => simp at h; subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, id⟩
+  | cons t l ih =>
+    simp only [List.foldlM_cons, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+    obtain ⟨u, hu, h⟩ := h
+    obtain ⟨a1, a2, a3, a4, a5, a6, a7⟩ := ih h
+    obtain ⟨b1, b2, b3, b4, b5, b6, b7⟩ := transfer_spec hu
+    exact ⟨a1.trans b2, a2.trans b3, a3.trans b4, a4.trans b1, a5.trans b5, a6.trans b6,
+      fun i => a7 (i.keep b1 b3 b4 b7)⟩
+
+/-- What paying for a program changes. -/
+theorem pay_spec {c : Chain} {s s' : State n} {r : Request n} (h : s.pay c r = some s') :
+    s'.openJoin = s.openJoin ∧ s'.laneHeight = s.laneHeight ∧ s'.joined = s.joined ∧
+      s'.closed = s.closed ∧ s'.spent = s.spent ∧ s'.supply = s.supply ∧ s'.tries = s.tries ∧
+      s'.minBid = s.minBid ∧ s'.fees = s.fees + r.cost c ∧ s.minBid ≤ r.bid c := by
+  simp only [State.pay] at h
+  split at h
+  · simp at h
+  rename_i hm
+  simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hm
+  split at h
+  · rename_i hp
+    simp at h; subst h
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by simp [Request.cost, Request.bid, hp], hm.1⟩
+  · rename_i p hp
+    split at h
+    · simp at h
+    rename_i hb
+    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hb
+    simp at h; subst h
+    refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, rfl, rfl, rfl, hm.1⟩
+    have := total_update s.balance p (s.balance p - r.cost c)
+    simp only [State.supply]; omega
+
+/-- What the programs pay that a chain has not joined before. -/
+def newCost (c : Chain) (tries : List (Id n)) (rs : List (Request n)) : Nat :=
+  (rs.map fun r => if tries.contains r.id then 0 else r.cost c).sum
+
+theorem admitAll_spec {c : Chain} (rs : List (Request n)) {s s' : State n} {ps : List (Program n)}
+    (h : s.admitAll c rs = some (s', ps)) :
+    s'.openJoin = s.openJoin ∧ s'.laneHeight = s.laneHeight ∧ s'.joined = s.joined ∧
+      s'.closed = s.closed ∧ s'.spent = s.spent ∧ s'.supply = s.supply ∧
+      ps.map (·.request) = rs ∧ (∀ r ∈ rs, r.verify = true ∧ r.id ∉ s.spent) ∧
+      ((rs.map (·.id)).Nodup → s'.fees = s.fees + newCost c s.tries rs ∧
+        ∀ r ∈ rs, r.id ∈ s.tries ∨ s.minBid ≤ r.bid c) := by
+  induction rs generalizing s ps with
+  | nil =>
+    simp only [State.admitAll, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, by simp, by simp [newCost]⟩
+  | cons r rs ih =>
+    simp only [State.admitAll] at h
+    split at h
+    · simp at h
+    rename_i u p hu
+    split at h
+    · simp at h
+    rename_i v qs hv
+    simp only [Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    simp only [State.admit] at hu
+    split at hu
+    · simp at hu
+    rename_i hc
+    simp only [Bool.or_eq_true, not_or, List.contains_iff_mem, Bool.not_eq_true,
+      Bool.not_eq_false'] at hc
+    split at hu
+    · simp at hu
+    rename_i w hw
+    simp only [Option.some.injEq, Prod.mk.injEq] at hu
+    obtain ⟨rfl, rfl⟩ := hu
+    obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8, a9⟩ := ih hv
+    have hpay : w.openJoin = s.openJoin ∧ w.laneHeight = s.laneHeight ∧ w.joined = s.joined ∧
+        w.closed = s.closed ∧ w.spent = s.spent ∧ w.supply = s.supply ∧ w.tries = s.tries ∧
+        w.minBid = s.minBid ∧
+        w.fees = s.fees + (if s.tries.contains r.id then 0 else r.cost c) ∧
+        (r.id ∈ s.tries ∨ s.minBid ≤ r.bid c) := by
+      split at hw
+      · rename_i h0
+        have h0 := List.count_eq_zero.mp h0
+        obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8, b9, b10⟩ := pay_spec hw
+        exact ⟨b1, b2, b3, b4, b5, b6, b7, b8, by simpa [h0] using b9, .inr b10⟩
+      · rename_i h0
+        have h0 : r.id ∈ s.tries := List.count_pos_iff.mp (by omega)
+        simp at hw; subst hw
+        exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by simp [h0], .inl h0⟩
+    obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8, b9, b10⟩ := hpay
+    refine ⟨a1.trans b1, a2.trans b2, a3.trans b3, a4.trans b4, a5.trans b5, a6.trans b6,
+      by simp [a7], ?_, ?_⟩
+    · intro x hx
+      simp only [List.mem_cons] at hx
+      rcases hx with rfl | hx
+      · exact ⟨hc.2, hc.1⟩
+      · have := a8 x hx; simp only at this; rw [b5] at this; exact this
+    · intro hn
+      simp only [List.map_cons, List.nodup_cons] at hn
+      obtain ⟨f, g⟩ := a9 hn.2
+      have ne : ∀ x ∈ rs, x.id ≠ r.id := fun x hx e => hn.1 (e ▸ List.mem_map_of_mem hx)
+      have same : newCost c (r.id :: w.tries) rs = newCost c s.tries rs := by
+        simp only [newCost]; congr 1
+        apply List.map_congr_left
+        intro x hx
+        simp [ne x hx, b7]
+      constructor
+      · simp only at f
+        rw [f, same, b9]; simp only [newCost, List.map_cons, List.sum_cons]; omega
+      · intro x hx
+        simp only [List.mem_cons] at hx
+        rcases hx with rfl | hx
+        · exact b10
+        · have := g x hx
+          simp only [List.mem_cons, ne x hx, false_or] at this
+          rw [b7, b8] at this; exact this
+
+/-! ## Joining -/
+
+theorem join_spec {c : Chain} {s s' : State n} {rs : List (Request n)} {j : Join n}
+    (h : s.join c rs = some (s', j)) :
+    s.joined = s.closed c ∧ j.seq = s.joined + 1 ∧ s'.openJoin = some j ∧
+      s'.joined = s.joined + 1 ∧ s'.closed = s.closed ∧ s'.laneHeight = s.laneHeight ∧
+      s'.spent = s.spent ∧ s'.supply = s.supply ∧ verifyJoin c j = true ∧
+      (∀ p ∈ j.locked, s'.balance p.1 = p.2) ∧ (∀ id ∈ ids j.programs, id ∉ s.spent) ∧
+      s'.fees = s.fees + newCost c s.tries rs ∧
+      ∀ r ∈ rs, r.id ∈ s.tries ∨ s.minBid ≤ r.bid c := by
+  simp only [State.join] at h
+  split at h
+  · simp at h
   rename_i hc
-  simp only [Bool.or_eq_true, not_or, Bool.not_eq_true, List.any_eq_false, beq_iff_eq,
-    Bool.not_eq_false'] at hc
-  obtain ⟨⟨hid, hfree⟩, hv⟩ := hc
-  simp only [Option.some.injEq, Prod.mk.injEq] at hj
-  obtain ⟨rfl, rfl⟩ := hj
-  refine ⟨⟨?_, ?_, ?_, ?_⟩, rfl, rfl, rfl, rfl⟩
-  · intro x hx y hy e
-    simp only [List.mem_cons] at hx hy
-    rcases hx with rfl | hx <;> rcases hy with rfl | hy
-    · rfl
-    · exact absurd e.symm (hid y hy)
-    · exact absurd e (hid x hx)
-    · exact h.once x hx y hy e
-  · intro x hx
-    simp only [List.mem_cons] at hx
-    rcases hx with rfl | hx
-    · simp [verifyJoin, hv, Function.comp_def]
-    · exact h.verified x hx
-  · intro x hx hd p hp
-    simp only [List.mem_cons] at hx
-    rcases hx with rfl | hx
-    · simp only [List.mem_map] at hp
-      obtain ⟨a, ha, rfl⟩ := hp
-      simp [ha, Join.id]
-    · have := h.held x hx hd p hp
-      have : p.1 ∉ footprint r.ops c := fun hm => by
-        have := hfree _ hm; simp [(h.held x hx hd p hp).1] at this
-      simpa [this] using h.held x hx hd p hp
-  · intro a id hl
-    simp only at hl
-    split at hl
-    · rename_i ha
-      simp only [Option.some.injEq] at hl; subst hl
-      exact ⟨hn, _, List.mem_cons_self, rfl, by simpa [Function.comp_def] using ha⟩
-    · obtain ⟨hd, x, hx, e⟩ := h.locked a id hl
-      exact ⟨hd, x, by simp [hx], e⟩
+  simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, Decidable.not_not, Bool.not_eq_true,
+    Bool.not_eq_false', decide_eq_true_eq, List.isEmpty_eq_false_iff] at hc
+  obtain ⟨⟨hj, he⟩, hn⟩ := hc
+  split at h
+  · simp at h
+  rename_i u ps hu
+  simp only [Option.some.injEq, Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl⟩ := h
+  obtain ⟨_, a2, a3, a4, a5, a6, a7, a8, a9⟩ := admitAll_spec rs hu
+  have hids : ids ps = rs.map (·.id) := by rw [← a7]; simp [ids]
+  refine ⟨hj, by simp [a3], rfl, by simp [a3], a4, a2, a5, a6, ?_, ?_, ?_, (a9 hn).1, (a9 hn).2⟩
+  · have ne : ps ≠ [] := fun e => he (by rw [← a7, e]; rfl)
+    have hv : ∀ p ∈ ps, p.request.verify = true := fun p hp =>
+      (a8 p.request (by rw [← a7]; exact List.mem_map_of_mem hp)).1
+    simp only [verifyJoin, hids, hn, Bool.and_eq_true, List.all_eq_true]
+    refine ⟨⟨⟨by simpa using ne, by simp⟩, hv⟩, by simp [Function.comp_def]⟩
+  · intro p hp
+    simp only [List.mem_map] at hp
+    obtain ⟨a, _, rfl⟩ := hp; rfl
+  · intro id hid
+    simp only [hids, List.mem_map] at hid
+    obtain ⟨r, hr, rfl⟩ := hid
+    exact (a8 r hr).2
+
+theorem joinStep_spec {c : Chain} {s s' : State n} {o : Option (Join n)}
+    (h : joinStep c s o = some s') :
+    s'.laneHeight = s.laneHeight ∧ s'.closed = s.closed ∧ s'.spent = s.spent ∧
+      s'.supply = s.supply ∧ s.joined ≤ s'.joined ∧ (Inv c s → Inv c s') ∧
+      (o = none → s'.openJoin = s.openJoin) ∧
+      ∀ j, o = some j → j.seq = s.closed c + 1 ∧ j.seq = s'.joined ∧ s'.openJoin = some j ∧
+        ∀ id ∈ ids j.programs, id ∉ s.spent := by
+  cases o with
+  | none =>
+    simp only [joinStep, Option.some.injEq] at h; subst h
+    exact ⟨rfl, rfl, rfl, rfl, Nat.le_refl _, id, fun _ => rfl, by simp⟩
+  | some j =>
+    simp only [joinStep] at h
+    split at h
+    · simp at h
+    rename_i u j' hu
+    split at h <;> simp at h
+    subst h
+    rename_i e
+    subst e
+    obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, _⟩ := join_spec hu
+    refine ⟨a6, a5, a7, a8, by omega, fun _ => ⟨by simp [a3], ?_⟩, by simp, ?_⟩
+    · intro x hx
+      rw [a3] at hx; cases hx
+      exact ⟨by rw [a4, a5, a1], a9, by rw [a2, a5, a1], a10⟩
+    · intro x hx; cases hx
+      exact ⟨by omega, by omega, a3, a11⟩
 
 /-! ## Settling -/
 
-/-- A resolution that writes comes from a merge of a join this chain made. -/
-def Backed (c : Chain) (s : State n) (r : Resolution n) : Prop :=
-  ∀ w, r.writes = some w → ∃ a b : Join n,
-    r = resolve (.execute a b) ∧ (Merged.execute a b).verify = true ∧ own c a b ∈ s.joined
+theorem joinedView_own {a b : Join n} {c : Chain} {j : Join n}
+    (h : (Merged.execute a b).claim c = some j) : joinedView a b c = j.lookup := by
+  cases c <;> simp [Merged.claim] at h <;> subst h <;> rfl
 
-theorem own_verified {a b : Join n} (h : (Merged.execute a b).verify = true) (c : Chain) :
-    (own c a b).id = a.id ∧ verifyJoin c (own c a b) = true
-      ∧ (own c a b).request.ops = a.request.ops := by
-  simp only [Merged.verify, Bool.and_eq_true, beq_iff_eq] at h
-  cases c
-  · exact ⟨rfl, h.1.2, rfl⟩
-  · exact ⟨h.1.1.symm, h.2, congrArg Prod.fst h.1.1.symm⟩
+theorem claim_verified {m : Merged n} (h : m.verify = true) {c : Chain} {j : Join n}
+    (hc : m.claim c = some j) : verifyJoin c j = true := by
+  cases m with
+  | execute a b =>
+    simp only [Merged.verify, Bool.and_eq_true] at h
+    cases c <;> simp [Merged.claim] at hc <;> subst hc
+    · exact h.1
+    · exact h.2
+  | abort c' x =>
+    simp only [Merged.claim] at hc
+    split at hc <;> simp at hc
+    subst hc; rename_i e; exact e ▸ h
 
-theorem lookup_none {c : Chain} {j : Join n} (h : verifyJoin c j = true) {a : Fin n}
-    (ha : touches j.request.ops c a = false) : j.lookup a = none := by
-  simp only [Join.lookup, Option.map_eq_none_iff, List.find?_eq_none, beq_iff_eq]
-  intro p hp e
-  have : p.1 ∈ j.locked.map (·.1) := List.mem_map_of_mem hp
-  rw [locked_eq h, mem_footprint, e, ha] at this
-  cases this
+/-- Closing a join neither creates nor destroys units of the chain's asset. -/
+theorem Inv.apply_supply {c : Chain} {s : State n} (h : Inv c s) {m : Merged n} {j : Join n}
+    (hc : m.claim c = some j) (ho : s.openJoin = some j) :
+    (s.apply c (resolve m)).supply = s.supply := by
+  have hl := (h.held j ho).lookup
+  simp only [State.supply]
+  suffices total (s.apply c (resolve m)).balance = total s.balance by rw [this]; rfl
+  cases m with
+  | abort c' x => congr 1; funext i; simp [State.apply, resolve]
+  | execute a b =>
+    have hs := runAll_spec (shared a b) (joinedView a b) c
+    have hv := joinedView_own hc
+    have key := sum_exchange (List.finRange n) (s.apply c (resolve (.execute a b))).balance
+      s.balance (amounts (runAll (shared a b) (joinedView a b)) c) (amounts (joinedView a b) c) (by
+        intro i
+        have hsome := hs.2 i
+        rw [hv, hl] at hsome
+        simp only [State.apply, resolve, State.locks, ho, amounts, hv, hl, Bool.true_and]
+        by_cases hu : used j.programs c i = true
+        · simp only [hu, ite_true, Option.isSome_some, Option.isSome_iff_exists] at hsome ⊢
+          obtain ⟨x, hx⟩ := hsome
+          simp [hx]; omega
+        · simp only [hu, Bool.false_eq_true, ite_false, Option.isSome_none,
+            Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at hsome ⊢
+          simp [hsome])
+    have := hs.1
+    simp only [total] at this ⊢
+    omega
 
-/-- While a join is unsettled, the balances it recorded are the real ones. -/
-theorem Inv.lookup {c : Chain} {done : Id n → Prop} {s : State n} (h : Inv c done s) {j : Join n}
-    (hj : j ∈ s.joined) (hd : ¬ done j.id) (a : Fin n) :
-    j.lookup a = if touches j.request.ops c a then some (s.balance a) else none := by
-  have hv := h.verified j hj
-  split
-  · rename_i ht
-    have hm : a ∈ j.locked.map (·.1) := by rw [locked_eq hv, mem_footprint]; exact ht
-    unfold Join.lookup
-    cases hf : j.locked.find? (·.1 == a) with
-    | none =>
-      rw [List.find?_eq_none] at hf
-      obtain ⟨p, hp, e⟩ := List.mem_map.mp hm
-      exact absurd (by simpa using e) (hf p hp)
-    | some p =>
-      have e : p.1 = a := by simpa using List.find?_some hf
-      have := (h.held j hj hd p (List.mem_of_find?_eq_some hf)).2
-      rw [e] at this; simp [this]
-  · rename_i ht; exact lookup_none hv (by simpa using ht)
+theorem advance_closed {c c' : Chain} {h : History n} {s : State n} {k : Nat}
+    (hs : s.closed c' = closedBy c' (h.effects.take k)) (d : Nat) :
+    (s.advance c h k d).closed c' = closedBy c' (h.effects.take (k + d)) := by
+  induction d with
+  | zero => exact hs
+  | succ d ih =>
+    rw [← Nat.add_assoc, closedBy_take_succ]
+    simp only [State.advance]
+    split
+    · rename_i r e; simp [State.apply, ih, e]
+    · rename_i ne
+      rw [ih]
+      cases e : h.effects[k + d]? with
+      | none => rfl
+      | some o => cases o with
+        | none => rfl
+        | some r => exact absurd e (ne r)
 
-theorem Inv.lock_iff {c : Chain} {done : Id n → Prop} {s : State n} (h : Inv c done s) {j : Join n}
-    (hj : j ∈ s.joined) (hd : ¬ done j.id) (a : Fin n) :
-    s.lock a = some j.id ↔ touches j.request.ops c a = true := by
-  rw [← mem_footprint, ← locked_eq (h.verified j hj)]
-  constructor
-  · intro hl
-    obtain ⟨_, x, hx, e, hm⟩ := h.locked a _ hl
-    exact h.once x hx j hj e ▸ hm
-  · intro hm
-    obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hm
-    exact (h.held j hj hd p hp).1
+theorem advance_keeps (c : Chain) (h : History n) (s : State n) (k d : Nat) :
+    (s.advance c h k d).joined = s.joined ∧ (s.advance c h k d).fees = s.fees ∧
+      (s.advance c h k d).laneHeight = s.laneHeight ∧
+      ∀ id ∈ s.spent, id ∈ (s.advance c h k d).spent := by
+  induction d with
+  | zero => exact ⟨rfl, rfl, rfl, fun _ h => h⟩
+  | succ d ih =>
+    simp only [State.advance]
+    split
+    · exact ⟨ih.1, ih.2.1, ih.2.2.1, fun id hi => by
+        simp only [State.apply, List.mem_append]; exact .inr (ih.2.2.2 id hi)⟩
+    · exact ih
 
-theorem joinedView_own (a b : Join n) (c : Chain) : joinedView a b c = (own c a b).lookup := by
-  cases c <;> rfl
+/-- Requests that a merged block settles are spent once a chain applied it. -/
+theorem advance_spends (c : Chain) (h : History n) (s : State n) (k d : Nat) {e : Nat}
+    {r : Resolution n} (h1 : k ≤ e) (h2 : e < k + d) (he : h.effects[e]? = some (some r)) :
+    ∀ p ∈ r.outcomes, p.1 ∈ (s.advance c h k d).spent := by
+  induction d with
+  | zero => omega
+  | succ d ih =>
+    intro p hp
+    simp only [State.advance]
+    by_cases hd : e = k + d
+    · subst hd; rw [he]
+      simp only [State.apply, List.mem_append]; exact .inl (List.mem_map_of_mem hp)
+    · have := ih (by omega) p hp
+      split
+      · simp only [State.apply, List.mem_append]; exact .inr this
+      · exact this
 
-/-- Applying a resolution neither creates nor destroys units of the chain's asset. -/
-theorem Inv.apply_total {c : Chain} {done : Id n → Prop} {s : State n} (h : Inv c done s)
-    {r : Resolution n} (hb : Backed c s r) : total (s.apply c r).balance = total s.balance := by
-  cases hw : r.writes with
-  | none =>
-    congr 1; funext a; simp only [State.apply, hw]; split <;> rfl
-  | some w =>
-    obtain ⟨a, b, rfl, hv, hj⟩ := hb w hw
-    obtain ⟨eid, hvo, eops⟩ := own_verified hv c
-    by_cases hd : done (own c a b).id
-    · congr 1; funext i
-      have : ¬ s.lock i = some a.id := fun hl => (h.locked i _ hl).1 (eid ▸ hd)
-      simp [State.apply, resolve, this]
-    · have hs := execute_spec (by simpa [resolve] using hw) c
-      have key := sum_exchange (List.finRange n) (State.apply c s (resolve (.execute a b))).balance
-        s.balance (amounts w c) (amounts (joinedView a b) c) (by
-          intro i
-          have hl := h.lookup hj hd i
-          have hk := h.lock_iff hj hd i
-          have hsome := hs.2 i
-          rw [joinedView_own, hl] at hsome
-          rw [eid] at hk
-          have hw' : execute a.request.ops (joinedView a b) = some w := by simpa [resolve] using hw
-          simp only [State.apply, resolve, hk, amounts, joinedView_own, hl, hw']
-          by_cases ht : touches (own c a b).request.ops c i = true
-          · simp only [ht, ite_true, Option.getD_some]; omega
-          · simp only [ht, Bool.false_eq_true, ite_false, Option.isSome_none,
-              Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at hsome ⊢
-            simp [hsome])
-      have := hs.1
-      simp only [total] at this ⊢
-      omega
+/-- What the chain knows of the merged block at index `e`: it is valid, it closes the next join, and
+that join is one of those the chain made by now. -/
+structure Backed (c : Chain) (h : History n) (s : State n) (e : Nat) (r : Resolution n)
+    (m : Merged n) : Prop where
+  same : r = resolve m
+  verified : m.verify = true
+  seq : ∀ j, m.claim c = some j → j.seq = closedBy c (h.effects.take e) + 1
+  made : ∀ j, m.claim c = some j → j.seq ≤ s.joined ∧ (s.closed c < j.seq → s.openJoin = some j)
 
-/-- What the loop in `settle` does. -/
-theorem Inv.applyAll {c : Chain} {done : Id n → Prop} {s : State n} (h : Inv c done s)
-    (l : List (Nat × Resolution n)) (hb : ∀ p ∈ l, Backed c s p.2) :
-    let s' := l.foldl (fun s p => s.apply c p.2) s
-    Inv c (fun id => done id ∨ ∃ p ∈ l, p.2.request = id) s' ∧ total s'.balance = total s.balance
-      ∧ s'.joined = s.joined := by
-  induction l generalizing done s with
-  | nil => exact ⟨h.congr (by simp), rfl, rfl⟩
-  | cons p l ih =>
-    have := ih (h.apply p.2) (fun q hq => hb q (List.mem_cons_of_mem _ hq))
-    refine ⟨this.1.congr ?_, this.2.1.trans (h.apply_total (hb p (by simp))), this.2.2⟩
-    intro id; simp only [List.mem_cons, exists_eq_or_imp, or_assoc, eq_comm (a := id)]
+/-- The merged blocks that a chain applies at once close its open join, or leave everything as it
+is. They cannot close two joins. -/
+theorem Inv.advance {c : Chain} {h : History n} {s : State n} (hi : Inv c s) {k : Nat}
+    (hs : s.closed c = closedBy c (h.effects.take k)) (d : Nat)
+    (hb : ∀ e, k ≤ e → e < k + d → ∀ r, h.effects[e]? = some (some r) →
+      ∃ m, Backed c h s e r m) :
+    let t := s.advance c h k d
+    (t.openJoin = s.openJoin ∧ t.balance = s.balance ∧ t.closed c = s.closed c ∧
+      ∀ e r, k ≤ e → e < k + d → h.effects[e]? = some (some r) → r.closes c = false) ∨
+    (∃ e m j, k ≤ e ∧ e < k + d ∧ h.effects[e]? = some (some (resolve m)) ∧
+      m.claim c = some j ∧ s.openJoin = some j ∧ t.openJoin = none ∧
+      t.closed c = s.closed c + 1 ∧ t.balance = (s.apply c (resolve m)).balance ∧
+      ∀ e' r, k ≤ e' → e' < k + d → h.effects[e']? = some (some r) → r.closes c = true →
+        e' = e) := by
+  induction d with
+  | zero => exact .inl ⟨rfl, rfl, rfl, fun e r h1 h2 => by omega⟩
+  | succ d ih =>
+    have ih := ih fun e h1 h2 => hb e h1 (by omega)
+    have hcl := advance_closed (c := c) (c' := c) hs d
+    -- Nothing closes at this step.
+    have quiet : ∀ (u : State n), u.openJoin = (s.advance c h k d).openJoin →
+        u.balance = (s.advance c h k d).balance → u.closed c = (s.advance c h k d).closed c →
+        (∀ r, h.effects[k + d]? = some (some r) → r.closes c = false) →
+        ((u.openJoin = s.openJoin ∧ u.balance = s.balance ∧ u.closed c = s.closed c ∧
+          ∀ e r, k ≤ e → e < k + (d + 1) → h.effects[e]? = some (some r) → r.closes c = false) ∨
+        (∃ e m j, k ≤ e ∧ e < k + (d + 1) ∧ h.effects[e]? = some (some (resolve m)) ∧
+          m.claim c = some j ∧ s.openJoin = some j ∧ u.openJoin = none ∧
+          u.closed c = s.closed c + 1 ∧ u.balance = (s.apply c (resolve m)).balance ∧
+          ∀ e' r, k ≤ e' → e' < k + (d + 1) → h.effects[e']? = some (some r) →
+            r.closes c = true → e' = e)) := by
+      intro u h1 h2 h3 hq
+      rcases ih with ⟨a, b, f, g⟩ | ⟨e, m, j, a1, a2, a3, a4, a5, a6, a7, a8, a9⟩
+      · refine .inl ⟨h1.trans a, h2.trans b, h3.trans f, fun e r e1 e2 he => ?_⟩
+        by_cases hd : e = k + d
+        · exact hq r (hd ▸ he)
+        · exact g e r e1 (by omega) he
+      · refine .inr ⟨e, m, j, a1, by omega, a3, a4, a5, h1.trans a6, h3.trans a7, h2.trans a8, ?_⟩
+        intro e' r e1 e2 he hcr
+        by_cases hd : e' = k + d
+        · rw [hq r (hd ▸ he)] at hcr; cases hcr
+        · exact a9 e' r e1 (by omega) he hcr
+    simp only [State.advance]
+    split
+    · rename_i r he
+      by_cases hr : r.closes c = true
+      · obtain ⟨m, hm⟩ := hb (k + d) (by omega) (by omega) r he
+        have hsm := hm.same; subst hsm
+        rw [resolve_closes] at hr
+        obtain ⟨j, hj⟩ := Option.isSome_iff_exists.mp hr
+        have h1 := hm.seq j hj
+        have h2 := hm.made j hj
+        have h3 := hi.joined_le
+        rcases ih with ⟨a, b, f, g⟩ | ⟨e, x, y, _, _, _, _, _, _, a7, _, _⟩
+        · have ho := h2.2 (by omega)
+          refine .inr ⟨k + d, m, j, by omega, by omega, he, hj, ho, ?_, ?_, ?_, ?_⟩
+          · simp [State.apply, resolve_closes, hj]
+          · simp [State.apply, resolve_closes, hj, f]
+          · funext i; simp [State.apply, State.locks, a, b]
+          · intro e' r e1 e2 he' hcr
+            by_cases hd : e' = k + d
+            · exact hd
+            · rw [g e' r e1 (by omega) he'] at hcr; cases hcr
+        · omega
+      · have hr : r.closes c = false := by simpa using hr
+        exact quiet _ (by simp [State.apply, hr]) (by funext i; simp [State.apply, hr])
+          (by simp [State.apply, hr]) (fun r' e' => by rw [he] at e'; cases e'; exact hr)
+    · rename_i ne
+      exact quiet _ rfl rfl rfl (fun r e' => absurd e' (ne r))
 
-/-- The effect of the loop on one account that request `id` has locked. -/
-theorem applyAll_locked {c : Chain} (l : List (Nat × Resolution n)) (s : State n) {i : Fin n}
-    {r : Resolution n} (hl : s.lock i = some r.request) (hr : ∃ p ∈ l, p.2 = r)
-    (hu : ∀ p ∈ l, p.2.request = r.request → p.2 = r) :
-    let s' := l.foldl (fun s p => s.apply c p.2) s
-    s'.lock i = none ∧ s'.balance i = (match r.writes with
-      | some w => (w c i).getD 0
-      | none => s.balance i) := by
-  have free : ∀ (l : List (Nat × Resolution n)) (s : State n), s.lock i = none →
-      (l.foldl (fun s p => s.apply c p.2) s).lock i = none ∧
-      (l.foldl (fun s p => s.apply c p.2) s).balance i = s.balance i := by
-    intro l
-    induction l with
-    | nil => intro s h; exact ⟨h, rfl⟩
-    | cons p l ih =>
-      intro s h
-      have := ih (s.apply c p.2) (by simp [State.apply, h])
-      refine ⟨this.1, this.2.trans (by simp [State.apply, h])⟩
-  induction l generalizing s with
-  | nil => simp at hr
-  | cons p l ih =>
-    by_cases he : p.2.request = r.request
-    · have := hu p (by simp) he
-      have f := free l (s.apply c p.2) (by simp [State.apply, hl, he])
-      refine ⟨f.1, f.2.trans ?_⟩
-      simp only [State.apply, this, hl, ite_true]
-      cases r.writes <;> rfl
-    · have ne : ¬ s.lock i = some p.2.request := by rw [hl]; simpa using Ne.symm he
-      have := ih (s.apply c p.2) (by simp [State.apply, hl, Ne.symm he]) (by
-        obtain ⟨q, hq, e⟩ := hr
-        simp only [List.mem_cons] at hq
-        rcases hq with rfl | hq
-        · exact absurd (by rw [e]) he
-        · exact ⟨q, hq, e⟩) (fun q hq => hu q (List.mem_cons_of_mem _ hq))
-      simpa [State.apply, ne] using this
+theorem Inv.advance_inv {c : Chain} {h : History n} {s : State n} (hi : Inv c s) {k : Nat}
+    (hs : s.closed c = closedBy c (h.effects.take k)) (d : Nat)
+    (hb : ∀ e, k ≤ e → e < k + d → ∀ r, h.effects[e]? = some (some r) →
+      ∃ m, Backed c h s e r m) :
+    Inv c (s.advance c h k d) ∧ (s.advance c h k d).supply = s.supply := by
+  obtain ⟨kj, kf, _, _⟩ := advance_keeps c h s k d
+  rcases hi.advance hs d hb with ⟨a, b, f, _⟩ | ⟨e, m, j, _, _, _, a4, a5, a6, a7, a8, _⟩
+  · refine ⟨⟨fun ho => ?_, fun j ho => ?_⟩, by simp only [State.supply, b, kf]⟩
+    · rw [kj, f]; exact hi.idle (a ▸ ho)
+    · have g := hi.held j (a ▸ ho)
+      exact ⟨by rw [kj, f]; exact g.joined, g.verified, by rw [f]; exact g.seq,
+        fun p hp => by rw [b]; exact g.real p hp⟩
+  · refine ⟨⟨fun _ => ?_, fun j ho => by rw [a6] at ho; cases ho⟩, ?_⟩
+    · rw [kj, a7]; exact (hi.held j a5).joined
+    · have := hi.apply_supply a4 a5
+      simp only [State.supply] at this ⊢
+      rw [a8, kf]; exact this
 
 end Merge

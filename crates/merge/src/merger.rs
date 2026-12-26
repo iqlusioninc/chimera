@@ -1,13 +1,13 @@
 //! The lane application: decides what goes into merged blocks and what they do.
-use crate::tx::{Asset, Claim, Merge, Scheme, View};
+use crate::tx::{Asset, Claim, Join, Merge, Scheme, View};
 use bytes::Bytes;
 use chimera_lane::{Application, Chain, Decided, Key, Submission};
-use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, RangeCfg};
+use commonware_codec::{Decode as _, DecodeExt as _, Encode as _};
 use commonware_consensus::simplex::types::Finalization;
 use commonware_cryptography::sha256::Digest;
 use commonware_parallel::Sequential;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
+    collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
@@ -18,10 +18,13 @@ pub const MAX_PAYLOAD: usize = 256 * 1024;
 /// The effect of a merged block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolution {
-    /// The request it settles.
-    pub request: Digest,
-    /// New balances of the locked accounts, or `None` if the merge failed or was aborted.
-    pub writes: Option<View>,
+    /// Whether it closes the open join of chain A and of chain B.
+    pub closes: [bool; 2],
+    /// The requests it settles, and whether they took effect. Programs that only one chain joined
+    /// are missing, unless that chain gives up on them. They can run later.
+    pub outcomes: BTreeMap<Digest, bool>,
+    /// New values of what the joins had locked. Empty after an abort.
+    pub writes: View,
 }
 
 /// Merged blocks as one chain decided them.
@@ -31,16 +34,16 @@ pub struct History {
     pub height: u64,
     /// Merged blocks by height. Old ones are missing.
     tips: BTreeMap<u64, Digest>,
-    /// Effects by height. A repeated request has no effect and no entry. Old ones are missing.
+    /// Effects by height. Old ones are missing, and those that do not fit the open joins.
     pub resolutions: BTreeMap<u64, Resolution>,
-    /// Height that settled each request.
-    settled: HashMap<Digest, u64>,
+    /// Number of joins of each chain that are closed.
+    pub closed: [u64; 2],
 }
 
 impl History {
-    /// Whether the request was settled at or below `height`.
-    pub fn settled(&self, request: &Digest, height: u64) -> bool {
-        self.settled.get(request).is_some_and(|h| *h <= height)
+    /// Whether a request took effect, or `None` if it is not settled or that was long ago.
+    pub fn outcome(&self, request: &Digest) -> Option<bool> {
+        self.resolutions.values().find_map(|r| r.outcomes.get(request).copied())
     }
 
     /// The merged block at this height, or what the first one builds on at height 0.
@@ -65,8 +68,8 @@ struct Inner {
     verifiers: [Scheme; 2],
     /// Each chain's view. They are equal unless too many shared validators are faulty.
     histories: [History; 2],
-    /// Finalized joins of unsettled requests, and when they arrived.
-    claims: BTreeMap<(Digest, Asset), (Claim, SystemTime)>,
+    /// Finalized joins that are not closed, and when they arrived.
+    claims: BTreeMap<(Asset, u64), (Claim, SystemTime)>,
     connected: bool,
 }
 
@@ -81,7 +84,7 @@ impl Merger {
             height: 0,
             tips: BTreeMap::from([(0, genesis)]),
             resolutions: BTreeMap::new(),
-            settled: HashMap::new(),
+            closed: [0; 2],
         };
         let histories = [history.clone(), history];
         let claims = BTreeMap::new();
@@ -102,7 +105,21 @@ impl Merger {
         read(&self.lock().histories[chain.index()])
     }
 
-    /// Forgets what the merged blocks below `height` did, but not which requests they settled.
+    /// Reads the merged blocks decided by `chain`, along with the partner's open join, if it has one
+    /// that this validator knows.
+    pub(crate) fn with_partner<T>(
+        &self,
+        chain: Chain,
+        read: impl FnOnce(&History, Option<&Join>) -> T,
+    ) -> T {
+        let inner = self.lock();
+        let history = &inner.histories[chain.index()];
+        let partner = Asset::from(chain).other();
+        let claim = inner.claims.get(&(partner, history.closed[partner as usize] + 1));
+        read(history, claim.and_then(|(claim, _)| claim.join()))
+    }
+
+    /// Forgets what the merged blocks below `height` did.
     pub(crate) fn forget(&self, chain: Chain, height: u64) {
         let history = &mut self.lock().histories[chain.index()];
         history.tips = history.tips.split_off(&height);
@@ -126,6 +143,15 @@ impl Merger {
 }
 
 impl Inner {
+    /// Forgets claims for joins that are closed.
+    fn drop_closed(&mut self) {
+        let Self { histories, claims, .. } = self;
+        claims.retain(|(chain, seq), _| {
+            histories.iter().all(|history| *seq > history.closed[*chain as usize])
+        });
+        self.update_connection();
+    }
+
     fn update_connection(&mut self) {
         let wanted = !self.claims.is_empty();
         if wanted != self.connected {
@@ -137,13 +163,7 @@ impl Inner {
 
 /// Whether the claim contains a well-formed join, whoever finalized it.
 pub(crate) fn verify_join(claim: &Claim) -> bool {
-    let chain = claim.chain();
-    let complete = |join: &crate::tx::Join| {
-        let footprint = join.request.footprint();
-        let own = footprint.into_iter().filter(|(other, _)| *other == chain).map(|(_, slot)| slot);
-        own.eq(join.locked.iter().map(|(slot, _)| slot.clone()))
-    };
-    claim.join().is_some_and(|join| complete(join) && join.request.verify())
+    claim.join().is_some_and(|join| join.verify(claim.chain()))
 }
 
 /// Whether a chain's quorum finalized the join. Depends only on the validator sets.
@@ -158,10 +178,7 @@ fn verify_claim(claim: &Claim, verifiers: &[Scheme; 2]) -> bool {
 pub(crate) fn verify_merge_with(merge: &Merge, valid: impl Fn(&Claim) -> bool) -> bool {
     match merge {
         Merge::Execute { a, b } => {
-            a.request == b.request
-                && (a.chain(), b.chain()) == (Asset::A, Asset::B)
-                && valid(a)
-                && valid(b)
+            (a.chain(), b.chain()) == (Asset::A, Asset::B) && valid(a) && valid(b)
         }
         Merge::Abort(claim) => valid(claim),
     }
@@ -174,17 +191,49 @@ fn verify_merge(merge: &Merge, verifiers: &[Scheme; 2]) -> bool {
 /// Runs a verified merge. Pure, so every validator of both chains gets the same result without
 /// holding the other chain's state.
 fn resolve(merge: &Merge) -> Resolution {
-    match merge {
-        Merge::Execute { a, b } => {
-            let mut view = View::new();
-            for claim in [a, b] {
-                let join = claim.join().expect("verified");
-                view.extend(join.locked.iter().map(|(k, v)| ((claim.chain(), k.clone()), *v)));
-            }
-            let request = &a.join().expect("verified").request;
-            Resolution { request: a.request, writes: request.execute(view) }
+    let mut outcomes = BTreeMap::new();
+    let (a, b) = match merge {
+        Merge::Execute { a, b } => (a, b),
+        Merge::Abort(claim) => {
+            let programs = &claim.join().expect("verified").programs;
+            outcomes.extend(programs.iter().map(|p| (p.request.id(), false)));
+            let closes = [Asset::A, Asset::B].map(|chain| chain == claim.chain());
+            return Resolution { closes, outcomes, writes: View::new() };
         }
-        Merge::Abort(claim) => Resolution { request: claim.request, writes: None },
+    };
+    let joins = [a, b].map(|claim| claim.join().expect("verified"));
+    let mut writes: View = View::new();
+    for (chain, join) in [Asset::A, Asset::B].into_iter().zip(joins) {
+        writes.extend(join.locked.iter().map(|(slot, value)| ((chain, slot.clone()), *value)));
+    }
+    let [ours, theirs] =
+        joins.map(|j| j.programs.iter().map(|p| (p.request.id(), p)).collect::<BTreeMap<_, _>>());
+    // Both joins have the same order, so it does not matter which one this follows.
+    for program in &joins[0].programs {
+        let id = program.request.id();
+        if theirs.contains_key(&id) {
+            let result = program.request.execute(writes.clone());
+            outcomes.insert(id, result.is_some());
+            writes = result.unwrap_or(writes);
+        }
+    }
+    for (id, program) in ours.iter().chain(&theirs) {
+        if program.last && !outcomes.contains_key(id) {
+            outcomes.insert(*id, false);
+        }
+    }
+    Resolution { closes: [true; 2], outcomes, writes }
+}
+
+impl History {
+    /// Whether the merge closes the next join of every chain that it closes one of. Any other merge
+    /// has no effect. It repeats an old one, or a captured chain made its join up.
+    fn fits(&self, merge: &Merge) -> bool {
+        let next = |claim: &Claim| claim.seq == self.closed[claim.chain() as usize] + 1;
+        match merge {
+            Merge::Execute { a, b } => next(a) && next(b),
+            Merge::Abort(claim) => next(claim),
+        }
     }
 }
 
@@ -199,21 +248,14 @@ impl Application for Merger {
         let inner = self.lock();
         let history = inner.histories.iter().find(|h| h.tip(h.height) == Some(key.parent))?;
         let now = (inner.host.now)();
-        let mut abort = None;
-        for ((request, asset), (claim, since)) in &inner.claims {
-            if history.settled.contains_key(request) {
-                continue;
-            }
-            let partner = inner.claims.get(&(*request, Asset::B));
-            if let (Asset::A, Some((b, _))) = (asset, partner) {
-                return Some(Merge::Execute { a: claim.clone(), b: b.clone() }.encode());
-            }
-            let waited = now.duration_since(*since).unwrap_or_default();
-            if waited >= inner.host.patience && abort.is_none() {
-                abort = Some(Merge::Abort(claim.clone()).encode());
-            }
+        let [a, b] = [Asset::A, Asset::B]
+            .map(|chain| inner.claims.get(&(chain, history.closed[chain as usize] + 1)));
+        if let (Some((a, _)), Some((b, _))) = (a, b) {
+            return Some(Merge::Execute { a: a.clone(), b: b.clone() }.encode());
         }
-        abort
+        let (claim, since) = a.or(b)?;
+        let waited = now.duration_since(*since).unwrap_or_default();
+        (waited >= inner.host.patience).then(|| Merge::Abort(claim.clone()).encode())
     }
 
     fn submit(&mut self, item: Bytes) -> Submission {
@@ -221,7 +263,7 @@ impl Application for Merger {
         let Ok(key) = Claim::peek(&item) else { return Submission::Invalid };
         let mut inner = self.lock();
         if inner.claims.contains_key(&key)
-            || inner.histories.iter().any(|h| h.settled.contains_key(&key.0))
+            || inner.histories.iter().any(|h| h.closed[key.0 as usize] >= key.1)
         {
             return Submission::Unneeded;
         }
@@ -247,27 +289,24 @@ impl Application for Merger {
         let history = &mut inner.histories[block.chain.index()];
         history.height = height;
         history.tips.insert(height, block.digest);
-        let request = resolution.request;
-        if let Entry::Vacant(entry) = history.settled.entry(request) {
-            entry.insert(height);
+        if history.fits(&merge) {
+            for (closed, closes) in history.closed.iter_mut().zip(resolution.closes) {
+                *closed += u64::from(closes);
+            }
             history.resolutions.insert(height, resolution);
         }
-        inner.claims.retain(|(r, _), _| *r != request);
-        inner.update_connection();
+        inner.drop_closed();
     }
 
-    fn restore(&mut self, chain: Chain, next: &Key, state: Bytes) {
-        let settled = BTreeSet::<Digest>::decode_cfg(state, &(RangeCfg::from(..), ()))
-            .expect("encoded by this validator");
+    fn restore(&mut self, chain: Chain, next: &Key, closed: Bytes) {
+        let closed =
+            <(u64, u64)>::decode_cfg(closed, &((), ())).expect("encoded by this validator");
         let mut inner = self.lock();
-        inner.claims.retain(|(request, _), _| !settled.contains(request));
         let history = &mut inner.histories[chain.index()];
         history.height = next.height - 1;
         history.tips = BTreeMap::from([(history.height, next.parent)]);
-        // The exact height no longer matters to anyone.
-        let old = settled.into_iter().map(|request| (request, 0));
-        history.settled = old.chain(std::mem::take(&mut history.settled)).collect();
-        inner.update_connection();
+        history.closed = closed.into();
+        inner.drop_closed();
     }
 }
 
@@ -277,7 +316,7 @@ pub(crate) mod tests {
     use crate::{
         market::Slot,
         state::State,
-        tx::{Block, Op, Request},
+        tx::{Block, Fee, Op, Request},
     };
     use commonware_consensus::{
         simplex::types::{Finalize, Proposal},
@@ -332,7 +371,7 @@ pub(crate) mod tests {
             lane_height: 0,
             transfers: vec![],
             calls: vec![],
-            joins: vec![state.join(chain, request).unwrap()],
+            join: Some(state.join(chain, vec![request.clone()]).unwrap()),
             state: None,
         }
     }
@@ -340,7 +379,123 @@ pub(crate) mod tests {
     pub(crate) fn claim(chain: Asset, request: &Request) -> Claim {
         let block = block(chain, request);
         let finalization = certify(&block, &schemes(chain)[..3]);
-        Claim { request: request.id(), block, headers: vec![], finalization }
+        Claim { seq: 1, block, headers: vec![], finalization }
+    }
+
+    /// Users 50 and 51 have 10 of each asset, and pay each other on both chains.
+    #[test]
+    fn a_batch_runs_in_order_and_only_what_both_joined() {
+        let key = |seed| PrivateKey::from_seed(seed);
+        let (x, y) = (key(50), key(51));
+        // `x` sends `amount` A, and gets one B for it.
+        let request = |amount, bid_a, bid_b| {
+            let step = |asset, from: &PrivateKey, to: &PrivateKey, amount| Op::Move {
+                chain: asset,
+                asset,
+                from: from.public_key(),
+                to: to.public_key(),
+                amount,
+            };
+            let ops = vec![step(Asset::A, &x, &y, amount), step(Asset::B, &y, &x, 1)];
+            let fee = Some(Fee { payer: key(52).public_key(), bid_a, bid_b });
+            Request::sign_paid(ops, 0, fee, &[&x, &y, &key(52)])
+        };
+        let start = || {
+            let mut state = State::default();
+            for seed in [50, 51, 52] {
+                state.balances.insert(Slot::Native(key(seed).public_key()), 10);
+            }
+            state.min_bid = 1;
+            state
+        };
+        let prove = |chain, join: Join| {
+            let block = Block { join: Some(join.clone()), ..block(chain, &self::request(0)) };
+            let finalization = certify(&block, &schemes(chain)[..3]);
+            Claim { seq: join.seq, block, headers: vec![], finalization }
+        };
+        let programs = [request(7, 2, 1), request(6, 1, 2), request(3, 1, 1)];
+        let [mut a, mut b] = [start(), start()];
+
+        // Chain A joins all three, chain B leaves out the last.
+        let first = a.join(Asset::A, programs.to_vec()).unwrap();
+        assert_eq!(a.get(&Slot::Fees), 2 * (2 + 1 + 1), "two slots each");
+        assert_eq!(a.balance(&key(52).public_key()), 2);
+        assert!(a.clone().join(Asset::A, vec![request(1, 1, 1)]).is_none(), "one is open");
+        let second = b.join(Asset::B, programs[..2].to_vec()).unwrap();
+        let merge = |a: &Join, b: &Join| Merge::Execute {
+            a: prove(Asset::A, a.clone()),
+            b: prove(Asset::B, b.clone()),
+        };
+        let resolution = resolve(&merge(&first, &second));
+        let ids = programs.each_ref().map(Request::id);
+        // The best bid moved 7 of 10, so 6 more fail. The program that only A joined waits.
+        assert_eq!(resolution.outcomes, [(ids[0], true), (ids[1], false)].into());
+        let amount =
+            |chain, user: &PrivateKey| resolution.writes[&(chain, Slot::Native(user.public_key()))];
+        assert_eq!([amount(Asset::A, &x), amount(Asset::A, &y)], [3, 17]);
+        assert_eq!([amount(Asset::B, &x), amount(Asset::B, &y)], [11, 9]);
+
+        // If both join all three, the one that fails does not stop the next.
+        let all = |chain| start().join(chain, programs.to_vec()).unwrap();
+        let outcomes = resolve(&merge(&all(Asset::A), &all(Asset::B))).outcomes;
+        assert_eq!(outcomes, [(ids[0], true), (ids[1], false), (ids[2], true)].into());
+
+        // Chain A applies that. The one left over gets two more tries, and pays only once.
+        let host = Host {
+            now: Box::new(|| SystemTime::UNIX_EPOCH),
+            connect: Box::new(|_| {}),
+            patience: Duration::ZERO,
+        };
+        let verifiers = [Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0));
+        let mut merger = Merger::new(host, verifiers, Sha256::hash(&[b"any"]));
+        let mut decide = |merge: &Merge| {
+            let height = merger.history(Chain::A).height + 1;
+            let key = Key { height, parent: Sha256::hash(&[b"any"]) };
+            let (payload, digest) = (merge.encode(), Sha256::hash(&[b"any"]));
+            merger.decided(Decided { chain: Chain::A, key, digest, payload, partner_bound: true });
+            merger.history(Chain::A)
+        };
+        let history = decide(&merge(&first, &second));
+        assert!(a.settle(Asset::A, &history, 1) && a.locks.is_empty());
+        assert!(a.join(Asset::A, vec![programs[0].clone()]).is_none(), "it ran already");
+        for (height, last) in [(2, false), (3, true)] {
+            let mut empty = second.clone();
+            empty.seq = height;
+            let again = a.join(Asset::A, vec![programs[2].clone()]).unwrap();
+            assert_eq!((again.seq, again.programs[0].last), (height, last));
+            assert_eq!(a.get(&Slot::Fees), 8, "paid once");
+            let history = decide(&merge(&again, &empty));
+            assert_eq!(history.outcome(&ids[2]), last.then_some(false));
+            assert!(a.settle(Asset::A, &history, height));
+            assert_eq!(a.done(&ids[2]), last);
+            // Repeating the merged block closes nothing.
+            if last {
+                let after = decide(&merge(&again, &empty));
+                assert_eq!((after.closed, after.height), ([3, 3], 4));
+                assert!(!after.resolutions.contains_key(&4));
+            }
+        }
+
+        // An order that differs from the bids, and programs that cannot pay.
+        let swapped = vec![programs[1].clone(), programs[0].clone()];
+        assert!(start().join(Asset::A, swapped).is_none());
+        assert!(start().join(Asset::A, vec![programs[0].clone(); 2]).is_none(), "twice");
+        assert!(start().join(Asset::A, vec![]).is_none());
+        assert!(start().join(Asset::A, vec![request(1, 6, 1)]).is_none(), "costs 12 of 10");
+        assert!(start().join(Asset::A, vec![request(1, u64::MAX, 1)]).is_none());
+        assert!(start().join(Asset::A, vec![request(1, 0, 1)]).is_none(), "below the minimum");
+        assert!(start().join(Asset::B, vec![request(1, 0, 1)]).is_some(), "enough for chain B");
+        // The payer has to agree, even if the program does not touch its balance otherwise.
+        let mut unpaid = programs[0].clone();
+        let payer = unpaid.owners().iter().position(|o| *o == key(52).public_key()).unwrap();
+        unpaid.signatures[payer] = key(50).sign(b"other", b"message");
+        assert!(start().join(Asset::A, vec![unpaid.clone()]).is_none());
+        unpaid.signatures.remove(payer);
+        assert!(!unpaid.verify());
+        let mut unordered = first.clone();
+        unordered.programs.swap(0, 1);
+        assert!(!verify_join(&prove(Asset::A, unordered)));
+        assert!(verify_join(&prove(Asset::A, first)));
     }
 
     #[test]
@@ -352,15 +507,17 @@ pub(crate) mod tests {
         assert!(ok(&execute(&a, &b)));
         assert!(ok(&Merge::Abort(b.clone())));
         for claim in [&a, &b] {
-            assert_eq!(Claim::peek(&claim.encode()).unwrap(), (claim.request, claim.chain()));
+            assert_eq!(Claim::peek(&claim.encode()).unwrap(), (claim.chain(), claim.seq));
         }
 
         assert!(!ok(&execute(&b, &a)), "sides swapped");
         assert!(!ok(&execute(&a, &a)), "one chain twice");
-        assert!(!ok(&execute(&a, &claim(Asset::B, &request(1)))), "different requests");
+        // The chains may have picked different programs. Then neither runs.
+        let merge = execute(&a, &claim(Asset::B, &request(1)));
+        assert!(ok(&merge) && resolve(&merge).outcomes.is_empty());
 
         let mut richer = a.clone();
-        richer.block.joins[0].locked[0].1 += 1;
+        richer.block.join.as_mut().unwrap().locked[0].1 += 1;
         assert!(!ok(&execute(&richer, &b)), "balance changed after finalization");
 
         // Even a real quorum cannot sign for the other chain.
@@ -370,14 +527,14 @@ pub(crate) mod tests {
 
         // A certified join must lock exactly the chain's side of the footprint.
         let mut partial = block(Asset::A, &request(0));
-        partial.joins[0].locked.pop();
+        partial.join.as_mut().unwrap().locked.pop();
         let finalization = certify(&partial, &schemes(Asset::A)[..3]);
-        let partial = Claim { request: a.request, block: partial, headers: vec![], finalization };
+        let partial = Claim { seq: 1, block: partial, headers: vec![], finalization };
         assert!(!ok(&execute(&partial, &b)), "missing account");
 
         // A later certificate proves the join only through an unbroken chain of headers.
         let later = |parent| {
-            let child = Block { joins: vec![], parent, ..block(Asset::A, &request(0)) };
+            let child = Block { join: None, parent, ..block(Asset::A, &request(0)) };
             let finalization = certify(&child, &schemes(Asset::A)[..3]);
             Claim { headers: vec![child.header()], finalization, ..a.clone() }
         };

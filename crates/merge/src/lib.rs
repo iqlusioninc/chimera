@@ -3,16 +3,17 @@
 //! Each chain runs its own Commonware Simplex consensus over its own accounts. When a user asks
 //! both chains for a merge:
 //!
-//! 1. Each chain finalizes a [`Join`](tx::Join), which locks the accounts the program touches and
-//!    records their balances. Every other account keeps working.
+//! 1. Each chain finalizes a [`Join`](tx::Join) of the programs that wait. It charges for them, locks
+//!    the accounts they touch and records their balances. Every other account keeps working.
 //! 2. A finalized join makes validators connect to the other chain's validators and start one
 //!    heterogeneous Paxos block in the lane.
-//! 3. That block runs the program over both chains' locked accounts. Either every step succeeds
-//!    or nothing changes, so it can do what neither chain could validate alone.
+//! 3. That block runs the programs that both chains joined over their locked accounts, one after the
+//!    other. Either every step of a program succeeds or it changes nothing, so it can do what
+//!    neither chain could validate alone.
 //! 4. Each chain applies its half in its next block and unlocks. The extra connections close.
 //!
 //! If the partner never joins, the lane decides to abort and the accounts unlock. A chain needs
-//! only its own quorum for that.
+//! only its own quorum for that. It keeps the [`Fee`](tx::Fee) either way, so locking is not free.
 //!
 //! Assets can cross to the other chain, which also has a swap pool and a lending market for them.
 //! See [`market`]. A program that needs just one chain runs there without a merge.

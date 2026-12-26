@@ -116,7 +116,7 @@ fn a_failing_step_changes_neither_chain() {
             assert!(world.wait(chain, LIMIT, settled(1)).await);
         }
         for (state, history) in world.views(Chain::A) {
-            assert_eq!(history.resolutions[&1].writes, None);
+            assert!(history.resolutions[&1].outcomes.values().eq([&false]));
             assert_eq!(state.balance(&u.pool.public_key()), 1000);
         }
         for (state, _) in world.views(Chain::B) {
@@ -147,8 +147,7 @@ fn only_locked_accounts_wait_for_a_dead_partner() {
         world.transfer(Transfer::sign(&u.pool, Asset::A, &shop, 1, 1));
         world.transfer(Transfer::sign(&bystander, Asset::A, &shop, 2, 0));
         let locked = Slot::Native(pool);
-        let during =
-            |s: &State, _: &History| s.balance(&shop) == 2 && s.locks.contains_key(&locked);
+        let during = |s: &State, _: &History| s.balance(&shop) == 2 && s.locks.contains(&locked);
         assert!(world.wait(Chain::A, LIMIT, during).await);
         // A decides to abort with its own quorum.
         assert!(world.wait(Chain::A, LIMIT, settled(1)).await);
@@ -163,14 +162,14 @@ fn only_locked_accounts_wait_for_a_dead_partner() {
         world.request(&arbitrage(110, 1));
         for chain in Chain::ALL {
             assert!(world.wait(chain, LIMIT, settled(2)).await);
-            assert!(world.views(chain)[0].1.resolutions[&2].writes.is_some());
+            assert!(world.views(chain)[0].1.resolutions[&2].outcomes.values().eq([&true]));
         }
         assert_supply(&world);
     });
 }
 
 #[test]
-fn overlapping_requests_run_one_at_a_time() {
+fn overlapping_requests_share_a_lock() {
     run(4, |context| async move {
         let world = world(&context).await;
         for nonce in 0..4 {
@@ -178,11 +177,12 @@ fn overlapping_requests_run_one_at_a_time() {
         }
         let carol = users().carol.public_key();
         let done = |s: &State, h: &History| {
-            h.resolutions.values().filter(|r| r.writes.is_some()).count() == 4
-                && s.balance(&carol) == 20
-                && s.locks.is_empty()
+            let ran = h.resolutions.values().flat_map(|r| r.outcomes.values());
+            ran.filter(|ran| **ran).count() == 4 && s.balance(&carol) == 20 && s.locks.is_empty()
         };
-        assert!(world.wait(Chain::B, LIMIT * 4, done).await);
+        assert!(world.wait(Chain::B, LIMIT, done).await);
+        // The first may go alone, but the others do not wait for each other.
+        assert!(world.views(Chain::B)[0].1.height <= 3);
         assert_supply(&world);
     });
 }
@@ -194,10 +194,10 @@ fn a_program_needs_every_owner_and_both_chains() {
     assert!(request.verify());
     let mut state = State::default();
     state.balances.insert(Slot::Native(u.pool.public_key()), 1000);
-    assert!(state.clone().join(Asset::A, &request).is_some());
+    assert!(state.clone().join(Asset::A, vec![request.clone()]).is_some());
 
     request.signatures.swap(0, 1);
-    assert!(state.join(Asset::A, &request).is_none(), "bad signatures");
+    assert!(state.join(Asset::A, vec![request]).is_none(), "bad signatures");
     let mut altered = arbitrage(110, 0);
     altered.nonce = 9;
     assert!(!altered.verify(), "signatures cover the terms");

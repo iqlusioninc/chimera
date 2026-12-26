@@ -101,115 +101,142 @@ theorem execute_spec {ops : List (Op n)} {v w : View n} (h : execute ops v = som
     have h2 := ih h
     exact ⟨h2.1.trans h1.1, fun a => (h2.2 a).trans (h1.2 a)⟩
 
+theorem runAll_spec (rs : List (Request n)) (v : View n) (c : Chain) :
+    total (amounts (runAll rs v) c) = total (amounts v c) ∧
+      ∀ a, (runAll rs v c a).isSome = (v c a).isSome := by
+  induction rs generalizing v with
+  | nil => exact ⟨rfl, fun _ => rfl⟩
+  | cons r rs ih =>
+    simp only [runAll]
+    have h := ih ((execute r.ops v).getD v)
+    cases e : execute r.ops v with
+    | none => simpa [e] using h
+    | some w =>
+      have g := execute_spec e c
+      simp only [e, Option.getD_some] at h ⊢
+      exact ⟨h.1.trans g.1, fun a => (h.2 a).trans (g.2 a)⟩
+
+theorem results_ids (rs : List (Request n)) (v : View n) :
+    (results rs v).map (·.1) = rs.map (·.id) := by
+  induction rs generalizing v with
+  | nil => rfl
+  | cons r rs ih => simp [results, ih]
+
 /-! ## Histories -/
 
-/-- What holds of every history built from a lane. -/
-structure Wf (h : History n) : Prop where
-  settled : h.settled = h.resolutions.map fun p => (p.2.request, p.1)
-  below : ∀ p ∈ h.resolutions, p.1 ≤ h.height
-  unique : ∀ p ∈ h.resolutions, ∀ q ∈ h.resolutions, p.2.request = q.2.request → p = q
+/-- How many joins of a chain these merged blocks closed. -/
+def closedBy (c : Chain) (l : List (Option (Resolution n))) : Nat :=
+  l.countP fun e => match e with | some r => r.closes c | none => false
 
-theorem Wf.isSettled {h : History n} (w : Wf h) {id : Id n} {k : Nat} :
-    h.isSettled id k = true ↔ ∃ p ∈ h.resolutions, p.2.request = id ∧ p.1 ≤ k := by
-  simp [History.isSettled, w.settled]
+theorem closedBy_take_le (c : Chain) (l : List (Option (Resolution n))) {i k : Nat} (h : i ≤ k) :
+    closedBy c (l.take i) ≤ closedBy c (l.take k) :=
+  ((List.take_prefix_take_left (l := l) h).sublist).countP_le
 
-theorem Wf.decided {h : History n} (w : Wf h) (m : Merged n) : Wf (h.decided m) := by
-  unfold History.decided
-  simp only
-  split
-  · exact ⟨w.settled, fun p hp => Nat.le_succ_of_le (w.below p hp), w.unique⟩
-  · rename_i hn
-    have hn : ∀ p ∈ h.resolutions, p.2.request ≠ (resolve m).request := by
-      intro p hp e
-      apply hn
-      rw [w.settled]
-      simp only [List.any_map, List.any_eq_true]
-      exact ⟨p, hp, by simp [e]⟩
-    refine ⟨by simp [w.settled], ?_, ?_⟩
-    · intro p hp
-      simp only [List.mem_append, List.mem_singleton] at hp
-      rcases hp with hp | rfl
-      · exact Nat.le_succ_of_le (w.below p hp)
-      · exact Nat.le_refl _
-    · intro p hp q hq e
-      simp only [List.mem_append, List.mem_singleton] at hp hq
-      rcases hp with hp | rfl <;> rcases hq with hq | rfl
-      · exact w.unique p hp q hq e
-      · exact absurd e (hn p hp)
-      · exact absurd e.symm (hn q hq)
-      · rfl
+theorem closedBy_take_succ (c : Chain) (l : List (Option (Resolution n))) (i : Nat) :
+    closedBy c (l.take (i + 1)) = closedBy c (l.take i) +
+      (match l[i]? with | some (some r) => if r.closes c then 1 else 0 | _ => 0) := by
+  rw [List.take_add_one]
+  unfold closedBy
+  rw [List.countP_append]
+  cases l[i]? with
+  | none => simp
+  | some e => cases e <;> simp [List.countP_cons]
 
-theorem Wf.foldl {h : History n} (w : Wf h) (lane : List (Merged n)) :
-    Wf (lane.foldl History.decided h) := by
-  induction lane generalizing h with
-  | nil => exact w
-  | cons m lane ih => exact ih (w.decided m)
+theorem ofLane_snoc (l : List (Merged n)) (m : Merged n) :
+    ofLane (l ++ [m]) = (ofLane l).decided m := by simp [ofLane]
 
-theorem ofLane_wf (lane : List (Merged n)) : Wf (ofLane lane) :=
-  Wf.foldl ⟨rfl, by simp [History.empty], by simp [History.empty]⟩ lane
+theorem snoc_induction {α : Type} {P : List α → Prop} (nil : P [])
+    (snoc : ∀ l x, P l → P (l ++ [x])) (l : List α) : P l := by
+  suffices ∀ k (l : List α), l.length = k → P l from this _ l rfl
+  intro k
+  induction k with
+  | zero => intro l h; rw [List.length_eq_zero_iff.mp h]; exact nil
+  | succ k ih =>
+    intro l h
+    have ne : l ≠ [] := by intro e; simp [e] at h
+    rw [← List.dropLast_concat_getLast ne]
+    exact snoc _ _ (ih _ (by simp [h]))
 
-/-- Later merged blocks only add resolutions at later heights. -/
-theorem foldl_extends (h : History n) (lane : List (Merged n)) :
-    (lane.foldl History.decided h).height = h.height + lane.length ∧
-    ∃ more, (lane.foldl History.decided h).resolutions = h.resolutions ++ more ∧
-      ∀ p ∈ more, h.height < p.1 := by
-  induction lane generalizing h with
-  | nil => exact ⟨rfl, [], by simp, by simp⟩
-  | cons m lane ih =>
-    obtain ⟨e, more, hm, hp⟩ := ih (h.decided m)
-    have eh : (h.decided m).height = h.height + 1 := by
-      unfold History.decided; simp only; split <;> rfl
-    refine ⟨by simp only [List.foldl_cons, List.length_cons, e, eh]; omega, ?_⟩
-    simp only [List.foldl_cons, hm]
-    by_cases hs : h.settled.any (·.1 == (resolve m).request)
-    · exact ⟨more, by simp [History.decided, hs], fun p h' => by have := hp p h'; omega⟩
-    · refine ⟨(h.height + 1, resolve m) :: more, by simp [History.decided, hs], ?_⟩
-      intro p h'
-      simp only [List.mem_cons] at h'
-      rcases h' with rfl | h'
-      · exact Nat.lt_succ_self _
-      · have := hp p h'; omega
+theorem ofLane_length (l : List (Merged n)) : (ofLane l).effects.length = l.length := by
+  induction l using snoc_induction with
+  | nil => rfl
+  | snoc l m ih => rw [ofLane_snoc]; unfold History.decided; split <;> simp [ih]
 
-theorem ofLane_height (lane : List (Merged n)) : (ofLane lane).height = lane.length := by
-  have := (foldl_extends .empty lane).1
-  simpa [ofLane, History.empty] using this
+theorem ofLane_closed (l : List (Merged n)) (c : Chain) :
+    (ofLane l).closed c = closedBy c (ofLane l).effects := by
+  induction l using snoc_induction with
+  | nil => rfl
+  | snoc l m ih =>
+    rw [ofLane_snoc]; unfold History.decided
+    split
+    · simp only [closedBy, List.countP_append] at ih ⊢
+      rw [ih]; simp [List.countP_cons]
+    · simp only [closedBy, List.countP_append] at ih ⊢
+      rw [ih]; simp
 
+/-- Later merged blocks do not change what earlier ones did. -/
 theorem ofLane_append (l m : List (Merged n)) :
-    ∃ more, (ofLane (l ++ m)).resolutions = (ofLane l).resolutions ++ more ∧
-      ∀ p ∈ more, l.length < p.1 := by
-  have h := (foldl_extends (ofLane l) m).2
-  rw [ofLane_height] at h
-  simpa [ofLane, List.foldl_append] using h
+    ∃ more, (ofLane (l ++ m)).effects = (ofLane l).effects ++ more := by
+  induction m using snoc_induction with
+  | nil => exact ⟨[], by simp⟩
+  | snoc m x ih =>
+    obtain ⟨more, h⟩ := ih
+    rw [← List.append_assoc, ofLane_snoc]; unfold History.decided
+    split <;> simp only [h, List.append_assoc] <;> exact ⟨_, rfl⟩
 
-/-- Every resolution comes from the merged block at its height. -/
-theorem ofLane_source (lane : List (Merged n)) :
-    ∀ p ∈ (ofLane lane).resolutions, ∃ m, lane[p.1 - 1]? = some m ∧ p.2 = resolve m ∧ 0 < p.1 := by
-  suffices ∀ (h : History n) (pre : List (Merged n)), h.height = pre.length →
-      (∀ p ∈ h.resolutions, ∃ m, pre[p.1 - 1]? = some m ∧ p.2 = resolve m ∧ 0 < p.1) →
-      ∀ p ∈ (lane.foldl History.decided h).resolutions,
-        ∃ m, (pre ++ lane)[p.1 - 1]? = some m ∧ p.2 = resolve m ∧ 0 < p.1 by
-    simpa [ofLane] using this .empty [] rfl (by simp [History.empty])
-  induction lane with
-  | nil => intro h pre _ hp; simpa using hp
-  | cons m lane ih =>
-    intro h pre hh hp
-    have := ih (h.decided m) (pre ++ [m])
-      (by unfold History.decided; simp only; split <;> simp [hh]) (by
-        have old : ∀ p ∈ h.resolutions,
-            ∃ x, (pre ++ [m])[p.1 - 1]? = some x ∧ p.2 = resolve x ∧ 0 < p.1 := by
-          intro p h'
-          obtain ⟨x, hx, r⟩ := hp p h'
-          have hlt := (List.getElem?_eq_some_iff.mp hx).1
-          exact ⟨x, by rw [List.getElem?_append_left hlt]; exact hx, r⟩
-        intro p h'
-        unfold History.decided at h'
-        simp only at h'
-        split at h'
-        · exact old p h'
-        · simp only [List.mem_append, List.mem_singleton] at h'
-          rcases h' with h' | rfl
-          · exact old p h'
-          · exact ⟨m, by simp [hh], rfl, Nat.succ_pos _⟩)
-    simpa using this
+theorem ofLane_take (l : List (Merged n)) (k : Nat) :
+    (ofLane l).effects.take k = (ofLane (l.take k)).effects := by
+  obtain ⟨more, h⟩ := ofLane_append (l.take k) (l.drop k)
+  rw [List.take_append_drop] at h
+  by_cases hk : k ≤ l.length
+  · have : (ofLane (l.take k)).effects.length = k := by rw [ofLane_length]; simp [hk]
+    rw [h, List.take_append_of_le_length (by omega), List.take_of_length_le (by omega)]
+  · rw [List.take_of_length_le (by rw [ofLane_length]; omega),
+      List.take_of_length_le (by omega : l.length ≤ k)]
+
+theorem resolve_closes (m : Merged n) (c : Chain) :
+    (resolve m).closes c = (m.claim c).isSome := by
+  cases m with
+  | execute a b => rfl
+  | abort c' j => cases c <;> cases c' <;> rfl
+
+/-- An effect comes from the merged block at its height, which closes the next join of each chain that
+it closes one of. -/
+theorem ofLane_source (l : List (Merged n)) {i : Nat} {r : Resolution n}
+    (h : (ofLane l).effects[i]? = some (some r)) :
+    ∃ m, l[i]? = some m ∧ r = resolve m ∧ ∀ c j, m.claim c = some j →
+      j.seq = closedBy c ((ofLane l).effects.take i) + 1 := by
+  induction l using snoc_induction with
+  | nil => simp [ofLane, History.empty] at h
+  | snoc l m ih =>
+    have len := ofLane_length l
+    by_cases hi : i < l.length
+    · obtain ⟨more, e⟩ := ofLane_append l [m]
+      rw [e, List.getElem?_append_left (by omega)] at h
+      obtain ⟨x, hx, hr, hs⟩ := ih h
+      refine ⟨x, by rw [List.getElem?_append_left hi]; exact hx, hr, ?_⟩
+      rw [e, List.take_append_of_le_length (by omega)]; exact hs
+    · have hlt := (List.getElem?_eq_some_iff.mp h).1
+      rw [ofLane_length] at hlt
+      have hi : i = l.length := by simp at hlt; omega
+      subst hi
+      refine ⟨m, by simp, ?_⟩
+      rw [ofLane_snoc] at h ⊢
+      unfold History.decided at h ⊢
+      split at h
+      · rename_i hf
+        rw [ite_eq_left hf]
+        rw [List.getElem?_append_right (by omega)] at h
+        simp only [len, Nat.sub_self, List.getElem?_cons_zero, Option.some.injEq] at h
+        refine ⟨h.symm, fun c j hj => ?_⟩
+        simp only
+        rw [List.take_append_of_le_length (by omega), List.take_of_length_le (by omega),
+          ← ofLane_closed]
+        simp only [History.fits, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true] at hf
+        cases c
+        · have := hf.1; rw [hj] at this; simpa using this
+        · have := hf.2; rw [hj] at this; simpa using this
+      · rw [List.getElem?_append_right (by omega)] at h
+        simp [len] at h
 
 end Merge

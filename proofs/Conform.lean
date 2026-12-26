@@ -124,10 +124,14 @@ def op : Parse (Merge.Op n) := do
   else return .require (← chain) (← account) (← next)
 
 def request : Parse (Merge.Request n) := do
-  return ⟨← many op, ← next, ← many account⟩
+  let ops ← many op
+  let nonce ← next
+  if (← next) == 0 then return ⟨ops, nonce, none, 0, 0, ← many account⟩
+  else return ⟨ops, nonce, some (← account), ← next, ← next, ← many account⟩
 
 def join : Parse (Merge.Join n) := do
-  return ⟨← request, ← many (do return (← account, ← next))⟩
+  return ⟨← next, ← many (do return ⟨← request, (← next) == 1⟩),
+    ← many (do return (← account, ← next))⟩
 
 def merged : Parse (Merge.Merged n) := do
   if (← next) == 0 then return .execute (← join) (← join)
@@ -139,11 +143,27 @@ def transfer : Parse (Merge.Transfer n) := do
 def put {α : Type} (f : Chain → α) (c : Chain) (x : α) : Chain → α := fun c' =>
   if c' = c then x else f c'
 
-def showState (s : Merge.State n) : List Nat :=
+/-- Requests per world, as in `trace.rs`. Their nonces are the numbers below this. -/
+def requests : Nat := 24
+
+def showState (c : Chain) (s : Merge.State n) : List Nat :=
   let all := List.finRange n
-  -- Nonces identify requests in the traces.
-  all.map s.balance ++ all.map (fun a => match s.lock a with | none => 0 | some id => id.2 + 1)
-    ++ [s.laneHeight, s.height] ++ all.map s.nonce
+  let tries := s.tries.map (·.2.1)
+  let spent := s.spent.map (·.2.1)
+  all.map s.balance ++ all.map (fun a => flag (s.locks c a)) ++ [s.laneHeight, s.height]
+    ++ all.map s.nonce ++ [s.joined, s.closed .A, s.closed .B, s.fees]
+    ++ (List.range requests).flatMap fun i => [tries.count i, flag (spent.contains i)]
+
+def showJoin (j : Merge.Join n) : List Nat :=
+  let request (r : Merge.Request n) :=
+    counted' (r.ops.map fun
+      | .move c a b x => [0, if c = .A then 0 else 1, a.val, b.val, x]
+      | .require c a x => [1, if c = .A then 0 else 1, a.val, x])
+    ++ [r.nonce] ++ (match r.payer with | none => [0] | some p => [1, p.val, r.bidA, r.bidB])
+    ++ counted (r.signers.map (·.val))
+  j.seq :: counted' (j.programs.map fun p => request p.request ++ [flag p.last])
+    ++ counted' (j.locked.map fun p => [p.1.val, p.2])
+where counted' (l : List (List Nat)) : List Nat := l.length :: l.flatten
 
 def showView (v : Merge.View n) : List Nat :=
   [Chain.A, .B].flatMap fun c => (List.finRange n).flatMap fun a =>
@@ -153,41 +173,48 @@ def stepMerge (s : Chains) (tag : String) : Parse (Chains × List Nat) := do
   match tag with
   | "S" =>
     let n ← next
+    let bidA ← next
     let a := (← times next n).toArray
+    let bidB ← next
     let b := (← times next n).toArray
-    return (⟨n, fun | .A => .new fun i => a[i]! | .B => .new fun i => b[i]!, fun _ => .empty⟩, [])
+    return (⟨n, fun | .A => .new (fun i => a[i]!) bidA | .B => .new (fun i => b[i]!) bidB,
+      fun _ => .empty⟩, [])
   | "J" =>
     let c ← chain
-    let r ← request
-    return (s, match (s.state c).join c r with
+    let rs ← many request
+    return (s, match (s.state c).join c rs with
       | none => [0]
-      | some (_, j) => 1 :: counted (j.locked.flatMap fun p => [p.1.val, p.2]))
+      | some (_, j) => 1 :: showJoin j)
   | "V" => return (s, [flag (← merged (n := s.n)).verify])
   | "D" =>
     let c ← chain
     let m ← merged
     let h := (s.history c).decided m
-    let id := (Merge.resolve m).request
-    let result := match h.resolutions.find? (·.1 == h.height) with
-      | none => [0]
-      | some (_, r) => match r.writes with
-        | none => [1]
-        | some w => 2 :: showView w
+    let closed := (h.closed .A, h.closed .B)
+    let h := { h with closed := fun | .A => closed.1 | .B => closed.2 }
+    let result := match h.effects.getLast? with
+      | some (some r) =>
+        [1, flag (r.closes .A), flag (r.closes .B)]
+          ++ counted (r.outcomes.map fun (id, ran) => 2 * id.2.1 + flag ran).mergeSort
+          ++ showView r.writes
+      | _ => [0]
     return ({ s with history := put s.history c h },
-      [h.height, flag (h.isSettled id h.height), flag (h.isSettled id (h.height - 1))] ++ result)
+      [h.effects.length, closed.1, closed.2] ++ result)
   | "B" =>
     let c ← chain
-    let b : Merge.Block s.n := ⟨← chain, ← next, ← many transfer, ← many join⟩
+    let b : Merge.Block s.n := ⟨← chain, ← next, ← many transfer,
+      ← if (← next) == 0 then pure none else some <$> join⟩
     return match (s.state c).execute c (s.history c) b with
       | none => (s, [0])
       | some t =>
         -- Look everything up once, so that long runs stay fast.
         let balance := Array.ofFn t.balance
-        let lock := Array.ofFn t.lock
         let nonce := Array.ofFn t.nonce
+        let closed := (t.closed .A, t.closed .B)
         let t := { t with
-          balance := fun i => balance[i]!, lock := fun i => lock[i]!, nonce := fun i => nonce[i]! }
-        ({ s with state := put s.state c t }, 1 :: showState t)
+          balance := fun i => balance[i]!, nonce := fun i => nonce[i]!
+          closed := fun | .A => closed.1 | .B => closed.2 }
+        ({ s with state := put s.state c t }, 1 :: showState c t)
   | _ => failure
 
 /-- Replays one file. Returns the number of lines, or fails at the first difference. -/
@@ -216,7 +243,7 @@ def main (args : List String) : IO UInt32 := do
     (replay voting ⟨⟨0, fun _ _ => false⟩, fun _ => 1, .empty⟩ stepVoting)
   let c ← IO.asTask (prio := .dedicated)
     (replay acceptors ⟨⟨0, fun _ _ => false⟩, 0, 0, .new⟩ stepVoter)
-  let b ← replay merges ⟨0, fun _ => .new fun _ => 0, fun _ => .empty⟩ stepMerge
+  let b ← replay merges ⟨0, fun _ => .new (fun _ => 0) 0, fun _ => .empty⟩ stepMerge
   let a ← IO.ofExcept a.get
   let c ← IO.ofExcept c.get
   if a < 1000 || b < 1000 || c < 1000 then

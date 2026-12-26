@@ -96,10 +96,13 @@ fn schemes(namespace: &[u8], n: u64) -> Vec<Scheme> {
     keys.into_iter().map(signer).collect()
 }
 
-/// A claim for `requests[0]`, from a block that joins all of them. The certificate is only valid
-/// for `namespace`.
-fn claim(namespace: &[u8], requests: &[Request], users: u64) -> Claim {
+/// A claim for a join of all these requests. The certificate is only valid for `namespace`.
+fn claim(namespace: &[u8], seq: u64, requests: &[Request], users: u64) -> Claim {
     let mut state = State::new(balances(users));
+    let mut requests = requests.to_vec();
+    requests.sort_by_cached_key(Request::rank);
+    let mut join = state.join(Asset::A, requests).unwrap();
+    join.seq = seq;
     let block = Block {
         chain: Asset::A,
         parent: Sha256::hash(&[b"parent"]),
@@ -107,7 +110,7 @@ fn claim(namespace: &[u8], requests: &[Request], users: u64) -> Claim {
         lane_height: 0,
         transfers: vec![],
         calls: vec![],
-        joins: requests.iter().map(|r| state.join(Asset::A, r).unwrap()).collect(),
+        join: Some(join),
         state: None,
     };
     let signers = schemes(namespace, 7);
@@ -117,7 +120,7 @@ fn claim(namespace: &[u8], requests: &[Request], users: u64) -> Claim {
         signers[..5].iter().map(|s| Finalize::sign(s, proposal.clone()).unwrap()).collect();
     let finalization =
         Finalization::from_finalizes(&signers[0], non_empty![@votes.iter()], &Sequential).unwrap();
-    Claim { request: requests[0].id(), block, headers: vec![], finalization }
+    Claim { seq, block, headers: vec![], finalization }
 }
 
 fn costs() {
@@ -163,21 +166,22 @@ fn costs() {
     let submit = |c: &Claim| Packet::Submit(c.encode()).encode();
 
     let small: Vec<Request> = (0..130).map(|i| swap(i, 1, 0)).collect();
-    let one = claim(namespace, &small[..1], 1);
+    let one = claim(namespace, 1, &small[..1], 1);
     time("submission: known", &mut node(), vec![submit(&one); 500]);
-    let new = (0..100).map(|i| submit(&claim(namespace, &small[i..=i], 130))).collect();
+    let new =
+        (0..100).map(|i| submit(&claim(namespace, i as u64 + 1, &small[i..=i], 130))).collect();
     time("submission: new, alone in its block", &mut node(), new);
-    let block = claim(namespace, &small[..], 130);
-    let of_block = |r: &Request| submit(&Claim { request: r.id(), ..block.clone() });
-    println!("a block with {} joins makes claims of {} bytes", small.len(), block.encode_size());
+    let batches: Vec<_> = (1..=20).map(|seq| claim(namespace, seq, &small, 130)).collect();
+    let block = batches[0].clone();
+    println!("a join of {} programs makes a claim of {} bytes", small.len(), block.encode_size());
     let mut full = node();
-    time("submission: new, from a full block", &mut full, small.iter().map(of_block).collect());
+    time("submission: new, 130 programs", &mut full, batches.iter().map(submit).collect());
     time(
         "submission: forged, one swap",
         &mut node(),
-        vec![submit(&claim(b"x", &small[..1], 1)); 500],
+        vec![submit(&claim(b"x", 1, &small[..1], 1)); 500],
     );
-    let large = submit(&claim(b"x", &[swap(0, 32, 0)], 32));
+    let large = submit(&claim(b"x", 1, &[swap(0, 32, 0)], 32));
     time("submission: forged, 64 signatures", &mut node(), vec![large; 200]);
 
     // The same claims, taken apart.
@@ -187,7 +191,7 @@ fn costs() {
         println!("  {name:44} {:9.1} us each", begin.elapsed().as_secs_f64() * 1e4);
     };
     let bytes = block.encode();
-    part("decode a claim from a full block", &|| {
+    part("decode a claim of 130 programs", &|| {
         Claim::decode(bytes.clone()).unwrap();
     });
     part("digest of its block", &|| {
@@ -200,7 +204,7 @@ fn costs() {
     part("verify a request with 2 signatures", &|| assert!(small[0].verify()));
     let wide = swap(0, 32, 0);
     part("verify a request with 64 signatures", &|| assert!(wide.verify()));
-    time("submission: known, from a full block", &mut full, small.iter().map(of_block).collect());
+    time("submission: known, 130 programs", &mut full, batches.iter().map(submit).collect());
 
     // What every validator does with the state at a checkpoint, and after a restart or a sync.
     for users in [20_000, 200_000, 1_000_000] {
@@ -225,7 +229,7 @@ fn costs() {
     };
     time("summary: empty", &mut node(), vec![have(0); 2000]);
     time("summary: 4096 unknown tips", &mut node(), vec![have(4096); 200]);
-    time("summary: empty, 130 claims waiting", &mut full, vec![have(0); 200]);
+    time("summary: empty, 20 claims waiting", &mut full, vec![have(0); 200]);
 
     let request = |id: Digest| Packet::Request(key, vec![id]).encode();
     time("request: unknown message", &mut node(), vec![request(genesis); 2000]);
@@ -417,10 +421,12 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
             context.sleep(Duration::from_millis(25)).await;
             let history = watcher.merger.history(Chain::A);
             for (_, resolution) in history.resolutions.range(seen + 1..) {
-                if let Some((i, nonce, since)) = open.remove(&resolution.request) {
-                    waits.push(since.elapsed().as_secs_f64());
-                    failed += u64::from(resolution.writes.is_none());
-                    open.extend([ask(i, nonce + 1)]);
+                for (request, ran) in &resolution.outcomes {
+                    if let Some((i, nonce, since)) = open.remove(request) {
+                        waits.push(since.elapsed().as_secs_f64());
+                        failed += u64::from(!ran);
+                        open.extend([ask(i, nonce + 1)]);
+                    }
                 }
             }
             seen = history.height;
@@ -451,8 +457,8 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
         waits.sort_by(f64::total_cmp);
         let at = |q: f64| waits.get((waits.len() as f64 * q) as usize).copied().unwrap_or(f64::NAN);
         let mut text = format!(
-            "{merges} at once, attack {attack}: {:.1} merges/s ({failed} aborted), wait {:.2} s median, {:.2} s p95, {cpu:.1} cores for {} validators, {:.1} MB/s to the flooder\n",
-            waits.len() as f64 / elapsed, at(0.5), at(0.95), validators.len() + 1,
+            "{merges} at once, attack {attack}: {:.1} programs/s ({failed} failed) in {:.1} merged blocks/s, wait {:.2} s median, {:.2} s p95, {cpu:.1} cores for {} validators, {:.1} MB/s to the flooder\n",
+            waits.len() as f64 / elapsed, seen as f64 / elapsed, at(0.5), at(0.95), validators.len() + 1,
             received.load(Ordering::Relaxed) as f64 / elapsed / 1e6,
         );
         if let Some((_, height)) = back {
@@ -516,7 +522,7 @@ async fn flood(
             }
         }
     });
-    let forged = Packet::Submit(claim(b"x", &[swap(0, 32, 0)], 32).encode()).encode();
+    let forged = Packet::Submit(claim(b"x", 1, &[swap(0, 32, 0)], 32).encode()).encode();
     let tips: Vec<Digest> = (0..4096u32).map(|i| Sha256::hash(&[&i.to_be_bytes()])).collect();
     loop {
         context.sleep(Duration::from_millis(5)).await;
