@@ -619,6 +619,12 @@ mod tests {
         assert!(!state.call(Asset::A, &both));
         assert!(state.call(Asset::A, &sign(vec![price(840_000)], 0, 9)));
         assert_eq!(state.get(&Slot::Price), 840_000);
+        // Naming the oracle is not enough, even if someone else signs and pays.
+        let fee = Some(Fee { payer: user(1), bid_a: 0, bid_b: 0 });
+        let mut forged = Request::sign_paid(vec![price(1)], 1, fee, &[&key(1), &key(9)]);
+        let oracle = forged.owners().iter().position(|owner| *owner == user(9)).unwrap();
+        forged.signatures.remove(oracle);
+        assert!(!state.call(Asset::A, &forged));
         let mut ops = liquidation(80, 100, 84);
         ops.insert(0, price(1));
         assert!(!Request::sign(ops, 0, &[&key(2), &key(9)]).verify());
