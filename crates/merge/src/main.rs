@@ -71,7 +71,8 @@ fn main() {
         println!("[{:5.1}s] chain B loses its quorum, and another merge is requested", clock());
         world.request(&arbitrage(1));
         world.transfer(Transfer::sign(dave, Asset::A, &id(dave), 1, 0));
-        let aborted = |h: &History| h.height == 2 && h.resolutions[&2].writes.is_none();
+        let aborted =
+            |h: &History| h.height == 2 && h.resolutions[&2].outcomes.values().all(|ran| !ran);
         assert!(world.wait(Chain::A, LIMIT, |s, h| aborted(h) && s.locks.is_empty()).await);
         println!("[{:5.1}s] chain A aborted on its own and unlocked", clock());
 

@@ -78,6 +78,8 @@ pub struct Market {
     pub price: u64,
     /// Units of the chain's own asset that are on the partner chain.
     pub abroad: u64,
+    /// What users paid for programs so far, in the chain's own asset.
+    pub fees: u64,
 }
 
 /// One account.
@@ -108,13 +110,14 @@ fn status(validator: &Validator) -> Status {
             collateral: state.get(&Slot::Collateral(key.clone())),
             debt: state.get(&Slot::Debt(key.clone())),
             nonce: state.nonce(key),
-            locked: state.locks.keys().any(|slot| slot.user() == Some(key)),
+            locked: state.locks.iter().any(|slot| slot.user() == Some(key)),
         };
         let market = Market {
             reserves: [Asset::A, Asset::B].map(|asset| state.get(&Slot::Reserve(asset))),
             cash: state.get(&Slot::Cash),
             price: state.get(&Slot::Price),
             abroad: state.get(&Slot::Abroad),
+            fees: state.get(&Slot::Fees),
         };
         let users: BTreeSet<_> = state.balances.keys().filter_map(Slot::user).collect();
         let history = validator.merger.history(chain);
@@ -126,7 +129,9 @@ fn status(validator: &Validator) -> Status {
             synced_height: base.synced(),
             accounts: users.into_iter().map(|k| (hex(&k.encode()), account(k))).collect(),
             market,
-            merges: applied.map(|(_, r)| (hex(&r.request), r.writes.is_some())).collect(),
+            merges: applied
+                .flat_map(|(_, r)| r.outcomes.iter().map(|(id, ran)| (hex(id), *ran)))
+                .collect(),
         };
         chains.insert(["A", "B"][chain.index()].to_string(), status);
     }
@@ -158,7 +163,8 @@ async fn merge(State(validator): State<Arc<Validator>>, body: String) -> Reply {
     }
 }
 
-/// Whether a chain of this validator joined or ran a request, in a finalized block.
+/// Whether a request ran, failed or was aborted, in a finalized block of any of this validator's
+/// chains.
 async fn done(
     State(validator): State<Arc<Validator>>,
     UrlPath(request): UrlPath<String>,

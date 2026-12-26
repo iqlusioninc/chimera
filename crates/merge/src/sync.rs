@@ -307,7 +307,7 @@ mod tests {
             lane_height: 0,
             transfers: vec![],
             calls: vec![],
-            joins: vec![],
+            join: None,
             state: Some(commitment(&state)),
         };
         let next =
@@ -389,7 +389,7 @@ mod tests {
         );
         // Certified by another chain's validators.
         let tip = Block {
-            joins: vec![],
+            join: None,
             transfers: vec![],
             calls: vec![],
             chain: Asset::A,

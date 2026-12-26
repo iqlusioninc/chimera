@@ -42,6 +42,8 @@ pub enum Slot {
     /// Units of the chain's own asset that are on the partner chain. The partner can never send
     /// back more, so if it is captured, it cannot create this asset.
     Abroad,
+    /// What users paid for running programs. Nobody can spend it yet.
+    Fees,
 }
 
 impl Slot {
@@ -79,6 +81,7 @@ impl Slot {
             Self::Debt(_) => 5,
             Self::Price => 6,
             Self::Abroad => 7,
+            Self::Fees => 8,
         }
     }
 }
@@ -92,7 +95,7 @@ impl Write for Slot {
             | Self::Collateral(user)
             | Self::Debt(user) => user.write(buf),
             Self::Reserve(asset) => asset.write(buf),
-            Self::Cash | Self::Price | Self::Abroad => {}
+            Self::Cash | Self::Price | Self::Abroad | Self::Fees => {}
         }
     }
 }
@@ -105,7 +108,7 @@ impl EncodeSize for Slot {
             | Self::Collateral(user)
             | Self::Debt(user) => user.encode_size(),
             Self::Reserve(asset) => asset.encode_size(),
-            Self::Cash | Self::Price | Self::Abroad => 0,
+            Self::Cash | Self::Price | Self::Abroad | Self::Fees => 0,
         }
     }
 }
@@ -122,6 +125,7 @@ impl Read for Slot {
             5 => Self::Debt(PublicKey::read(buf)?),
             6 => Self::Price,
             7 => Self::Abroad,
+            8 => Self::Fees,
             tag => return Err(Error::InvalidEnum(tag)),
         })
     }
@@ -140,6 +144,8 @@ pub struct Contracts {
     pub price: u64,
     /// Who may change the price.
     pub oracle: Option<PublicKey>,
+    /// Least that a program has to bid for each slot it uses on this chain.
+    pub min_bid: u64,
 }
 
 /// The state of both chains before their first block, or `None` if there is more than `u64::MAX`
@@ -173,6 +179,7 @@ pub fn genesis(
             .filter(|(_, amount)| *amount > 0),
         );
         state.oracle = own.oracle.clone();
+        state.min_bid = own.min_bid;
         states.push(state);
     }
     states.try_into().ok()
@@ -345,7 +352,7 @@ mod tests {
 
     /// Runs a program over both chains at once.
     fn run(states: &mut [State; 2], ops: &[Op]) -> bool {
-        let request = Request { ops: ops.to_vec(), nonce: 0, signatures: Vec::new() };
+        let request = Request { ops: ops.to_vec(), nonce: 0, fee: None, signatures: Vec::new() };
         let view = request.footprint().into_iter().map(|key| {
             let value = states[key.0 as usize].get(&key.1);
             (key, value)
@@ -510,6 +517,7 @@ mod tests {
                 cash: r.random_range(0..500),
                 price: r.random_range(0..3_000_000),
                 oracle: Some(user(9)),
+                min_bid: 0,
             });
             let accounts =
                 [(); 2].map(|()| (1..4).map(|i| (user(i), r.random_range(0..200))).collect());
@@ -601,9 +609,10 @@ mod tests {
 
         // A merge holds the loan, the market and its price until it is settled.
         let merge = sign(liquidation(80, 100, 84), 0, 2);
-        assert!(state.join(Asset::A, &merge).is_some());
+        assert!(state.join(Asset::A, vec![merge]).is_some());
         assert_eq!(state.preview(Asset::A, &sign(vec![price(5)], 1, 9)), Err(Refusal::Locked),);
-        assert!(!state.available(Asset::A, &sign(liquidation(80, 100, 84), 1, 2)));
+        let another = sign(liquidation(80, 100, 84), 1, 2);
+        assert!(state.join(Asset::A, vec![another]).is_none(), "one join at a time");
 
         let copy = State::decode_cfg(state.encode(), &()).unwrap();
         assert_eq!(copy, state);

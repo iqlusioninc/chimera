@@ -407,7 +407,7 @@ struct Ledger {
     transfers: BTreeMap<(PublicKey, u64, Digest), Transfer>,
     requests: BTreeMap<Digest, Request>,
     /// Claims for this chain's finalized joins, by request, until they are settled.
-    claims: BTreeMap<Digest, Claim>,
+    claims: BTreeMap<u64, Claim>,
     /// Entries to append to the log.
     records: Vec<Record>,
     /// Where the log has each of `blocks`.
@@ -484,7 +484,7 @@ impl Ledger {
                 let _ = self.finalize();
             }
             Record::Saved(saved) => {
-                self.claims.extend(saved.claims.into_iter().map(|claim| (claim.request, claim)));
+                self.claims.extend(saved.claims.into_iter().map(|claim| (claim.seq, claim)));
                 if self.restore(saved.snapshot) {
                     self.synced = saved.synced;
                 }
@@ -563,10 +563,17 @@ impl Ledger {
         Ok(&self.states[&digest])
     }
 
+    /// Known requests, best bid first.
+    fn ranked(&self) -> Vec<&Request> {
+        let mut requests: Vec<_> = self.requests.values().collect();
+        requests.sort_by_cached_key(|request| request.rank());
+        requests
+    }
+
     fn build(&mut self, parent: Digest) -> Result<Digest, Unknown> {
         let mut state = self.state(parent)?.clone();
-        let (asset, transfers, requests) = (self.asset, &self.transfers, &self.requests);
-        let block = self.merger.with_history(self.chain, |history| {
+        let (asset, transfers, requests) = (self.asset, &self.transfers, self.ranked());
+        let block = self.merger.with_partner(self.chain, |history, partner| {
             let lane_height = history.height;
             if !state.settle(asset, history, lane_height) {
                 return Err(Unknown::Lane);
@@ -584,31 +591,41 @@ impl Ledger {
                 .take(MAX_ITEMS)
                 .cloned()
                 .collect();
-            let calls: Vec<_> = requests
-                .values()
-                .filter(|r| r.local().is_some())
-                .filter(|r| state.preview(asset, r).is_ok() && fits(r.encode_size()))
-                .take(MAX_ITEMS)
-                .cloned()
-                .collect();
-            let calls = calls.into_iter().filter(|r| state.call(asset, r)).collect();
-            // A join is its request and the value of each slot.
-            let size = |r: &Request| r.encode_size() + 48 * r.footprint().len();
-            let mut joins = Vec::new();
-            for (id, request) in requests {
-                // Requests that wait for a lock must not use up the space of others.
-                if joins.len() < MAX_ITEMS
-                    && request.local().is_none()
-                    && !history.settled(id, lane_height)
-                    && state.available(asset, request)
-                    && fits(size(request))
+            // Between two joins, programs for this chain alone go first. So no merge can keep an
+            // oracle from changing its price for long.
+            let mut calls = Vec::new();
+            for request in requests.iter().filter(|r| r.local().is_some()) {
+                if calls.len() < MAX_ITEMS
+                    && state.preview(asset, request).is_ok()
+                    && fits(request.encode_size())
+                    && state.call(asset, request)
                 {
-                    joins.extend(state.join(asset, request));
+                    calls.push((*request).clone());
                 }
             }
+            let mut programs = Vec::new();
+            if state.idle(asset) {
+                let mut admit = |request: &Request| {
+                    // Each slot adds its value to the join.
+                    let size = request.encode_size() + 48 * request.slots(asset).count();
+                    if programs.len() < MAX_ITEMS && state.ready(asset, request) && fits(size) {
+                        programs.extend(state.admit(asset, request));
+                    }
+                    !programs.is_empty()
+                };
+                // Only programs that both chains join can run. So follow the partner if it joined
+                // already.
+                let theirs = partner.into_iter().flat_map(|join| &join.programs);
+                if !theirs.fold(false, |_, program| admit(&program.request)) {
+                    requests.iter().filter(|r| r.local().is_none()).for_each(|request| {
+                        admit(request);
+                    });
+                }
+            }
+            let join = (!programs.is_empty()).then(|| state.lock(asset, programs));
             state.height += 1;
             let (height, state) = (state.height, state.commitment(self.checkpoint));
-            Ok(Block { chain: asset, parent, height, lane_height, transfers, calls, joins, state })
+            Ok(Block { chain: asset, parent, height, lane_height, transfers, calls, join, state })
         })?;
         let digest = block.digest();
         self.arrived(block, true);
@@ -662,18 +679,18 @@ impl Ledger {
                     self.proofs.pop_first();
                 }
             }
-            for join in &self.blocks[digest].joins {
-                let request = join.request.id();
-                let done = self.merger.with_history(self.chain, |h| h.settled(&request, u64::MAX));
-                // A longer gap means this validator was offline. Others made the claim.
-                if !done && path.len() - i <= MAX_ITEMS {
-                    let block = self.blocks[digest].clone();
-                    let headers = path[i + 1..].iter().map(|d| self.blocks[d].header()).collect();
-                    let finalization = finalization.clone();
-                    let claim = Claim { request, block, headers, finalization };
-                    self.claims.insert(request, claim.clone());
-                    claims.push(claim);
-                }
+            let Some(join) = &block.join else { continue };
+            let seq = join.seq;
+            let done = self
+                .merger
+                .with_history(self.chain, |history| history.closed[self.chain.index()] >= seq);
+            // A longer gap means this validator was offline. Others made the claim.
+            if !done && path.len() - i <= MAX_ITEMS {
+                let block = block.clone();
+                let headers = path[i + 1..].iter().map(|d| self.blocks[d].header()).collect();
+                let claim = Claim { seq, block, headers, finalization: finalization.clone() };
+                self.claims.insert(seq, claim.clone());
+                claims.push(claim);
             }
         }
         Ok(claims)
@@ -702,17 +719,9 @@ impl Ledger {
             self.states.insert(digest, state);
         }
         self.states.retain(|digest, s| *digest == tip || s.height > state.height);
-        self.claims.retain(|request, _| !state.settled.contains(request));
+        self.claims.retain(|seq, _| *seq > state.closed[self.chain.index()]);
         self.transfers.retain(|(from, nonce, _), _| *nonce >= state.nonce(from));
-        self.merger.with_history(self.chain, |history| {
-            self.requests.retain(|id, request| match request.local() {
-                // Programs that would fail have to be sent again. Otherwise they would pile up.
-                Some(_) => {
-                    matches!(state.preview(self.asset, request), Ok(_) | Err(Refusal::Locked))
-                }
-                None => !history.settled(id, state.lane_height),
-            });
-        });
+        self.requests.retain(|_, request| pending(&state, self.asset, request));
         Ok(Some(state))
     }
 
@@ -721,9 +730,9 @@ impl Ledger {
     /// replace by a state sync.
     fn save(&mut self, digest: Digest, state: &State, snapshot: Snapshot) {
         self.floor = (digest, state.height);
-        self.claims.retain(|request, _| !state.settled.contains(request));
+        self.claims.retain(|seq, _| *seq > state.closed[self.chain.index()]);
         let next = Key { height: state.lane_height + 1, parent: state.lane_tip };
-        self.lane = Some((next, state.settled.encode()));
+        self.lane = Some((next, <(u64, u64)>::from(state.closed).encode()));
         self.merger.forget(self.chain, state.lane_height.saturating_sub(RESULTS));
         let low = state.height.saturating_sub(self.checkpoint.saturating_mul(2));
         self.blocks.retain(|_, block| block.height > low);
@@ -768,7 +777,7 @@ impl Ledger {
             self.ahead = newer.or_else(|| Some(snapshot.manifest.finalization.clone()));
         }
         self.executed = digest;
-        self.requests.retain(|id, _| !state.settled.contains(id));
+        self.requests.retain(|_, request| pending(&state, self.asset, request));
         self.transfers.retain(|(from, nonce, _), _| *nonce >= state.nonce(from));
         self.proofs.clear();
         self.keep(state.height, snapshot.clone());
@@ -794,24 +803,34 @@ impl Ledger {
 
     fn add_request(&mut self, request: Request) -> bool {
         let id = request.id();
-        let new = !self.requests.contains_key(&id)
-            && self.requests.len() < MAX_POOL
-            && match request.local() {
-                Some(_) => {
-                    let state = self.states.get(&self.executed);
-                    let preview = state.map(|state| state.preview(self.asset, &request));
-                    matches!(preview, Some(Ok(_) | Err(Refusal::Locked)))
-                        && request.verify_local(self.asset)
-                }
-                None => {
-                    !self.merger.with_history(self.chain, |h| h.settled(&id, u64::MAX))
-                        && request.verify()
-                }
-            };
-        if new {
-            self.requests.insert(id, request);
+        let state = self.states.get(&self.executed);
+        if self.requests.contains_key(&id)
+            || !state.is_some_and(|state| pending(state, self.asset, &request))
+            || !request
+                .local()
+                .map_or_else(|| request.verify(), |chain| request.verify_local(chain))
+        {
+            return false;
         }
-        new
+        if self.requests.len() >= MAX_POOL {
+            // The worst bid makes room for a better one.
+            let worst = self.requests.values().map(Request::rank).max().expect("not empty");
+            if request.rank() > worst {
+                return false;
+            }
+            self.requests.remove(&worst.2);
+        }
+        self.requests.insert(id, request);
+        true
+    }
+}
+
+/// Whether to keep a request for a later block. Programs that a single chain would refuse have to be
+/// sent again, and so do those that cannot pay. Otherwise they would pile up.
+fn pending(state: &State, asset: Asset, request: &Request) -> bool {
+    match request.local() {
+        Some(_) => matches!(state.preview(asset, request), Ok(_) | Err(Refusal::Locked)),
+        None => state.ready(asset, request),
     }
 }
 
@@ -892,8 +911,8 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
             }
         }
         // The lane may not have heard of these before the restart.
-        if let Some((next, settled)) = ledger.lane.take() {
-            let _ = self.lane.skip(ledger.chain, next, settled);
+        if let Some((next, closed)) = ledger.lane.take() {
+            let _ = self.lane.skip(ledger.chain, next, closed);
         }
         for claim in ledger.claims.values() {
             let _ = self.lane.submit(claim.encode());
@@ -998,8 +1017,8 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                 journal = journal.commit().await?;
             }
             // Only now, so that a restart finds the state that the lane continues from.
-            if let Some((next, settled)) = ledger.lane.take() {
-                let _ = self.lane.skip(ledger.chain, next, settled);
+            if let Some((next, closed)) = ledger.lane.take() {
+                let _ = self.lane.skip(ledger.chain, next, closed);
                 (journal, _) = journal.prune(ledger.needed()).await?;
             }
             for ask in asks {
@@ -1012,8 +1031,8 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                 let _ = sender.send(to, packet.encode(), true);
             }
             for claim in claims {
-                let request = claim.request;
-                info!(chain = ?ledger.chain, ?request, "joined a merge");
+                let programs = claim.join().map_or(0, |join| join.programs.len());
+                info!(chain = ?ledger.chain, seq = claim.seq, programs, "joined a merge");
                 let _ = self.lane.submit(claim.encode());
             }
             for (response, valid) in checked {
@@ -1034,7 +1053,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                     if context.current() >= regossip {
                         regossip = context.current() + REGOSSIP;
                         let transfers = ledger.transfers.values().take(64).cloned();
-                        let requests = ledger.requests.values().take(64).cloned();
+                        let requests = ledger.ranked().into_iter().take(64).cloned();
                         for packet in transfers.map(Packet::Transfer)
                             .chain(requests.map(Packet::Request))
                         {
@@ -1163,13 +1182,16 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::market::Slot;
     use crate::merger::{
         Host,
         tests::{certify, claim, request, schemes},
     };
-    use crate::tx::Merge;
+    use crate::tx::{Fee, Merge, Op};
     use chimera_lane::{Application as _, Decided, block_digest};
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+
+    use std::collections::BTreeSet;
 
     const CHECKPOINT: u64 = 4;
 
@@ -1286,15 +1308,16 @@ mod tests {
         let fork = new.build(genesis(Chain::A)).unwrap();
         let snapshot = old.snapshots[&8].clone();
         assert!(new.restore(snapshot.clone()));
-        let (next, settled) = new.lane.take().unwrap();
+        let (next, closed) = new.lane.take().unwrap();
         assert_eq!((next.height, new.height(), new.floor.1), (2, 8, 8));
-        new.merger.restore(Chain::A, &next, settled);
-        // Both know that the request is settled, so doing it again has no effect.
+        new.merger.restore(Chain::A, &next, closed);
+        // Both know that the join is closed, so doing it again has no effect.
         for ledger in [&mut old, &mut new] {
             ledger.merger.decided(abort(next));
             let history = ledger.merger.history(Chain::A);
             assert!(history.height == 2 && !history.resolutions.contains_key(&2));
-            assert!(history.settled(&request.id(), 1));
+            assert_eq!(history.closed, [1, 0]);
+            assert!(!ledger.add_request(request.clone()), "settled");
         }
         assert!(!new.restore(snapshot), "not ahead of it any more");
         assert_eq!(new.check(genesis(Chain::A), fork), Ok(false), "forks off below");
@@ -1306,5 +1329,90 @@ mod tests {
         new.finalize().unwrap();
         assert_eq!(new.execute().unwrap(), old.states.get(&old.finalized).cloned());
         assert_eq!(new.snapshots[&8], old.snapshots[&8]);
+    }
+
+    /// User 50 pays user 51 one A, and bids the same on both chains.
+    fn payment(nonce: u64, bid: u64) -> Request {
+        let user = |seed| PrivateKey::from_seed(seed).public_key();
+        let (chain, asset) = (Asset::A, Asset::A);
+        let ops = vec![Op::Move { chain, asset, from: user(50), to: user(51), amount: 1 }];
+        let fee = Some(Fee { payer: user(50), bid_a: bid, bid_b: bid });
+        let keys = [50, 51].map(PrivateKey::from_seed);
+        Request::sign_paid(ops, nonce, fee, &keys.each_ref())
+    }
+
+    #[test]
+    fn a_full_pool_keeps_the_best_bids() {
+        let mut ledger = self::ledger();
+        // Signing thousands would take long, and nothing checks these again.
+        let model = payment(0, 2);
+        for nonce in 0..MAX_POOL as u64 {
+            let request = Request { nonce, ..model.clone() };
+            ledger.requests.insert(request.id(), request);
+        }
+        let (worst, best) = {
+            let ranked = ledger.ranked();
+            (ranked.last().unwrap().id(), ranked[0].id())
+        };
+        assert!(!ledger.add_request(payment(9999, 1)), "bids less than all others");
+        assert!(ledger.requests.contains_key(&worst));
+        let better = payment(9999, 3);
+        assert!(ledger.add_request(better.clone()));
+        assert_eq!(ledger.requests.len(), MAX_POOL);
+        assert!(!ledger.requests.contains_key(&worst) && ledger.requests.contains_key(&best));
+        assert_eq!(ledger.ranked()[0].id(), better.id());
+    }
+
+    /// Programs for one chain pay as well, and run before a join in the same block locks what they
+    /// need.
+    #[test]
+    fn programs_for_one_chain_pay_and_go_first() {
+        let mut ledger = self::ledger();
+        ledger.states.get_mut(&genesis(Chain::A)).unwrap().min_bid = 1;
+        let users = [50, 51].map(|seed| PrivateKey::from_seed(seed).public_key());
+        // Two slots each.
+        let fee = Some(Fee { payer: users[0].clone(), bid_a: 2, bid_b: 0 });
+        let keys = [50, 51].map(PrivateKey::from_seed);
+        let merge = Request::sign_paid(request(0).ops, 0, fee, &keys.each_ref());
+        assert!(ledger.add_request(merge.clone()));
+        assert!(ledger.add_request(payment(1, 1)));
+        assert!(!ledger.add_request(payment(2, 0)), "below the minimum");
+        extend(&mut ledger, 1);
+        let block = ledger.blocks[&ledger.finalized].clone();
+        assert_eq!(block.calls, [payment(1, 1)]);
+        let join = block.join.unwrap();
+        assert_eq!(join.programs[0].request, merge);
+        let state = ledger.states[&ledger.finalized].clone();
+        assert_eq!(users.each_ref().map(|user| state.balance(user)), [10 - 1 - 2 - 4, 10 + 1]);
+        assert_eq!(state.get(&Slot::Fees), 2 + 4);
+        let locked = users.map(Slot::Native).map(|slot| state.get(&slot));
+        assert!(join.locked.iter().all(|(_, value)| locked.contains(value)), "values after paying");
+
+        // The next one has to wait for the lock.
+        assert!(ledger.add_request(payment(2, 1)));
+        extend(&mut ledger, 1);
+        assert!(ledger.blocks[&ledger.finalized].calls.is_empty());
+        assert!(ledger.requests.contains_key(&payment(2, 1).id()));
+    }
+
+    /// A program that only one chain joins cannot run, so a chain joins what its partner did.
+    #[test]
+    fn a_chain_joins_what_its_partner_did() {
+        let mut ledger = self::ledger();
+        let (ours, theirs) = (request(0), request(1));
+        for request in [&ours, &theirs] {
+            assert!(ledger.add_request(request.clone()));
+        }
+        let both = |ledger: &mut Ledger| {
+            let block = ledger.build(ledger.finalized).unwrap();
+            let programs = ledger.blocks[&block].join.clone().unwrap().programs;
+            programs.into_iter().map(|p| p.request.nonce).collect::<BTreeSet<_>>()
+        };
+        assert_eq!(both(&mut ledger), [0, 1].into());
+        ledger.merger.submit(claim(Asset::B, &theirs).encode());
+        assert_eq!(both(&mut ledger), [1].into());
+        // Even if nobody sent it to this chain.
+        ledger.requests.clear();
+        assert_eq!(both(&mut ledger), [1].into());
     }
 }

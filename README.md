@@ -42,12 +42,13 @@ chimera-node run --dir net --index 0     # one terminal per validator, 0 to 7
 
 chimera-node status --dir net
 chimera-node transfer --dir net A 5 dave carol
-chimera-node merge --dir net \
+chimera-node merge --dir net --payer dave \
   "move A 100 pool maker" "move B 90 maker pool" "require B 50 pool"
 ```
 
 `chimera-node merge --help` lists all steps. A program that needs only one chain runs there without a
-merge.
+merge. `--payer` pays the [fees](#fees-and-batches), with the lowest bids unless `--bid-a` or `--bid-b`
+says more.
 
 `init` chooses the overlap with `--only-a`, `--shared` and `--only-b`. To use several machines,
 edit the addresses in `net/network.json`, then give each machine that file and only its own
@@ -65,34 +66,58 @@ control, so keep it on a private address.
  chain B  ──▢──▢──[join]──▢──▢──────▢──[apply + unlock]──▢──
 ```
 
-1. **Join.** The application sends the request to both chains. Each finalizes a join that locks the
-   accounts the program touches and records their balances. Other accounts are unaffected.
+1. **Join.** The application sends the request to both chains. Each finalizes a join with all the
+   programs that wait. It charges for them, locks the accounts they touch and records their balances.
+   Other accounts are unaffected.
 2. **Connect.** A finalized join makes validators connect to the other chain's validators. Shared
    validators already link both chains, so the merge does not wait for the new connections.
-3. **Merge.** They decide one block containing both joins and their finalization certificates.
-   Any validator can check and run it without holding the other chain's state.
+3. **Merge.** They decide one block containing both joins and their finalization certificates. It runs
+   the programs one after the other. Any validator can check and run it without holding the other
+   chain's state.
 4. **Apply.** Each chain writes its half, unlocks, and disconnects.
 
 If one chain never joins, the merged block is an **abort** that unlocks the other. A chain needs
 only its own quorum to decide this.
 
+## Fees and batches
+
+Locking is not free. Each chain charges for the locks on its side, in its own asset:
+
+- A program names a payer, who signs it too, and a bid for each chain. It pays the bid times the number of
+  balances, reserves, loans and prices it uses there. Each chain has a minimum bid (`min_bid`).
+- A chain charges when it joins, before anyone knows whether the program will succeed. **It keeps the
+  fee if the program fails or the merge is aborted.** So useless requests cost as much as useful ones,
+  and a program whose payer has too little locks nothing.
+- Programs that need only one chain pay the same way. Plain payments are free.
+
+One lock serves many programs:
+
+- A chain has at most one open join, with every waiting program that fits. They run in order of their bids
+  on chain A, then on chain B. If one fails, the others still run.
+- If one chain has already joined, the other joins the same programs.
+- A program that only one chain joined does not run. It stays in line without paying again, up to
+  three times. Then it fails.
+- Between two joins, single-chain programs go first. So merges cannot keep the oracle from changing its
+  price for long.
+
 ## A liquidation across chains
 
 Each chain can hold the other's asset, and has a swap pool and a lending market. The market lends the
 partner's asset against the chain's own, at a price that the chain's oracle sets. Say a loan on
-chain A owes 80 B against 100 A, whose value has dropped to 84 B. Only chain B has a pool that buys A. A
-searcher who owns nothing signs this program:
+chain A owes 8000 B against 10,000 A, whose value has dropped to 8400 B. Only chain B has a pool that buys A. A
+searcher who owns nothing but small change for fees signs this program:
 
 | Step | Chain | What happens |
 | --- | --- | --- |
-| `flash A 80 searcher` | A | The market lends 80 B until the end of the program |
-| `liquidate A 80 for 100 borrower searcher` | A | They repay the loan and buy its collateral, 100 A |
-| `cross A 100 to B searcher` | A → B | The collateral leaves for chain B |
-| `swap A@B 100 for 84 searcher` | B | The pool pays 84 B for it |
-| `cross B 84 to A searcher` | B → A | The money comes back |
-| `require B@A 83 searcher` | A | Fails everything unless at least 3 B are left as profit |
+| `flash A 8000 searcher` | A | The market lends 8000 B until the end of the program |
+| `liquidate A 8000 for 10000 borrower searcher` | A | They repay the loan and buy its collateral, 10,000 A |
+| `cross A 10000 to B searcher` | A → B | The collateral leaves for chain B |
+| `swap A@B 10000 for 8406 searcher` | B | The pool pays 8406 B for it |
+| `cross B 8406 to A searcher` | B → A | The money comes back |
+| `require B@A 8300 searcher` | A | Fails everything unless at least 300 B are left as profit |
 
-At the end the market takes back its 80 B, and the searcher keeps 4 B. No chain could accept its part
+At the end the market takes back its 8000 B, and the searcher keeps 406 B. At the lowest bids, the fees
+are 7 A and 5 B. No chain could accept its part
 alone: chain A would never get its loan back, and nobody on chain B would have any A to sell.
 
 - **Who has to agree:** everyone whose balance the program touches, here only the searcher. The rules of
@@ -100,8 +125,9 @@ alone: chain A would never get its loan back, and nobody on chain B would have a
   debt is over 80% of the collateral's value, and takes at most 5% more than it repays.
 - **What is locked:** the searcher's balances, that loan, and everything the market and the pool share,
   such as their reserves and the price. Other loans, and payments between users, go on.
-- **If it does not work out:** if the loan is healthy, someone else was faster, or the swap pays too
-  little, no step takes effect. If chain B does not answer, chain A aborts and unlocks the loan.
+- **If it does not work out:** if the loan is healthy, someone else bid more, or the swap pays too
+  little, no step takes effect. If chain B does not answer, chain A aborts and unlocks the loan. The
+  searcher pays the fees either way.
 - **Assets on the other chain:** each chain counts how much of its asset is away, and never takes back
   more. Whoever holds an asset on the other chain trusts that chain with it.
 
@@ -162,8 +188,11 @@ Any base consensus works if it produces finality certificates that the partner c
   removed, and a chain that returns after the other one has moved on.
 - **Application:** forged joins, failing programs, aborts, overlapping requests, and power loss on
   every machine at twelve points around a merge.
+- **Fees and batches:** 40 trades with one pool in at most four merged blocks, 100 useless programs that pay
+  and do not hold up a better bid, programs that cannot pay, a full pool, and programs that only one chain
+  joined.
 - **Contracts:** random programs that must conserve both assets, a partner that lies about what it holds,
-  and the liquidation above with a healthy loan, two competing searchers, a dead partner, and power loss at
+  and the liquidation above with a healthy loan, two competing programs, a dead partner, and power loss at
   twelve points.
 - **Processes:** both demos above, with real sockets, disks and `SIGKILL`.
 
@@ -182,10 +211,11 @@ validator restarts, of leader rounds and of merges:
 - A validator that runs this code never contradicts an earlier vote, however often it crashes, even
   if it loses everything not yet synced to disk. The two results above rely on this.
 - A chain within its limit keeps deciding once the network is stable, whatever its partner does.
-- A merge then has exactly the effect of running its program once over the real balances of both
-  chains. If a step fails, neither chain changes.
-- A chain's asset is never created or destroyed by payments or merges, even if the partner lies.
-- Only accounts whose owners signed are locked, and settling a request always unlocks them.
+- A merge then has exactly the effect of running the programs that both chains joined, in order, over
+  the real balances of both. If a step fails, its program changes neither chain. No program runs twice.
+- A chain's asset is never created or destroyed by payments, fees or merges, even if the partner lies.
+- Every program pays at least the minimum bid for all that it locks, before anyone knows its result.
+- Only accounts whose owners signed are locked, and closing a join always unlocks them.
 
 The merge proofs cover payments of a chain's own asset, not the contracts, assets on the other chain, or
 programs that run on one chain. Those are only tested.
@@ -214,12 +244,15 @@ real time. Their network is simulated, with 20 ms delays, and they share one 32-
 
 | Per peer and second | Limit | Most that correct validators needed |
 | --- | --- | --- |
-| Submissions | 1000 | 333, with 128 merges at once and a validator returning |
-| Summaries | 1000 | 190, with a validator returning |
-| Answers | 4 MiB | under 1 MiB, with 128 merges at once and a validator returning |
+| Submissions | 1000 | 22, with a validator returning |
+| Summaries | 1000 | 65, with a validator returning |
+| Answers | 4 MiB | 1.2 MB, with 128 programs at once and a validator returning |
 
-One faulty validator that floods at 10,000 packets a second did not slow merges down measurably. It
-made each other validator send it about 4.5 MB/s.
+One faulty validator that floods at 10,000 packets a second did not slow merges down measurably, compared
+with one that is silent. It made each other validator send it about 4.2 MB/s.
+
+Without faults, the network settled 33 programs per second in 2.3 merged blocks when 16 were always
+waiting, and 136 in 1.2 merged blocks when 128 were. The median wait was 0.5 s and 0.9 s.
 
 ## Catching up
 
@@ -244,12 +277,12 @@ for five seconds also tries a state sync.
 
 In the load test above, a validator was offline for 10 seconds, too short for a state sync:
 
-| Merges at once | Others | Blocks missed | Caught up after |
+| Programs at once | Others | Blocks missed | Caught up after |
 | ---: | --- | ---: | ---: |
-| 16 | all correct | 148 | 1.6 s |
-| 128 | all correct | 118 | 2.6 s |
-| 16 | one silent | 80 | 0.6 s |
-| 128 | one silent | 72 | 2.0 s |
+| 16 | all correct | 44 | 0.7 s |
+| 128 | all correct | 24 | 1.9 s |
+| 16 | one silent | 30 | 0.6 s |
+| 128 | one silent | 23 | 2.2 s |
 
 ## Old blocks
 
@@ -282,11 +315,13 @@ after 0.3 s instead of 1.8 s.
   catch up on that block.
 - Exactly two chains with fixed validator sets and one vote per validator.
 - Votes are individual Ed25519 signatures, with no aggregation.
-- Merged blocks run one at a time, and a request locks its accounts until it is settled. While a
-  partner is down, that takes several rounds.
-- Two programs that use the same pool or market never run at the same time, since each locks it. A program
-  that fails costs nothing, so anyone can keep a pool, or the oracle's price, locked with useless requests.
-  Fees, and running many programs under one lock, would fix this. Neither is implemented.
+- Merged blocks run one at a time, and each chain's join locks its accounts until a merged block closes it.
+  While a partner is down, that takes several rounds, and programs that arrive meanwhile wait.
+- Whoever pays can still hold a pool or a price for one merged block at a time. The minimum bid is fixed
+  when a network starts. It does not rise with demand, so it has to be set high enough.
+- Fees pile up on each chain, and nobody can withdraw them yet. Plain payments are free.
+- A program pays even if it fails because the partner is down or a faulty leader aborts.
+- The bid on chain A counts first on both chains, so a high bid on chain B alone does not help much.
 - Validators see a program before it runs and choose the order, so they can take a searcher's profit.
 - Loans carry no interest, and nobody covers a loss if collateral becomes worth less than the debt. One
   key sets the price. Pools and markets are fixed when a network starts, and nobody can add to them.

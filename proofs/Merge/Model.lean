@@ -24,16 +24,20 @@ inductive Op (n : Nat) where
   | require (asset : Chain) (account : Fin n) (atLeast : Nat)
 deriving DecidableEq
 
-/-- `Request::id`. -/
-abbrev Id (n : Nat) := List (Op n) × Nat
+/-- `Request::id`: the program, the nonce, the payer and both bids. -/
+abbrev Id (n : Nat) := List (Op n) × Nat × Option (Fin n) × Nat × Nat
 
+/-- `Request`, with its `Fee`. Without a payer, Rust counts the bids as zero. -/
 structure Request (n : Nat) where
   ops : List (Op n)
   nonce : Nat
+  payer : Option (Fin n)
+  bidA : Nat
+  bidB : Nat
   signers : List (Fin n)
 deriving DecidableEq
 
-def Request.id (r : Request n) : Id n := (r.ops, r.nonce)
+def Request.id (r : Request n) : Id n := (r.ops, r.nonce, r.payer, r.bidA, r.bidB)
 
 def Op.touches (c : Chain) (a : Fin n) : Op n → Bool
   | .move x s d _ => x == c && (s == a || d == a)
@@ -45,11 +49,18 @@ def touches (ops : List (Op n)) (c : Chain) (a : Fin n) : Bool := ops.any (Op.to
 def footprint (ops : List (Op n)) (c : Chain) : List (Fin n) :=
   (List.finRange n).filter (touches ops c)
 
+/-- `Request::bid`. -/
+def Request.bid (r : Request n) (c : Chain) : Nat :=
+  if r.payer.isNone then 0 else match c with | .A => r.bidA | .B => r.bidB
+
+/-- `Request::cost`: the bid for every slot that the program uses on the chain. -/
+def Request.cost (r : Request n) (c : Chain) : Nat := r.bid c * (footprint r.ops c).length
+
 /-- `Request::verify`. -/
 def Request.verify (r : Request n) : Bool :=
   !(footprint r.ops .A).isEmpty && !(footprint r.ops .B).isEmpty
     && (List.finRange n).all fun a =>
-      !(touches r.ops .A a || touches r.ops .B a) || r.signers.contains a
+      !(touches r.ops .A a || touches r.ops .B a || r.payer == some a) || r.signers.contains a
 
 /-- `View` in `tx.rs`: balances of some accounts on both chains. -/
 abbrev View (n : Nat) := Chain → Fin n → Option Nat
@@ -73,7 +84,7 @@ def Op.run (v : View n) : Op n → Option (View n)
     | none => none
     | some b => if b < k then none else some v
 
-/-- `Request::execute`. -/
+/-- `Request::execute`. If a step fails, the whole program does. -/
 def execute : List (Op n) → View n → Option (View n)
   | [], v => some v
   | op :: ops, v =>
@@ -81,13 +92,24 @@ def execute : List (Op n) → View n → Option (View n)
     | none => none
     | some v => execute ops v
 
-/-- `Join`. -/
-structure Join (n : Nat) where
+/-- `Program` in `tx.rs`. -/
+structure Program (n : Nat) where
   request : Request n
-  locked : List (Fin n × Nat)
+  last : Bool
 deriving DecidableEq
 
-def Join.id (j : Join n) : Id n := j.request.id
+def ids (ps : List (Program n)) : List (Id n) := ps.map (·.request.id)
+
+/-- Whether one of the programs touches the account on this chain. -/
+def used (ps : List (Program n)) (c : Chain) (a : Fin n) : Bool :=
+  ps.any fun p => touches p.request.ops c a
+
+/-- `Join`. -/
+structure Join (n : Nat) where
+  seq : Nat
+  programs : List (Program n)
+  locked : List (Fin n × Nat)
+deriving DecidableEq
 
 /-- The balance a join promises for an account. -/
 def Join.lookup (j : Join n) (a : Fin n) : Option Nat :=
@@ -99,49 +121,80 @@ inductive Merged (n : Nat) where
   | execute (a b : Join n)
   | abort (chain : Chain) (join : Join n)
 
-/-- The part of `verify_claim` that does not concern certificates. -/
+/-- `Join::verify`. Rust also demands that programs are sorted by their bids, which implies that they
+differ. The order does not matter here. -/
 def verifyJoin (c : Chain) (j : Join n) : Bool :=
-  j.request.verify && j.locked.map (·.1) == footprint j.request.ops c
+  !j.programs.isEmpty && decide (ids j.programs).Nodup && j.programs.all (·.request.verify)
+    && j.locked.map (·.1) == (List.finRange n).filter (used j.programs c)
 
 /-- `verify_merge`. -/
 def Merged.verify : Merged n → Bool
-  | .execute a b => a.id == b.id && verifyJoin .A a && verifyJoin .B b
+  | .execute a b => verifyJoin .A a && verifyJoin .B b
   | .abort c j => verifyJoin c j
+
+/-- The join of a chain that a merged block closes. -/
+def Merged.claim (c : Chain) : Merged n → Option (Join n)
+  | .execute a b => some (match c with | .A => a | .B => b)
+  | .abort c' j => if c' = c then some j else none
 
 /-- `Resolution`. -/
 structure Resolution (n : Nat) where
-  request : Id n
-  writes : Option (View n)
+  closes : Chain → Bool
+  outcomes : List (Id n × Bool)
+  writes : View n
 
 def joinedView (a b : Join n) : View n
   | .A => a.lookup
   | .B => b.lookup
 
+/-- The programs that both joins contain. -/
+def shared (a b : Join n) : List (Request n) :=
+  (a.programs.filter fun p => (ids b.programs).contains p.request.id).map (·.request)
+
+/-- Runs programs one after the other. One that fails changes nothing. -/
+def runAll : List (Request n) → View n → View n
+  | [], v => v
+  | r :: rs, v => runAll rs ((execute r.ops v).getD v)
+
+/-- Which of them take effect. -/
+def results : List (Request n) → View n → List (Id n × Bool)
+  | [], _ => []
+  | r :: rs, v => (r.id, (execute r.ops v).isSome) :: results rs ((execute r.ops v).getD v)
+
+/-- Programs that only `a` contains, and that its chain gives up on. -/
+def dropped (a b : Join n) : List (Id n × Bool) :=
+  ((ids (a.programs.filter (·.last))).filter fun id => !(ids b.programs).contains id).map (·, false)
+
 /-- `resolve`. -/
 def resolve : Merged n → Resolution n
-  | .execute a b => ⟨a.id, execute a.request.ops (joinedView a b)⟩
-  | .abort _ j => ⟨j.id, none⟩
+  | .execute a b =>
+    let view := joinedView a b
+    ⟨fun _ => true, results (shared a b) view ++ dropped a b ++ dropped b a,
+      runAll (shared a b) view⟩
+  | .abort c j => ⟨fun c' => c == c', (ids j.programs).map (·, false), fun _ _ => none⟩
 
-/-- `History`. -/
+/-- `History`. `effects` has an entry for every merged block, which is `none` if the block has no
+effect. -/
 structure History (n : Nat) where
-  height : Nat
-  resolutions : List (Nat × Resolution n)
-  settled : List (Id n × Nat)
+  closed : Chain → Nat
+  effects : List (Option (Resolution n))
 
-def History.empty : History n := ⟨0, [], []⟩
+def History.empty : History n := ⟨fun _ => 0, []⟩
+
+/-- `History::fits`. -/
+def History.fits (h : History n) (m : Merged n) : Bool :=
+  [Chain.A, .B].all fun c => match m.claim c with
+    | some j => j.seq == h.closed c + 1
+    | none => true
 
 /-- `Merger::decided`. -/
 def History.decided (h : History n) (m : Merged n) : History n :=
-  let r := resolve m
-  if h.settled.any (·.1 == r.request) then { h with height := h.height + 1 }
-  else ⟨h.height + 1, h.resolutions ++ [(h.height + 1, r)], h.settled ++ [(r.request, h.height + 1)]⟩
+  if h.fits m then
+    ⟨fun c => h.closed c + if (resolve m).closes c then 1 else 0, h.effects ++ [some (resolve m)]⟩
+  else { h with effects := h.effects ++ [none] }
 
 /-- The history after these merged blocks were decided, in order. -/
 def ofLane (lane : List (Merged n)) : History n := lane.foldl History.decided .empty
-
-/-- `History::settled`. -/
-def History.isSettled (h : History n) (id : Id n) (height : Nat) : Bool :=
-  h.settled.any fun p => p.1 == id && decide (p.2 ≤ height)
 
 /-- `Transfer`. -/
 structure Transfer (n : Nat) where
@@ -152,32 +205,43 @@ structure Transfer (n : Nat) where
   nonce : Nat
   signed : Bool
 
-/-- `Block`, without its parent. -/
+/-- `Block`, without its parent, and without programs that only concern one chain. -/
 structure Block (n : Nat) where
   chain : Chain
   laneHeight : Nat
   transfers : List (Transfer n)
-  joins : List (Join n)
+  join : Option (Join n)
 
-/-- `State`. Rust remembers the ids of past joins. Here the whole joins are kept, but only their ids
-are read. -/
+/-- `State`. Rust only keeps the locked slots of the open join, and counts `tries`. -/
 structure State (n : Nat) where
   balance : Fin n → Nat
-  lock : Fin n → Option (Id n)
+  openJoin : Option (Join n)
   laneHeight : Nat
   height : Nat
-  joined : List (Join n)
+  joined : Nat
+  closed : Chain → Nat
+  tries : List (Id n)
+  spent : List (Id n)
   nonce : Fin n → Nat
+  fees : Nat
+  minBid : Nat
 
 /-- `State::new`. -/
-def State.new (balance : Fin n → Nat) : State n := ⟨balance, fun _ => none, 0, 0, [], fun _ => 0⟩
+def State.new (balance : Fin n → Nat) (minBid : Nat) : State n :=
+  ⟨balance, none, 0, 0, 0, fun _ => 0, [], [], fun _ => 0, 0, minBid⟩
 
 def update {α : Type} (f : Fin n → α) (a : Fin n) (x : α) : Fin n → α :=
   fun i => if i = a then x else f i
 
+/-- Whether the open join has locked an account. -/
+def State.locks (c : Chain) (s : State n) (a : Fin n) : Bool :=
+  match s.openJoin with
+  | some j => used j.programs c a
+  | none => false
+
 /-- `State::transfer`. -/
 def State.transfer (c : Chain) (s : State n) (t : Transfer n) : Option (State n) :=
-  if t.asset != c || t.nonce != s.nonce t.src || (s.lock t.src).isSome || (s.lock t.dst).isSome
+  if t.asset != c || t.nonce != s.nonce t.src || s.locks c t.src || s.locks c t.dst
       || decide (s.balance t.src < t.amount) || !t.signed then none
   else if maxU64 < s.balance t.dst + t.amount then none
   else
@@ -187,43 +251,76 @@ def State.transfer (c : Chain) (s : State n) (t : Transfer n) : Option (State n)
       balance := update (update s.balance t.src (s.balance t.src - t.amount)) t.dst
         (s.balance t.dst + t.amount) }
 
-/-- `State::join`. -/
-def State.join (c : Chain) (s : State n) (r : Request n) : Option (State n × Join n) :=
-  let own := footprint r.ops c
-  if s.joined.any (·.id == r.id) || own.any (fun a => (s.lock a).isSome) || !r.verify then none
+/-- `State::pay`. -/
+def State.pay (c : Chain) (s : State n) (r : Request n) : Option (State n) :=
+  if r.bid c < s.minBid || maxU64 < r.cost c then none
+  else match r.payer with
+    | none => some s
+    | some p =>
+      if s.balance p < r.cost c || maxU64 < s.fees + r.cost c then none
+      else some { s with
+        balance := update s.balance p (s.balance p - r.cost c), fees := s.fees + r.cost c }
+
+/-- `MAX_TRIES`. -/
+def maxTries : Nat := 3
+
+/-- `State::admit`. -/
+def State.admit (c : Chain) (s : State n) (r : Request n) : Option (State n × Program n) :=
+  if s.spent.contains r.id || !r.verify then none
   else
-    let j : Join n := ⟨r, own.map fun a => (a, s.balance a)⟩
-    some ({ s with
-      joined := j :: s.joined
-      lock := fun a => if own.contains a then some r.id else s.lock a }, j)
+    let tries := s.tries.count r.id
+    match if tries = 0 then s.pay c r else some s with
+    | none => none
+    | some s => some ({ s with tries := r.id :: s.tries }, ⟨r, decide (maxTries ≤ tries + 1)⟩)
+
+def State.admitAll (c : Chain) (s : State n) : List (Request n) → Option (State n × List (Program n))
+  | [] => some (s, [])
+  | r :: rs =>
+    match s.admit c r with
+    | none => none
+    | some (s, p) =>
+      match s.admitAll c rs with
+      | none => none
+      | some (s, ps) => some (s, p :: ps)
+
+/-- `State::join`. -/
+def State.join (c : Chain) (s : State n) (rs : List (Request n)) : Option (State n × Join n) :=
+  if s.joined != s.closed c || rs.isEmpty || !decide (rs.map (·.id)).Nodup then none
+  else match s.admitAll c rs with
+    | none => none
+    | some (s, ps) =>
+      let locked := ((List.finRange n).filter (used ps c)).map fun a => (a, s.balance a)
+      let j : Join n := ⟨s.joined + 1, ps, locked⟩
+      some ({ s with openJoin := some j, joined := s.joined + 1 }, j)
 
 /-- The loop body in `State::settle`. -/
 def State.apply (c : Chain) (s : State n) (r : Resolution n) : State n :=
   { s with
     balance := fun a =>
-      if s.lock a = some r.request then
-        match r.writes with
-        | some w => (w c a).getD 0
-        | none => s.balance a
-      else s.balance a
-    lock := fun a =>
-      let old := s.lock a -- Read once, or running the model takes exponential time.
-      if old = some r.request then none else old }
+      if r.closes c && s.locks c a then (r.writes c a).getD (s.balance a) else s.balance a
+    openJoin := if r.closes c then none else s.openJoin
+    closed := fun c' => s.closed c' + if r.closes c' then 1 else 0
+    tries := s.tries.filter fun id => !(r.outcomes.map (·.1)).contains id
+    spent := r.outcomes.map (·.1) ++ s.spent }
 
-def History.between (h : History n) (above upTo : Nat) : List (Nat × Resolution n) :=
-  h.resolutions.filter fun p => decide (above < p.1) && decide (p.1 ≤ upTo)
+/-- The loop in `State::settle`: applies `d` merged blocks after the first `k`. -/
+def State.advance (c : Chain) (h : History n) (s : State n) (k : Nat) : Nat → State n
+  | 0 => s
+  | d + 1 =>
+    match h.effects[k + d]? with
+    | some (some r) => (s.advance c h k d).apply c r
+    | _ => s.advance c h k d
 
 /-- `State::settle`. -/
 def State.settle (c : Chain) (h : History n) (s : State n) (upTo : Nat) : Option (State n) :=
-  if upTo < s.laneHeight || h.height < upTo then none
-  else some { ((h.between s.laneHeight upTo).foldl (fun s p => s.apply c p.2) s) with
-    laneHeight := upTo }
+  if upTo < s.laneHeight || h.effects.length < upTo then none
+  else some { s.advance c h s.laneHeight (upTo - s.laneHeight) with laneHeight := upTo }
 
-/-- One step of the loop over joins in `State::execute`. -/
-def joinStep (c : Chain) (h : History n) (upTo : Nat) (s : State n) (j : Join n) :
-    Option (State n) :=
-  if h.isSettled j.id upTo then none
-  else match s.join c j.request with
+/-- How `State::execute` checks the join in a block. -/
+def joinStep (c : Chain) (s : State n) : Option (Join n) → Option (State n)
+  | none => some s
+  | some j =>
+    match s.join c (j.programs.map (·.request)) with
     | none => none
     | some (s, j') => if j' = j then some s else none
 
@@ -233,22 +330,16 @@ def State.execute (c : Chain) (h : History n) (s : State n) (b : Block n) : Opti
   else do
     let s ← s.settle c h b.laneHeight
     let s ← b.transfers.foldlM (State.transfer c) { s with height := s.height + 1 }
-    b.joins.foldlM (joinStep c h b.laneHeight) s
+    joinStep c s b.join
 
 /-- Accounts after a list of blocks, or `none` if one of them is invalid. -/
 def run (c : Chain) (h : History n) (s : State n) (blocks : List (Block n)) : Option (State n) :=
   blocks.foldlM (State.execute c h) s
 
-/-- The claim a merge carries for a chain. -/
-def own (c : Chain) (a b : Join n) : Join n :=
-  match c with
-  | .A => a
-  | .B => b
-
-/-- What finality certificates give a chain within its fault limit: every executed merge carries a
-join from that chain's own finalized blocks. -/
+/-- What finality certificates give a chain within its fault limit: every merged block only carries
+joins from that chain's own finalized blocks. -/
 def Genuine (c : Chain) (blocks : List (Block n)) (lane : List (Merged n)) : Prop :=
-  ∀ a b, .execute a b ∈ lane → ∃ x ∈ blocks, own c a b ∈ x.joins
+  ∀ m ∈ lane, ∀ j, m.claim c = some j → ∃ x ∈ blocks, x.join = some j
 
 /-- Units of the chain's asset in existence. -/
 def total (f : Fin n → Nat) : Nat := ((List.finRange n).map f).sum

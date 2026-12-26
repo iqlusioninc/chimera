@@ -8,7 +8,7 @@ use crate::{
         verify_join, verify_merge_with,
     },
     state::State,
-    tx::{Asset, Block, Claim, Join, Merge, Op, Request, Scheme, Transfer},
+    tx::{Asset, Block, Claim, Fee, Join, Merge, Op, Request, Scheme, Transfer},
 };
 use chimera_lane::{Application as _, Chain, Decided, Key, block_digest};
 use commonware_codec::Encode as _;
@@ -20,12 +20,15 @@ use commonware_cryptography::{
 };
 use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     time::{Duration, SystemTime},
 };
 
 const ASSETS: [Asset; 2] = [Asset::A, Asset::B];
+
+/// Requests per world. `proofs/Conform.lean` has the same number.
+const REQUESTS: u64 = 24;
 
 /// Certificates are not part of the model, so every claim carries the same one.
 struct Certificate {
@@ -42,7 +45,7 @@ impl Certificate {
             lane_height: 0,
             transfers: vec![],
             calls: vec![],
-            joins: vec![],
+            join: None,
             state: None,
         };
         let finalization = certify(&block, &schemes(Asset::A)[..3]);
@@ -51,7 +54,6 @@ impl Certificate {
 
     fn claim(&self, chain: Asset, join: &Join) -> Claim {
         let (parent, finalization) = (Sha256::hash(&[b"any"]), self.finalization.clone());
-        let joins = vec![join.clone()];
         let block = Block {
             chain,
             parent,
@@ -59,10 +61,10 @@ impl Certificate {
             lane_height: 0,
             transfers: vec![],
             calls: vec![],
-            joins,
+            join: Some(join.clone()),
             state: None,
         };
-        Claim { request: join.request.id(), block, headers: vec![], finalization }
+        Claim { seq: join.seq, block, headers: vec![], finalization }
     }
 }
 
@@ -94,15 +96,19 @@ impl<'a> World<'a> {
         let merger = Merger::new(host, certificate.verifiers.clone(), Sha256::hash(&[b"start"]));
         let mut text = format!("S {n}");
         let states = ASSETS.map(|_| {
+            let min_bid = r.random_range(0..=1);
+            write!(text, " {min_bid}").unwrap();
             let mut balances = BTreeMap::new();
             for key in &keys {
                 // Some accounts are nearly full, so that payments to them overflow.
                 let large = r.random_ratio(1, 8);
-                let amount = r.random_range(0..20) + if large { u64::MAX - 19 } else { 0 };
+                let amount = r.random_range(0..40) + if large { u64::MAX - 39 } else { 0 };
                 write!(text, " {amount}").unwrap();
                 balances.insert(key.public_key(), amount);
             }
-            State::new(balances)
+            let mut state = State::new(balances);
+            state.min_bid = min_bid;
+            state
         });
         text.push_str(" =\n");
         let mut world = Self {
@@ -117,7 +123,7 @@ impl<'a> World<'a> {
             text,
             coverage: BTreeMap::new(),
         };
-        world.requests = (0..6).map(|nonce| world.random_request(nonce)).collect();
+        world.requests = (0..REQUESTS).map(|nonce| world.random_request(nonce)).collect();
         world
     }
 
@@ -156,7 +162,14 @@ impl<'a> World<'a> {
                 }
             });
         }
-        let mut request = Request::sign(ops, nonce, &self.keys.iter().collect::<Vec<_>>());
+        let payer = self.pick();
+        let fee = self.r.random_ratio(7, 8).then(|| Fee {
+            payer: self.keys[payer].public_key(),
+            bid_a: self.r.random_range(0..=3),
+            bid_b: self.r.random_range(0..=3),
+        });
+        let keys: Vec<_> = self.keys.iter().collect();
+        let mut request = Request::sign_paid(ops, nonce, fee, &keys);
         if self.r.random_ratio(1, 10) {
             let at = self.r.random_range(0..request.signatures.len());
             request.signatures[at] = self.keys[0].sign(b"other", b"message");
@@ -196,9 +209,14 @@ impl<'a> World<'a> {
             }
         }
         out.push(request.nonce);
+        match &request.fee {
+            Some(fee) => out.extend([1, self.index(&fee.payer), fee.bid_a, fee.bid_b]),
+            None => out.push(0),
+        }
         // Whose signatures are valid. Signing again gives the same signature.
         let all: Vec<_> = self.keys.iter().collect();
-        let honest = Request::sign(request.ops.clone(), request.nonce, &all);
+        let honest =
+            Request::sign_paid(request.ops.clone(), request.nonce, request.fee.clone(), &all);
         let owners = request.owners();
         assert_eq!(owners.len(), request.signatures.len());
         let signatures = honest.signatures.iter().zip(&request.signatures);
@@ -210,7 +228,11 @@ impl<'a> World<'a> {
     }
 
     fn show_join(&self, join: &Join) -> Vec<u64> {
-        let mut out = self.show_request(&join.request);
+        let mut out = vec![join.seq, join.programs.len() as u64];
+        for program in &join.programs {
+            out.extend(self.show_request(&program.request));
+            out.push(u64::from(program.last));
+        }
         out.push(join.locked.len() as u64);
         out.extend(join.locked.iter().flat_map(|(a, v)| [self.slot(a), *v]));
         out
@@ -234,22 +256,23 @@ impl<'a> World<'a> {
             let (from, to) = (self.index(&t.from), self.index(&t.to));
             out.extend([t.asset as u64, from, to, t.amount, t.nonce, u64::from(t.verify())]);
         }
-        out.push(block.joins.len() as u64);
-        out.extend(block.joins.iter().flat_map(|j| self.show_join(j)));
+        out.push(u64::from(block.join.is_some()));
+        out.extend(block.join.iter().flat_map(|j| self.show_join(j)));
         out
     }
 
     fn show_state(&self, state: &State) -> Vec<u64> {
         let accounts: Vec<_> = self.keys.iter().map(|k| k.public_key()).collect();
-        let nonce = |id| self.requests.iter().find(|r| r.id() == id).unwrap().nonce;
+        let locked = |a: &PublicKey| state.locks.contains(&Slot::Native(a.clone()));
         let mut out: Vec<u64> = accounts.iter().map(|a| state.balance(a)).collect();
-        out.extend(
-            accounts
-                .iter()
-                .map(|a| state.locks.get(&Slot::Native(a.clone())).map_or(0, |id| nonce(*id) + 1)),
-        );
+        out.extend(accounts.iter().map(|a| u64::from(locked(a))));
         out.extend([state.lane_height, state.height]);
         out.extend(accounts.iter().map(|a| state.nonce(a)));
+        out.extend([state.joined, state.closed[0], state.closed[1], state.get(&Slot::Fees)]);
+        for id in self.requests.iter().map(Request::id) {
+            let tries = state.tries.get(&id).copied().unwrap_or(0);
+            out.extend([u64::from(tries), u64::from(state.done(&id))]);
+        }
         out
     }
 
@@ -260,15 +283,42 @@ impl<'a> World<'a> {
 
     // Steps.
 
-    fn try_join(&mut self, chain: Chain) {
-        let at = self.r.random_range(0..self.requests.len());
-        let request = self.requests[at].clone();
-        let join = self.states[chain.index()].clone().join(chain.into(), &request);
-        let output = join.map_or(vec![0], |join| {
-            let locked = join.locked.iter().flat_map(|(a, v)| [self.slot(a), *v]);
-            [vec![1, 2 * join.locked.len() as u64], locked.collect()].concat()
+    /// Programs that a chain might join, best bid first. Often those of the partner's last join.
+    fn random_batch(&mut self, chain: Chain) -> Vec<Request> {
+        let partner = self.joined[1 - chain.index()].last().cloned();
+        let mut batch: Vec<_> = match partner {
+            Some(join) if self.r.random_ratio(2, 3) => {
+                join.programs.into_iter().map(|p| p.request).collect()
+            }
+            _ => vec![],
+        };
+        for _ in 0..self.r.random_range(0..=2) {
+            batch.push(self.requests[self.r.random_range(0..self.requests.len())].clone());
+        }
+        let state = self.states[chain.index()].clone();
+        if self.r.random_ratio(3, 4) {
+            let waiting = self.requests.iter().filter(|r| state.tries.contains_key(&r.id()));
+            batch.extend(waiting.cloned());
+        }
+        // Chain A never learns of some requests, so that chain B gives up on them.
+        batch.retain(|request| {
+            let usable = !state.done(&request.id()) && request.verify();
+            (chain == Chain::B || request.nonce % 4 != 0) && (usable || self.r.random_ratio(1, 10))
         });
-        self.record("J", &[vec![chain.index() as u64], self.show_request(&request)], &output);
+        batch.sort_by_key(Request::rank);
+        if self.r.random_ratio(9, 10) {
+            batch.dedup();
+        }
+        batch
+    }
+
+    fn try_join(&mut self, chain: Chain) {
+        let batch = self.random_batch(chain);
+        let requests = batch.iter().flat_map(|r| self.show_request(r)).collect();
+        let join = self.states[chain.index()].clone().join(chain.into(), batch.clone());
+        let output = join.map_or(vec![0], |join| [vec![1], self.show_join(&join)].concat());
+        let input = [vec![chain.index() as u64, batch.len() as u64], requests];
+        self.record("J", &input, &output);
     }
 
     /// Offers a chain a block that is usually valid.
@@ -289,18 +339,13 @@ impl<'a> World<'a> {
                 transfers.push(transfer);
             }
         }
-        let mut joins = Vec::new();
-        for _ in 0..self.r.random_range(0..3) {
-            let at = self.r.random_range(0..self.requests.len());
-            let request = &self.requests[at];
-            let late = history.settled(&request.id(), lane_height);
-            if let Some(mut join) = next.join(asset, request)
-                && (!late || self.r.random_ratio(1, 4))
-            {
-                if self.r.random_ratio(1, 20) {
-                    join.locked[0].1 ^= 1;
-                }
-                joins.push(join);
+        let batch = self.random_batch(chain);
+        let mut join = next.join(asset, batch);
+        if let Some(join) = join.as_mut().filter(|_| self.r.random_ratio(1, 15)) {
+            match self.r.random_range(0..3) {
+                0 => join.locked[0].1 ^= 1,
+                1 => join.programs[0].last ^= true,
+                _ => join.seq += 1,
             }
         }
         let wrong = self.r.random_ratio(1, 40);
@@ -311,7 +356,7 @@ impl<'a> World<'a> {
             lane_height,
             transfers,
             calls: vec![],
-            joins,
+            join,
             state: None,
         };
         let result = state.execute(asset, &history, &block);
@@ -322,8 +367,12 @@ impl<'a> World<'a> {
         self.record("B", &[vec![chain.index() as u64], self.show_block(&block)], &output);
         if let Some(state) = result {
             self.saw("block accepted");
+            for program in block.join.iter().flat_map(|join| &join.programs) {
+                let again = state.tries[&program.request.id()] > 1;
+                self.saw(if again { "program joined again" } else { "program paid" });
+            }
             self.states[chain.index()] = state;
-            self.joined[chain.index()].extend(block.joins);
+            self.joined[chain.index()].extend(block.join);
         } else {
             self.saw("block rejected");
         }
@@ -332,22 +381,34 @@ impl<'a> World<'a> {
     /// Adds a merged block to the lane if it is well-formed. The partner's claim may be a lie.
     fn extend_lane(&mut self) {
         let from = self.r.random_range(0..2);
-        let Some(at) = self.joined[from].len().checked_sub(1) else { return };
-        let at = at - self.r.random_range(0..=at.min(2));
-        let join = self.joined[from][at].clone();
-        let claim = self.certificate.claim(ASSETS[from], &join);
-        let mut other = self.joined[1 - from].iter().find(|j| j.request == join.request).cloned();
-        if self.r.random_ratio(1, 8) {
-            other = State::default().join(ASSETS[1 - from], &join.request);
+        let pick = |r: &mut StdRng, joins: &[Join]| {
+            let last = joins.len().checked_sub(1)?;
+            let back = if r.random_ratio(1, 5) { r.random_range(0..=last.min(2)) } else { 0 };
+            Some(joins[last - back].clone())
+        };
+        let Some(join) = pick(&mut self.r, &self.joined[from]) else { return };
+        let closes = |merge: &Merge| match merge {
+            Merge::Execute { a, b } => [a, b][from].join() == Some(&join),
+            Merge::Abort(claim) => claim.chain() == ASSETS[from] && claim.join() == Some(&join),
+        };
+        if self.lane.iter().any(closes) && self.r.random_ratio(3, 4) {
+            return; // Repeated merges have no effect.
         }
-        if self.r.random_ratio(1, 12) {
-            // Another request, or accounts missing.
-            other = self.joined[1 - from].first().cloned().map(|mut j| {
-                if self.r.random() {
-                    j.locked.pop();
-                }
-                j
-            });
+        let claim = self.certificate.claim(ASSETS[from], &join);
+        let mut other = pick(&mut self.r, &self.joined[1 - from]);
+        if self.r.random_ratio(1, 8) {
+            // The partner made up its balances.
+            let rich = self.keys.iter().map(|k| (k.public_key(), 1000)).collect();
+            let batch = join.programs.iter().map(|p| p.request.clone()).collect();
+            let seq = other.map_or(1, |j| j.seq);
+            other = State::new(rich).join(ASSETS[1 - from], batch).map(|j| Join { seq, ..j });
+        }
+        if let Some(join) = other.as_mut().filter(|_| self.r.random_ratio(1, 12)) {
+            match self.r.random_range(0..3) {
+                0 => drop(join.locked.pop()),
+                1 => join.programs.push(join.programs[0].clone()),
+                _ => drop(join.programs.pop()),
+            }
         }
         let merge = match other {
             Some(other) if self.r.random_ratio(7, 8) => {
@@ -377,34 +438,44 @@ impl<'a> World<'a> {
         let digest = block_digest(&key, &payload);
         self.merger.decided(Decided { chain, key, digest, payload, partner_bound: true });
         let after = self.merger.history(chain);
-        let id = match &merge {
-            Merge::Execute { a, .. } => a.request,
-            Merge::Abort(claim) => claim.request,
-        };
-        let settled = [height, height - 1].map(|h| u64::from(after.settled(&id, h)));
-        let mut output = vec![after.height, settled[0], settled[1]];
-        match after.resolutions.get(&height).map(|r| &r.writes) {
-            None => {
-                self.saw("merge repeated");
-                output.push(0);
-            }
-            Some(None) => {
-                let aborted = matches!(merge, Merge::Abort(_));
-                self.saw(if aborted { "merge aborted" } else { "merge failed" });
-                output.push(1);
-            }
-            Some(Some(view)) => {
-                self.saw("merge executed");
-                output.push(2);
-                for asset in ASSETS {
-                    for key in &self.keys {
-                        match view.get(&(asset, Slot::Native(key.public_key()))) {
-                            Some(balance) => output.extend([1, *balance]),
-                            None => output.push(0),
-                        }
-                    }
+        let mut output = vec![after.height, after.closed[0], after.closed[1]];
+        if let Some(resolution) = after.resolutions.get(&height) {
+            output.extend([1, u64::from(resolution.closes[0]), u64::from(resolution.closes[1])]);
+            let settled = self.requests.iter().filter_map(|request| {
+                let ran = resolution.outcomes.get(&request.id())?;
+                Some(2 * request.nonce + u64::from(*ran))
+            });
+            let settled: Vec<_> = settled.collect();
+            assert_eq!(settled.len(), resolution.outcomes.len());
+            output.push(settled.len() as u64);
+            output.extend(settled);
+            for (asset, key) in ASSETS.iter().flat_map(|a| self.keys.iter().map(move |k| (a, k))) {
+                match resolution.writes.get(&(*asset, Slot::Native(key.public_key()))) {
+                    Some(balance) => output.extend([1, *balance]),
+                    None => output.push(0),
                 }
             }
+            if let Merge::Execute { a, b } = &merge {
+                self.saw("merge executed");
+                let ids = |claim: &Claim| -> BTreeSet<Digest> {
+                    claim.join().unwrap().programs.iter().map(|p| p.request.id()).collect()
+                };
+                let (a, b) = (ids(a), ids(b));
+                for id in a.union(&b) {
+                    let both = a.contains(id) && b.contains(id);
+                    self.saw(match resolution.outcomes.get(id) {
+                        Some(true) => "program ran",
+                        Some(false) if both => "program failed",
+                        Some(false) => "program given up",
+                        None => "program left over",
+                    });
+                }
+            } else {
+                self.saw("merge aborted");
+            }
+        } else {
+            self.saw("merge without effect");
+            output.push(0);
         }
         self.record("D", &[vec![chain.index() as u64], self.show_merge(&merge)], &output);
     }
@@ -424,9 +495,9 @@ impl<'a> World<'a> {
 fn trace() {
     let certificate = Certificate::new();
     let (mut text, mut coverage) = (String::new(), BTreeMap::<_, usize>::new());
-    for seed in 0..400 {
+    for seed in 0..100 {
         let mut world = World::new(seed, &certificate);
-        for _ in 0..50 {
+        for _ in 0..200 {
             world.step();
         }
         text.push_str(&world.text);
@@ -434,7 +505,7 @@ fn trace() {
             *coverage.entry(what).or_default() += count;
         }
     }
-    let cases = coverage.len() == 7 && coverage.values().all(|n| *n >= 50);
+    let cases = coverage.len() == 12 && coverage.values().all(|n| *n >= 50);
     assert!(cases, "the traces miss cases: {coverage:?}");
     if let Some(dir) = std::env::var_os("CHIMERA_TRACE_DIR") {
         std::fs::write(std::path::Path::new(&dir).join("merges"), text).unwrap();

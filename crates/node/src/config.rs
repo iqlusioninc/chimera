@@ -67,6 +67,9 @@ pub struct Market {
     pub price: u64,
     /// Public key of the user who may change the price.
     pub oracle: Option<String>,
+    /// Least that a program has to bid for each balance, reserve or loan it uses, in the chain's
+    /// own asset.
+    pub min_bid: u64,
 }
 
 /// Contents of `network.json`. Must be the same for every validator.
@@ -139,6 +142,7 @@ impl Network {
                 cash: market.cash,
                 price: market.price,
                 oracle: market.oracle.as_deref().map(parse).transpose()?,
+                min_bid: market.min_bid,
             };
         }
         ensure!(genesis(&accounts, &contracts).is_some(), "too much of an asset");
@@ -214,10 +218,10 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
         ("pool", 1000, 0),
         ("maker", 0, 1000),
         ("carol", 0, 0),
-        ("dave", 50, 0),
-        ("borrower", 100, 0),
-        ("searcher", 0, 0),
-        ("oracle", 0, 0),
+        ("dave", 50, 50),
+        ("borrower", 10_100, 0),
+        ("searcher", 100, 100),
+        ("oracle", 100, 0),
     ];
     let mut oracle = None;
     for (name, a, b) in users {
@@ -229,8 +233,9 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
             oracle = Some(key);
         }
     }
-    let lending = Market { cash: 1000, price: 1_100_000, oracle, ..Market::default() };
-    let pool = Market { reserves: [100_000, 84_400], ..Market::default() };
+    let lending =
+        Market { cash: 100_000, price: 1_100_000, oracle, min_bid: 1, ..Market::default() };
+    let pool = Market { reserves: [10_000_000, 8_440_000], min_bid: 1, ..Market::default() };
     let network = Network {
         validators,
         accounts: accounts.into_iter().map(|(chain, list)| (chain.into(), list)).collect(),

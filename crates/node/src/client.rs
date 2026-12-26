@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context as _, Result, bail, ensure};
 use chimera_merge::{
     market::PRICE_SCALE,
-    tx::{Asset, Op, Request, Transfer},
+    tx::{Asset, Fee, Op, Request, Transfer},
 };
 use commonware_codec::Encode;
 use commonware_cryptography::{
@@ -43,6 +43,28 @@ fn name(asset: Asset) -> &'static str {
     match asset {
         Asset::A => "A",
         Asset::B => "B",
+    }
+}
+
+/// Who pays for a program, whether it succeeds or not.
+#[derive(clap::Args, Clone, Debug)]
+pub struct FeeArgs {
+    /// User who pays both chains, each in its own asset.
+    #[arg(long)]
+    pub payer: String,
+    /// Amount of asset A for each balance, reserve or loan that the program uses on chain A. Higher
+    /// bids go first. Defaults to the least that the chain accepts.
+    #[arg(long)]
+    pub bid_a: Option<u64>,
+    /// The same for chain B.
+    #[arg(long)]
+    pub bid_b: Option<u64>,
+}
+
+impl FeeArgs {
+    /// Pays the least that is possible.
+    pub fn least(payer: &str) -> Self {
+        Self { payer: payer.into(), bid_a: None, bid_b: None }
     }
 }
 
@@ -192,12 +214,18 @@ impl Client {
     }
 
     /// Requests a merged block from both chains, or asks one chain to run a program that does not
-    /// need the other.
-    pub fn merge<T: AsRef<str>>(&self, ops: &[T]) -> Result<Request> {
+    /// need the other. The payer needs a balance on each chain that takes part.
+    pub fn merge<T: AsRef<str>>(&self, ops: &[T], fee: &FeeArgs) -> Result<Request> {
         let steps = ops.iter().map(|text| self.op(text.as_ref())).collect::<Result<_>>()?;
         // Signs only for those who have to agree.
-        let request =
-            Request::sign(steps, rand::random(), &self.users.values().collect::<Vec<_>>());
+        let least = |chain| self.network.markets.get(name(chain)).map_or(0, |m| m.min_bid);
+        let fee = Fee {
+            payer: self.public(&fee.payer)?,
+            bid_a: fee.bid_a.unwrap_or(least(Asset::A)),
+            bid_b: fee.bid_b.unwrap_or(least(Asset::B)),
+        };
+        let keys: Vec<_> = self.users.values().collect();
+        let request = Request::sign_paid(steps, rand::random(), Some(fee), &keys);
         if let Some(chain) = request.local() {
             self.post(chain, "/merge", &request)?;
             return Ok(request);
@@ -232,7 +260,9 @@ impl Client {
             });
             return Ok(match ran {
                 Ok(()) => format!("The program took effect on chain {}.", name(chain)),
-                Err(_) => "The program did not run. A step probably failed.".into(),
+                Err(_) => {
+                    "The program did not run. A step failed, or it bids or pays too little.".into()
+                }
             });
         }
         let mut results = Vec::new();
@@ -286,10 +316,10 @@ impl Client {
                 let (height, merged) = (view.height, view.merged_height);
                 println!("  chain {chain}: height {height}, merged blocks {merged}");
                 println!("    {}", accounts.join(", "));
-                let Market { reserves: [a, b], cash, price, abroad } = view.market;
+                let Market { reserves: [a, b], cash, price, abroad, fees } = view.market;
                 let price = price as f64 / PRICE_SCALE as f64;
                 println!(
-                    "    pool {a} A and {b} B, lends {cash} at price {price}, {abroad} abroad"
+                    "    pool {a} A and {b} B, lends {cash} at price {price}, {abroad} abroad, {fees} in fees"
                 );
             }
         }

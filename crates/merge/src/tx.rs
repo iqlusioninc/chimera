@@ -9,7 +9,10 @@ use commonware_cryptography::{
     ed25519::{PrivateKey, PublicKey, Signature},
     sha256::Digest,
 };
-use std::collections::BTreeMap;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// Certificate scheme of the base chains.
 pub type Scheme = ed25519::Scheme<PublicKey>;
@@ -19,8 +22,11 @@ pub const MAX_VALIDATORS: usize = 128;
 /// Most entries of each kind in a block, and most blocks in a claim.
 pub const MAX_ITEMS: usize = 256;
 const MAX_OPS: usize = 64;
-/// Most slots of one chain that a program can touch.
-const MAX_SLOTS: usize = 6 * MAX_OPS;
+/// Most slots that one join can lock.
+const MAX_SLOTS: usize = 4096;
+/// How often a chain joins a program that the other chain left out, before it gives up. The program
+/// pays only once.
+pub const MAX_TRIES: u8 = 3;
 
 /// A chain's native asset, or the chain itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -314,6 +320,19 @@ impl Op {
 pub type View = BTreeMap<(Asset, Slot), u64>;
 
 record!(
+    /// Pays for a program. Each chain charges for the slots that the program uses there, in its own
+    /// asset, since it cannot check what the other one was paid.
+    Fee {
+        /// Who pays on both chains.
+        payer: PublicKey = (),
+        /// Amount of asset A for each slot on chain A.
+        bid_a: u64 = (),
+        /// Amount of asset B for each slot on chain B.
+        bid_b: u64 = (),
+    }
+);
+
+record!(
     /// Asks both chains for a merged block that runs one program over their combined state, or
     /// asks one chain to run a program that needs no other.
     Request {
@@ -321,17 +340,33 @@ record!(
         ops: Vec<Op> = (RangeCfg::from(1..=MAX_OPS), ()),
         /// Makes otherwise equal requests distinct.
         nonce: u64 = (),
-        /// Signatures of every user whose balance the program touches, in the order of their keys.
-        signatures: Vec<Signature> = (RangeCfg::from(..=2 * MAX_OPS), ()),
+        /// Who pays for it, and how much. Higher bids go first.
+        fee: Option<Fee> = (),
+        /// Signatures of the payer and every user whose balance the program touches, in the order of
+        /// their keys.
+        signatures: Vec<Signature> = (RangeCfg::from(..=2 * MAX_OPS + 1), ()),
     }
 );
 
 record!(
-    /// A chain's commitment to a merge. Its accounts stay locked until the merge is decided.
-    Join {
-        /// The request.
+    /// A program in a [`Join`].
+    Program {
+        /// The program.
         request: Request = (),
-        /// What the program touches on this chain and its values at the lock, in order.
+        /// Whether the chain gives up on it if the other chain leaves it out again.
+        last: bool = (),
+    }
+);
+
+record!(
+    /// A chain's commitment to run some programs in the next merged block. Everything they touch
+    /// stays locked until that block is decided. A chain has at most one open join.
+    Join {
+        /// Number of joins of this chain up to this one.
+        seq: u64 = (),
+        /// The programs, best bid first. They have paid already.
+        programs: Vec<Program> = (RangeCfg::from(1..=MAX_ITEMS), ()),
+        /// What the programs touch on this chain and its values at the lock, in order.
         locked: Vec<(Slot, u64)> = (RangeCfg::from(1..=MAX_SLOTS), ((), ())),
     }
 );
@@ -351,8 +386,8 @@ record!(
         transfers: Vec<Transfer> = (RangeCfg::from(..=MAX_ITEMS), ()),
         /// Programs that only concern this chain. They run right away.
         calls: Vec<Request> = (RangeCfg::from(..=MAX_ITEMS), ()),
-        /// New commitments to merges.
-        joins: Vec<Join> = (RangeCfg::from(..=MAX_ITEMS), ()),
+        /// A new commitment to a merge.
+        join: Option<Join> = (),
         /// Commits to all accounts after this block, in every so many blocks.
         state: Option<Digest> = (),
     }
@@ -379,8 +414,8 @@ record!(
 record!(
     /// Proves that a base chain finalized a join.
     Claim {
-        /// The request.
-        request: Digest = (),
+        /// Which of the chain's joins it is.
+        seq: u64 = (),
         /// The block that contains the join.
         block: Block = (),
         /// The blocks after it, oldest first, up to the certified one.
@@ -394,14 +429,14 @@ record!(
 #[allow(clippy::large_enum_variant)] // Short-lived.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Merge {
-    /// Both chains joined, so run the program.
+    /// Both chains joined, so run the programs that both joins contain.
     Execute {
         /// Chain A's join.
         a: Claim,
         /// Chain B's join.
         b: Claim,
     },
-    /// The partner did not join in time, so release the accounts of the chain that did.
+    /// The partner did not join in time, so release what the chain that did has locked.
     Abort(Claim),
 }
 
@@ -469,7 +504,16 @@ impl Request {
     ///
     /// If a key is missing.
     pub fn sign(ops: Vec<Op>, nonce: u64, keys: &[&PrivateKey]) -> Self {
-        let mut request = Self { ops, nonce, signatures: Vec::new() };
+        Self::sign_paid(ops, nonce, None, keys)
+    }
+
+    /// Like [`Self::sign`], with a fee. The payer has to agree, too.
+    ///
+    /// # Panics
+    ///
+    /// If a key is missing.
+    pub fn sign_paid(ops: Vec<Op>, nonce: u64, fee: Option<Fee>, keys: &[&PrivateKey]) -> Self {
+        let mut request = Self { ops, nonce, fee, signatures: Vec::new() };
         let terms = request.terms();
         for owner in request.owners() {
             let key = keys.iter().find(|k| k.public_key() == owner).expect("a key per user");
@@ -479,7 +523,7 @@ impl Request {
     }
 
     fn terms(&self) -> Vec<u8> {
-        terms(b"merge", &(self.ops.clone(), self.nonce))
+        terms(b"merge", &(self.ops.clone(), self.nonce, self.fee.clone()))
     }
 
     /// Digest that identifies the request, whatever its signatures.
@@ -495,12 +539,37 @@ impl Request {
         slots
     }
 
-    /// Everyone who has to agree: those whose balances the program touches, and the oracle if it
-    /// sets a price. In the order of their keys.
+    /// The slots the program can touch on one chain, in order.
+    pub fn slots(&self, chain: Asset) -> impl Iterator<Item = Slot> {
+        self.footprint().into_iter().filter(move |(c, _)| *c == chain).map(|(_, slot)| slot)
+    }
+
+    /// What it offers a chain for each slot.
+    pub fn bid(&self, chain: Asset) -> u64 {
+        self.fee.as_ref().map_or(0, |fee| [fee.bid_a, fee.bid_b][chain as usize])
+    }
+
+    /// What it pays a chain, whether it succeeds or not. `None` if that is more than any balance.
+    pub fn cost(&self, chain: Asset) -> Option<u64> {
+        self.bid(chain).checked_mul(self.slots(chain).count() as u64)
+    }
+
+    /// Its place among others, best first. Both chains use the same order: the bid on chain A, then
+    /// the bid on chain B.
+    pub fn rank(&self) -> (Reverse<u64>, Reverse<u64>, Digest) {
+        (Reverse(self.bid(Asset::A)), Reverse(self.bid(Asset::B)), self.id())
+    }
+
+    /// Everyone who has to agree: those whose balances the program touches, the payer, and the
+    /// oracle if it sets a price. In the order of their keys.
     pub fn owners(&self) -> Vec<PublicKey> {
         let footprint = self.footprint();
         let users = footprint.iter().filter_map(|(_, slot)| slot.owner());
-        let mut owners: Vec<_> = users.chain(self.oracles()).cloned().collect();
+        let mut owners: Vec<_> = users
+            .chain(self.oracles())
+            .chain(self.fee.iter().map(|fee| &fee.payer))
+            .cloned()
+            .collect();
         owners.sort();
         owners.dedup();
         owners
@@ -543,6 +612,19 @@ impl Request {
     }
 }
 
+impl Join {
+    /// Whether it is well-formed as a join of `chain`. Does not check values or payments, which only
+    /// that chain's validators can.
+    pub(crate) fn verify(&self, chain: Asset) -> bool {
+        let slots: BTreeSet<Slot> =
+            self.programs.iter().flat_map(|p| p.request.slots(chain)).collect();
+        !self.programs.is_empty()
+            && self.programs.is_sorted_by(|a, b| a.request.rank() < b.request.rank())
+            && slots.iter().eq(self.locked.iter().map(|(slot, _)| slot))
+            && self.programs.iter().all(|p| p.request.verify())
+    }
+}
+
 impl Header {
     /// Digest that identifies the block.
     pub fn digest(&self) -> Digest {
@@ -553,7 +635,7 @@ impl Header {
 impl Block {
     /// The block without its transactions.
     pub fn header(&self) -> Header {
-        let body = (self.transfers.clone(), self.calls.clone(), self.joins.clone()).encode();
+        let body = (self.transfers.clone(), self.calls.clone(), self.join.clone()).encode();
         Header {
             chain: self.chain,
             parent: self.parent,
@@ -571,10 +653,11 @@ impl Block {
 }
 
 impl Claim {
-    /// Reads just the request and the chain of an encoded claim, which come first.
-    pub fn peek(encoded: &Bytes) -> Result<(Digest, Asset), Error> {
+    /// Reads just the chain of an encoded claim and which of its joins it proves.
+    pub fn peek(encoded: &Bytes) -> Result<(Asset, u64), Error> {
         let mut encoded = encoded.clone();
-        Ok((Digest::read(&mut encoded)?, Asset::read(&mut encoded)?))
+        let seq = u64::read(&mut encoded)?;
+        Ok((Asset::read(&mut encoded)?, seq))
     }
 
     /// The chain that joined.
@@ -584,7 +667,7 @@ impl Claim {
 
     /// The proven join.
     pub fn join(&self) -> Option<&Join> {
-        self.block.joins.iter().find(|j| j.request.id() == self.request)
+        self.block.join.as_ref().filter(|join| join.seq == self.seq)
     }
 
     /// Digest of the last block, if every block builds on the one before.
