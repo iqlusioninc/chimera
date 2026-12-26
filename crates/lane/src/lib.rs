@@ -15,5 +15,5 @@ mod wire;
 
 pub use chimera_hpaxos::{Chain, Graph, GraphError};
 pub use engine::{Engine, EngineConfig, Mailbox};
-pub use node::{Application, Config, Decided, Node, Output, Target};
+pub use node::{Application, Config, Decided, Node, Output, Submission, Target};
 pub use wire::{Content, Have, Key, MAX_REFS, Packet, Signed, block_digest};

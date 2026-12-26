@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 const NAMESPACE: &[u8] = b"limits-test";
 const START: SystemTime = SystemTime::UNIX_EPOCH;
 
-/// Accepts everything and counts submissions.
+/// Accepts every block and empty items, and counts submissions.
 #[derive(Default)]
 struct App(usize);
 
@@ -23,9 +23,9 @@ impl Application for App {
     fn propose(&mut self, _: &Key) -> Option<Bytes> {
         None
     }
-    fn submit(&mut self, _: Bytes) -> bool {
+    fn submit(&mut self, item: Bytes) -> Submission {
         self.0 += 1;
-        true
+        if item.is_empty() { Submission::New } else { Submission::Invalid }
     }
     fn pending(&self) -> Vec<Bytes> {
         vec![]
@@ -173,30 +173,71 @@ fn a_peer_that_sends_forgeries_is_ignored() {
 }
 
 #[test]
-fn each_peer_gets_a_limited_share() {
-    let [_, high] = proposals();
+fn a_peer_that_submits_invalid_items_is_ignored() {
     let mut node = node(vec![]);
-    deliver(&mut node, &high);
-    let sent = |node: &mut Node<App>, from: usize| {
-        let output = node.take_output();
-        output.packets.iter().filter(|(to, _)| *to == Target::One(peer(from))).count()
+    let mut submit = |from: usize, item: &'static [u8]| {
+        node.receive(&peer(from), Packet::Submit(Bytes::from_static(item)), START);
+        node.app().0
     };
-    let request = Packet::Request(key(), vec![high.id()]);
-    let summary = Have { key: key(), round: 0, tips: vec![], reply: false };
+    assert_eq!(submit(3, b""), 1);
+    assert_eq!(submit(3, b"invalid"), 2);
+    assert_eq!(submit(3, b""), 2, "ignored");
+    assert_eq!(submit(4, b""), 3, "others are not affected");
+}
+
+#[test]
+fn each_peer_gets_a_limited_share() {
+    const MIB: usize = 1 << 20;
+    // A large proposal, so that few of them use up the limit.
+    let payload = Bytes::from(vec![7; MIB / 4]);
+    let large = sign(1, Content::Proposal { round: 0, payload }, &[]);
+    let mut node = node(vec![]);
+    deliver(&mut node, &large);
+    let request = Packet::Request(key(), vec![large.id(); 100]);
+    let summary = Packet::Have(Have { key: key(), round: 0, tips: vec![], reply: false });
+    let sent = |node: &mut Node<App>, from: usize, packet: &Packet, times: usize, now| {
+        for _ in 0..times {
+            node.receive(&peer(from), packet.clone(), now);
+        }
+        let packets = node.take_output().packets;
+        packets.iter().filter(|(to, _)| *to == Target::One(peer(from))).count()
+    };
+    // Answers to summaries, large answers, and submissions so far.
     let mut ask = |from: usize, now: SystemTime| {
-        for _ in 0..10_000 {
-            node.receive(&peer(from), request.clone(), now);
-        }
-        let replies = sent(&mut node, from);
-        for _ in 0..10_000 {
-            node.receive(&peer(from), Packet::Have(summary.clone()), now);
-            node.receive(&peer(from), Packet::Submit(Bytes::new()), now);
-        }
-        (replies, sent(&mut node, from), node.app().0)
+        let summaries = sent(&mut node, from, &summary, 5000, now);
+        let large = sent(&mut node, from, &request, 1000, now);
+        sent(&mut node, from, &Packet::Submit(Bytes::new()), 5000, now);
+        (summaries, large, node.app().0)
     };
-    assert_eq!(ask(3, START), (4096, 1000, 100));
-    assert_eq!(ask(3, START), (0, 0, 100));
-    assert_eq!(ask(4, START), (4096, 1000, 200), "peers do not share a limit");
-    let later = START + Duration::from_millis(500);
-    assert_eq!(ask(3, later), (2048, 500, 250));
+    assert_eq!(ask(3, START), (1000, 16, 1000), "sixteen of them are 4 MiB");
+    assert_eq!(ask(3, START), (0, 0, 1000));
+    assert_eq!(ask(4, START), (1000, 16, 2000), "peers do not share a limit");
+    assert_eq!(ask(3, START + Duration::from_millis(500)), (500, 8, 2500));
+    // Answers to summaries count toward the same bytes.
+    assert_eq!(sent(&mut node, 5, &request, 1000, START), 16);
+    assert_eq!(sent(&mut node, 5, &summary, 1, START), 0);
+    // This one asks for so much that the bytes run out before the number of summaries does.
+    let tips = (0..4096u32).map(|i| Sha256::hash(&[&i.to_be_bytes()])).collect();
+    let long = Packet::Have(Have { key: key(), round: 0, tips, reply: true });
+    let answers = sent(&mut node, 6, &long, 1000, START);
+    assert!((200..400).contains(&answers), "{answers}");
+}
+
+/// Packets that are dropped must not hide that it is time to act.
+#[test]
+fn an_ignored_peer_cannot_make_a_leader_miss_its_turn() {
+    let mut node = node(vec![]);
+    node.receive(&peer(3), Packet::Submit(Bytes::from_static(b"invalid")), START);
+    // Validator 0 leads round 7 of the first height, and waits a while before it proposes.
+    for i in 1..8 {
+        let summary = Have { key: key(), round: 7, tips: vec![], reply: true };
+        node.receive(&peer(i), Packet::Have(summary), START);
+    }
+    let turn = node.next_tick();
+    assert!(turn > START);
+    let late = turn + Duration::from_millis(1);
+    for from in [peer(3), PrivateKey::from_seed(99).public_key()] {
+        node.receive(&from, Packet::Submit(Bytes::new()), late);
+        assert_eq!(node.next_tick(), turn, "still has to propose");
+    }
 }

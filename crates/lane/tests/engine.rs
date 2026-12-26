@@ -42,8 +42,14 @@ impl Application for Log {
         let items: Vec<u8> = self.pool.iter().take(4).flatten().copied().collect();
         (!items.is_empty()).then(|| items.into())
     }
-    fn submit(&mut self, item: Bytes) -> bool {
-        item.len() == 8 && !self.done.iter().any(|d| d.contains(&item)) && self.pool.insert(item)
+    fn submit(&mut self, item: Bytes) -> Submission {
+        if item.len() != 8 {
+            Submission::Invalid
+        } else if !self.done.iter().any(|d| d.contains(&item)) && self.pool.insert(item) {
+            Submission::New
+        } else {
+            Submission::Unneeded
+        }
     }
     fn pending(&self) -> Vec<Bytes> {
         self.pool.iter().take(4).cloned().collect()
