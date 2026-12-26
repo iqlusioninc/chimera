@@ -147,16 +147,17 @@ impl Allowance {
         Self { per_second: per_second.into(), left: per_second.into(), updated: now }
     }
 
-    /// Takes one unit, if there is one.
-    pub fn take(&mut self, now: SystemTime) -> bool {
+    /// Whether anything is left.
+    pub fn any(&mut self, now: SystemTime) -> bool {
         let passed = now.duration_since(self.updated).unwrap_or_default().as_secs_f64();
         self.updated = self.updated.max(now);
         self.left = (self.left + passed * self.per_second).min(self.per_second);
-        let allowed = self.left >= 1.0;
-        if allowed {
-            self.left -= 1.0;
-        }
-        allowed
+        self.left > 0.0
+    }
+
+    /// Uses up some of it. The last use may take more than is left, which delays the next one.
+    pub fn spend(&mut self, amount: usize) {
+        self.left -= amount as f64;
     }
 }
 
@@ -204,11 +205,21 @@ mod tests {
     fn allowances_refill() {
         let start = SystemTime::UNIX_EPOCH;
         let mut allowance = Allowance::new(10, start);
-        assert_eq!((0..100).filter(|_| allowance.take(start)).count(), 10);
-        let later = start + Duration::from_millis(500);
-        assert_eq!((0..100).filter(|_| allowance.take(later)).count(), 5);
-        assert_eq!((0..100).filter(|_| allowance.take(start)).count(), 0);
-        let much_later = start + Duration::from_secs(100);
-        assert_eq!((0..100).filter(|_| allowance.take(much_later)).count(), 10);
+        let mut uses = |now, amount| {
+            let mut used = 0;
+            while allowance.any(now) {
+                allowance.spend(amount);
+                used += 1;
+            }
+            used
+        };
+        assert_eq!(uses(start, 1), 10);
+        let half = Duration::from_millis(500);
+        assert_eq!(uses(start + half, 1), 5);
+        assert_eq!(uses(start, 1), 0, "clocks may go back");
+        assert_eq!(uses(start + 200 * half, 1), 10);
+        assert_eq!(uses(start + 400 * half, 25), 1, "a large use is allowed");
+        assert_eq!(uses(start + 402 * half, 1), 0, "and paid for later");
+        assert_eq!(uses(start + 404 * half, 1), 5);
     }
 }

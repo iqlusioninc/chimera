@@ -153,8 +153,21 @@ message, all others need it. So the lane limits what gets that far.
   in another only if a third validator's message references it.
 - Messages that wait for missing history are stored separately for each signer, so a faulty one
   cannot use up the space of the others.
-- Each peer can submit 100 items, get 1000 summaries answered and get 4096 requested messages per
-  second and validator. A peer that sends a forged signature is ignored until the next restart.
+- Every second, a validator accepts 1000 items and 1000 summaries from each peer, and sends it at
+  most 4 MiB of answers. A peer that sends a forged signature or an invalid item is ignored until
+  the next restart.
+
+`cargo run --release -p chimera-merge --example load` measures these limits with eight validators in
+real time. Their network is simulated, with 20 ms delays, and they share one 32-core machine:
+
+| Per peer and second | Limit | Most that correct validators needed |
+| --- | --- | --- |
+| Submissions | 1000 | 333, with 128 merges at once and a validator returning |
+| Summaries | 1000 | 190, with a validator returning |
+| Answers | 4 MiB | under 1 MiB, with 128 merges at once and a validator returning |
+
+One faulty validator that floods at 10,000 packets a second did not slow merges down measurably. It
+made each other validator send it about 4.5 MB/s.
 
 ## Limitations
 
@@ -174,6 +187,8 @@ message, all others need it. So the lane limits what gets that far.
 - The leader chooses when to abort, so a faulty leader can abort a merge that would have succeeded.
 - Logs are never pruned, and memory also grows while a partner is down. A faulty validator
   can also grow them by sending many valid messages.
+- A returning validator learns old merged blocks one by one. At about six merged blocks a second it
+  gained nothing on the others in the load test, and stayed 50 to 75 blocks behind.
 - A validator offline for longer than the retention window cannot catch up without a state sync,
   which does not exist yet.
 - Never run a validator from an old backup of its data, or on two machines at once. It could
