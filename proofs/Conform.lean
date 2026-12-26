@@ -151,7 +151,7 @@ def showState (c : Chain) (s : Merge.State n) : List Nat :=
   let tries := s.tries.map (·.2.1)
   let spent := s.spent.map (·.2.1)
   all.map s.balance ++ all.map (fun a => flag (s.locks c a)) ++ [s.laneHeight, s.height]
-    ++ all.map s.nonce ++ [s.joined, s.closed .A, s.closed .B, s.fees]
+    ++ all.map s.nonce ++ all.map (fun a => flag (s.known a)) ++ [s.joined, s.closed .A, s.closed .B, s.fees]
     ++ (List.range requests).flatMap fun i => [tries.count i, flag (spent.contains i)]
 
 def showJoin (j : Merge.Join n) : List Nat :=
@@ -175,11 +175,13 @@ def stepMerge (s : Chains) (tag : String) : Parse (Chains × List Nat) := do
     let n ← next
     let bidA ← next
     let feeA ← next
+    let keyA ← next
     let a := (← times next n).toArray
     let bidB ← next
     let feeB ← next
+    let keyB ← next
     let b := (← times next n).toArray
-    return (⟨n, fun | .A => .new (fun i => a[i]!) bidA feeA | .B => .new (fun i => b[i]!) bidB feeB,
+    return (⟨n, fun | .A => .new (fun i => a[i]!) bidA feeA keyA | .B => .new (fun i => b[i]!) bidB feeB keyB,
       fun _ => .empty⟩, [])
   | "J" =>
     let c ← chain
@@ -212,9 +214,11 @@ def stepMerge (s : Chains) (tag : String) : Parse (Chains × List Nat) := do
         -- Look everything up once, so that long runs stay fast.
         let balance := Array.ofFn t.balance
         let nonce := Array.ofFn t.nonce
+        let known := Array.ofFn t.known
         let closed := (t.closed .A, t.closed .B)
         let t := { t with
           balance := fun i => balance[i]!, nonce := fun i => nonce[i]!
+          known := fun i => known[i]!
           closed := fun | .A => closed.1 | .B => closed.2 }
         ({ s with state := put s.state c t }, 1 :: showState c t)
   | _ => failure
@@ -245,7 +249,7 @@ def main (args : List String) : IO UInt32 := do
     (replay voting ⟨⟨0, fun _ _ => false⟩, fun _ => 1, .empty⟩ stepVoting)
   let c ← IO.asTask (prio := .dedicated)
     (replay acceptors ⟨⟨0, fun _ _ => false⟩, 0, 0, .new⟩ stepVoter)
-  let b ← replay merges ⟨0, fun _ => .new (fun _ => 0) 0 0, fun _ => .empty⟩ stepMerge
+  let b ← replay merges ⟨0, fun _ => .new (fun _ => 0) 0 0 0, fun _ => .empty⟩ stepMerge
   let a ← IO.ofExcept a.get
   let c ← IO.ofExcept c.get
   if a < 1000 || b < 1000 || c < 1000 then

@@ -149,6 +149,9 @@ pub struct Contracts {
     pub min_bid: u64,
     /// Least fee for a payment.
     pub min_fee: u64,
+    /// What a payer owes on top for every user whose key the chain has not seen, because it keeps the
+    /// key forever. That is the payer of a payment, or everyone who signs a program.
+    pub key_fee: u64,
 }
 
 /// The state of both chains before their first block, or `None` if there is more than `u64::MAX`
@@ -185,6 +188,7 @@ pub fn genesis(
         state.treasurer = own.treasurer;
         state.min_bid = own.min_bid;
         state.min_fee = own.min_fee;
+        state.key_fee = own.key_fee;
         states.push(state);
     }
     states.try_into().ok()
@@ -527,6 +531,7 @@ mod tests {
                 treasurer: Some(user(8)),
                 min_bid: 0,
                 min_fee: 0,
+                key_fee: 0,
             });
             let accounts =
                 [(); 2].map(|()| (1..4).map(|i| (user(i), r.random_range(0..200))).collect());
@@ -708,6 +713,69 @@ mod tests {
         let mut raised = Transfer::sign_known(&key(1), Asset::A, &user(3), 1, 2, 0, false);
         raised.fee = 50;
         assert!(!start.clone().transfer(Asset::A, &raised));
+    }
+
+    #[test]
+    fn new_keys_cost_extra() {
+        let accounts = [[(user(1), 100), (user(2), 100)].into(), BTreeMap::new()];
+        let charges = Contracts { min_bid: 1, min_fee: 1, key_fee: 20, ..Contracts::default() };
+        let [start, _] = genesis(&accounts, &[charges, Contracts::default()]).unwrap();
+        let numbers = |s: &State| (s.balance(&user(1)), s.balance(&user(2)), s.get(&Slot::Fees));
+        let pay = |state: &mut State, amount, nonce, known| {
+            let t = Transfer::sign_known(&key(1), Asset::A, &user(2), amount, 1, nonce, known);
+            state.transfer(Asset::A, &t)
+        };
+        let mut state = start.clone();
+        assert!(!pay(&mut state, 80, 0, false), "not enough for the key");
+        assert!(pay(&mut state, 10, 0, false));
+        assert_eq!(numbers(&state), (69, 110, 21), "getting money needs no key");
+        assert!(pay(&mut state, 10, 1, false), "sends the key again");
+        assert!(pay(&mut state, 10, 2, true));
+        assert_eq!(numbers(&state), (47, 130, 23), "only once");
+
+        // The payer of a program pays for all who sign it, here user 2 and user 4 with one slot each.
+        let step = |seed| Op::Require {
+            chain: Asset::A,
+            asset: Asset::A,
+            account: user(seed),
+            at_least: 0,
+        };
+        let program = |payer: u64, nonce| {
+            let fee = Some(Fee { payer: user(payer), bid_a: 1, bid_b: 0 });
+            let keys = [&key(1), &key(2), &key(4)];
+            Request::sign_paid(vec![step(2), step(4)], nonce, fee, &keys)
+        };
+        assert_eq!(state.price(Asset::A, &program(1, 0)), Some(2 + 40));
+        assert_eq!(start.price(Asset::A, &program(1, 0)), Some(2 + 60));
+        let mut called = state.clone();
+        assert!(called.call(Asset::A, &program(1, 0)));
+        assert_eq!(numbers(&called), (47 - 42, 130, 23 + 42));
+        assert!(called.keys().contains(&user(4)));
+        assert!(called.call(Asset::A, &program(1, 1)));
+        assert_eq!(numbers(&called), (47 - 44, 130, 23 + 44));
+
+        // The same when a chain joins. The second program of the batch needs no new keys.
+        let both = |nonce| {
+            let there =
+                Op::Require { chain: Asset::B, asset: Asset::B, account: user(4), at_least: 0 };
+            let fee = Some(Fee { payer: user(1), bid_a: 1, bid_b: 0 });
+            Request::sign_paid(vec![step(2), there], nonce, fee, &[&key(1), &key(2), &key(4)])
+        };
+        let mut batch = vec![both(0), both(1)];
+        batch.sort_by_key(Request::rank);
+        assert!(state.join(Asset::A, batch).is_some());
+        assert_eq!(numbers(&state), (47 - 40 - 2, 130, 23 + 42));
+
+        // Without a fee nobody pays, so there can be no new keys.
+        let mut free = start.clone();
+        free.min_bid = 0;
+        let unpaid = Request::sign(vec![step(2)], 0, &[&key(2)]);
+        assert!(!free.call(Asset::A, &unpaid));
+        free.key_fee = 0;
+        assert!(free.call(Asset::A, &unpaid));
+        // For two new keys, this would wrap around to nothing.
+        free.key_fee = 1 << 63;
+        assert_eq!(free.price(Asset::A, &program(1, 0)), None);
     }
 
     #[test]

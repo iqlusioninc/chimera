@@ -95,7 +95,8 @@ impl<'a> World<'a> {
         let states = ASSETS.map(|_| {
             let min_bid = r.random_range(0..=1);
             let min_fee = r.random_range(0..=1);
-            write!(text, " {min_bid} {min_fee}").unwrap();
+            let key_fee = r.random_range(0..=2);
+            write!(text, " {min_bid} {min_fee} {key_fee}").unwrap();
             let mut balances = BTreeMap::new();
             for key in &keys {
                 // Some accounts are nearly full, so that payments to them overflow.
@@ -107,6 +108,7 @@ impl<'a> World<'a> {
             let mut state = State::new(balances);
             state.min_bid = min_bid;
             state.min_fee = min_fee;
+            state.key_fee = key_fee;
             state
         });
         text.push_str(" =\n");
@@ -270,6 +272,7 @@ impl<'a> World<'a> {
         out.extend(accounts.iter().map(|a| u64::from(locked(a))));
         out.extend([state.lane_height, state.height]);
         out.extend(accounts.iter().map(|a| state.nonce(a)));
+        out.extend(accounts.iter().map(|a| u64::from(state.keys().contains(a))));
         out.extend([state.joined, state.closed[0], state.closed[1], state.get(&Slot::Fees)]);
         for id in self.requests.iter().map(Request::id) {
             let tries = state.tries.get(&id).copied().unwrap_or(0);

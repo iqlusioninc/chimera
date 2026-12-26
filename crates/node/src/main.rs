@@ -56,7 +56,7 @@ enum Command {
         from: String,
         /// Receiving user.
         to: String,
-        /// Fee for the chain. By default, the least it accepts. When blocks are full, higher fees go
+        /// Fee for the chain, without what it charges for a new key. By default, the least it accepts. When blocks are full, higher fees go
         /// first.
         #[arg(long)]
         fee: Option<u64>,

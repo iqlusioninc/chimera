@@ -171,7 +171,7 @@ fn scenario(dir: &Path, processes: &mut Processes) -> Result<()> {
     ensure!(client.account(Asset::B, "carol")?.balance == 10, "balances survived the crash");
     show(&client, "at the end")?;
     for asset in [Asset::A, Asset::B] {
-        let supply = if asset == Asset::A { 11_352 } else { 1152 };
+        let supply = if asset == Asset::A { 11_412 } else { 1212 };
         for view in client.views(asset) {
             let total: u64 = view.accounts.values().map(|a| a.balance).sum();
             ensure!(total + view.market.fees == supply, "asset {asset:?} was created or destroyed");
@@ -235,15 +235,15 @@ fn liquidate(dir: &Path, processes: &mut Processes) -> Result<()> {
     ensure!((borrower.debt, borrower.collateral) == (0, 0), "the loan is closed");
     ensure!(searcher.bridged == 406, "the searcher gains 406 B");
     let fees = (100 - searcher.balance, 100 - client.account(Asset::B, "searcher")?.balance);
-    ensure!(fees == (14, 10), "both attempts cost 7 A and 5 B, not {fees:?}");
-    say("the treasurer of chain A takes out the fees, including the 2 A that this costs");
-    ensure!(run(&["withdraw A 23 treasurer"], "treasurer")?, "the withdrawal must work");
-    ensure!(client.account(Asset::A, "treasurer")?.balance == 23, "the treasurer has the fees");
+    ensure!(fees == (24, 20), "both attempts cost 7 A and 5 B, and the key 10 each, not {fees:?}");
+    say("the treasurer of chain A takes out the fees, including the 12 A that this costs");
+    ensure!(run(&["withdraw A 63 treasurer"], "treasurer")?, "the withdrawal must work");
+    ensure!(client.account(Asset::A, "treasurer")?.balance == 63, "the treasurer has the fees");
     ensure!(supplies(&client)? == supply, "assets were created or destroyed");
     client.print_status(Some(1))?;
     processes.check()?;
     say(
-        "the loan is repaid. The searcher gained 406 B, and paid 14 A and 10 B for two attempts. Stopping the validators",
+        "the loan is repaid. The searcher gained 406 B, and paid 24 A and 20 B for two attempts and its key. Stopping the validators",
     );
     Ok(())
 }

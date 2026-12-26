@@ -91,8 +91,8 @@ structure Finalized (c : Chain) (start : State n) (lane : List (Merged n))
   /-- Certificates only exist for finalized blocks. -/
   genuine : Genuine c blocks lane
 
-theorem counts_new (h : History n) (balance : Fin n → Nat) (bid fee : Nat) :
-    Counts h (State.new balance bid fee) := fun c => by simp [State.new, closedBy]
+theorem counts_new (h : History n) (balance : Fin n → Nat) (bid fee key : Nat) :
+    Counts h (State.new balance bid fee key) := fun c => by simp [State.new, closedBy]
 
 structure Good (c : Chain) (supply : Nat) (h : History n) (past : List (Block n)) (s : State n) :
     Prop where
@@ -104,10 +104,10 @@ structure Good (c : Chain) (supply : Nat) (h : History n) (past : List (Block n)
 
 /-- When a chain applies a merged block, it made the join that the block closes, and made it
 before. -/
-theorem backed_claim {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {lane : List (Merged n)}
+theorem backed_claim {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat} {lane : List (Merged n)}
     {past rest : List (Block n)} {b : Block n} {s : State n} {supply : Nat}
-    (hf : Finalized c (.new balance bid fee) lane (past ++ b :: rest))
-    (hr : run c (ofLane lane) (.new balance bid fee) past = some s)
+    (hf : Finalized c (.new balance bid fee key) lane (past ++ b :: rest))
+    (hr : run c (ofLane lane) (.new balance bid fee key) past = some s)
     (g : Good c supply (ofLane lane) past s) (e : Nat) (h2 : e < b.laneHeight) {m : Merged n}
     (hm : lane[e]? = some m) (he : (ofLane lane).effects[e]? = some (some (resolve m)))
     {j : Join n} (hj : m.claim c = some j) :
@@ -139,10 +139,10 @@ theorem backed_claim {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {lane
     have b3 := hs c j hj
     omega
 
-theorem backed {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {lane : List (Merged n)}
+theorem backed {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat} {lane : List (Merged n)}
     {past rest : List (Block n)} {b : Block n} {s : State n} {supply : Nat}
-    (hf : Finalized c (.new balance bid fee) lane (past ++ b :: rest))
-    (hr : run c (ofLane lane) (.new balance bid fee) past = some s)
+    (hf : Finalized c (.new balance bid fee key) lane (past ++ b :: rest))
+    (hr : run c (ofLane lane) (.new balance bid fee key) past = some s)
     (g : Good c supply (ofLane lane) past s) (e : Nat) (h2 : e < b.laneHeight)
     (r : Resolution n) (he : (ofLane lane).effects[e]? = some (some r)) :
     ∃ m, Backed c (ofLane lane) s e r m := by
@@ -150,16 +150,16 @@ theorem backed {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {lane : Lis
   exact ⟨m, rfl, hf.verified m (List.mem_of_getElem? hm), hs c, fun j hj =>
     backed_claim hf hr g e h2 hm he hj⟩
 
-theorem good_of_prefix {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {lane : List (Merged n)}
+theorem good_of_prefix {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat} {lane : List (Merged n)}
     {past rest : List (Block n)} {s : State n}
-    (hf : Finalized c (.new balance bid fee) lane (past ++ rest))
-    (hr : run c (ofLane lane) (.new balance bid fee) past = some s) :
+    (hf : Finalized c (.new balance bid fee key) lane (past ++ rest))
+    (hr : run c (ofLane lane) (.new balance bid fee key) past = some s) :
     Good c (total balance) (ofLane lane) past s := by
   suffices ∀ (l done : List (Block n)) (u : State n), done ++ l = past →
-      run c (ofLane lane) (.new balance bid fee) done = some u →
+      run c (ofLane lane) (.new balance bid fee key) done = some u →
       Good c (total balance) (ofLane lane) done u →
       run c (ofLane lane) u l = some s → Good c (total balance) (ofLane lane) past s by
-    refine this past [] _ rfl rfl ⟨⟨fun _ => rfl, ?_⟩, counts_new _ _ _ _, rfl, ?_⟩ hr <;>
+    refine this past [] _ rfl rfl ⟨⟨fun _ => rfl, ?_⟩, counts_new _ _ _ _ _, rfl, ?_⟩ hr <;>
       simp [State.new]
   intro l
   induction l with
@@ -168,7 +168,7 @@ theorem good_of_prefix {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {la
     intro done u e hu g h
     obtain ⟨v, hv, h⟩ := run_cons.mp h
     refine ih (done ++ [b]) v (by simpa using e) (run_append.mpr ⟨u, hu, by simp [run, hv]⟩) ?_ h
-    have hf' : Finalized c (.new balance bid fee) lane (done ++ b :: (l ++ rest)) := by
+    have hf' : Finalized c (.new balance bid fee key) lane (done ++ b :: (l ++ rest)) := by
       have : done ++ b :: (l ++ rest) = past ++ rest := by rw [← e]; simp
       rw [this]; exact hf
     have ec := (execute_spec' g.counts hv).2.2.1
@@ -224,18 +224,18 @@ theorem good_of_prefix {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {la
 
 /-- **A chain's asset is never created or destroyed**, whatever the partner chain claims about its
 own accounts. Fees only move it. -/
-theorem supply_conserved {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {lane : List (Merged n)}
+theorem supply_conserved {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat} {lane : List (Merged n)}
     {past rest : List (Block n)} {s : State n}
-    (hf : Finalized c (.new balance bid fee) lane (past ++ rest))
-    (hr : run c (ofLane lane) (.new balance bid fee) past = some s) :
+    (hf : Finalized c (.new balance bid fee key) lane (past ++ rest))
+    (hr : run c (ofLane lane) (.new balance bid fee key) past = some s) :
     total s.balance + s.fees = total balance := (good_of_prefix hf hr).supply
 
 /-- **Locks are live, and need a signature.** An account is only locked by the one join that no
 merged block applied so far has closed, for a program that the account's owner signed. -/
-theorem locks_are_live {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {lane : List (Merged n)}
+theorem locks_are_live {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat} {lane : List (Merged n)}
     {past rest : List (Block n)} {s : State n}
-    (hf : Finalized c (.new balance bid fee) lane (past ++ rest))
-    (hr : run c (ofLane lane) (.new balance bid fee) past = some s) {i : Fin n}
+    (hf : Finalized c (.new balance bid fee key) lane (past ++ rest))
+    (hr : run c (ofLane lane) (.new balance bid fee key) past = some s) {i : Fin n}
     (hl : s.locks c i = true) :
     ∃ j, s.openJoin = some j ∧ j.seq = closedBy c ((ofLane lane).effects.take s.laneHeight) + 1 ∧
       ∃ p ∈ j.programs, touches p.request.ops c i = true ∧ i ∈ p.request.signers := by
@@ -251,17 +251,17 @@ theorem locks_are_live {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {la
     have hv := h.verified
     simp only [verifyJoin, Bool.and_eq_true, List.all_eq_true] at hv
     have hv := hv.1.2 p hp
-    simp only [Request.verify, Bool.and_eq_true, List.all_eq_true] at hv
+    simp only [Request.verify, Request.owns, Bool.and_eq_true, List.all_eq_true] at hv
     have := hv.2 i (List.mem_finRange i)
     cases c <;> simpa [ht] using this
   · cases hl
 
 /-- **A chain can always abort alone.** Its open join is all it needs for a valid merged block that
 closes it. -/
-theorem can_abort_alone {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {lane : List (Merged n)}
+theorem can_abort_alone {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat} {lane : List (Merged n)}
     {past rest : List (Block n)} {s : State n}
-    (hf : Finalized c (.new balance bid fee) lane (past ++ rest))
-    (hr : run c (ofLane lane) (.new balance bid fee) past = some s) {j : Join n}
+    (hf : Finalized c (.new balance bid fee key) lane (past ++ rest))
+    (hr : run c (ofLane lane) (.new balance bid fee key) past = some s) {j : Join n}
     (hj : s.openJoin = some j) (hs : s.laneHeight = lane.length) :
     (Merged.abort c j).verify = true ∧ (ofLane lane).fits (.abort c j) = true := by
   have g := good_of_prefix hf hr
@@ -276,27 +276,73 @@ the chain's lowest price, unless the chain joined it before. This does not depen
 does later. -/
 theorem locks_are_paid {c : Chain} {s s' : State n} {rs : List (Request n)} {j : Join n}
     (h : s.join c rs = some (s', j)) :
-    s'.fees = s.fees + newCost c s.tries rs ∧
+    s'.fees + s.keyFee * s.keys = s.fees + newCost c s.tries rs + s.keyFee * s'.keys ∧
       ∀ r ∈ rs, r.id ∈ s.tries ∨ s.minBid * (footprint r.ops c).length ≤ r.cost c := by
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, a, b⟩ := join_spec h
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, a, b⟩ := join_spec h
   exact ⟨a, fun r hr => (b r hr).imp id fun h => Nat.mul_le_mul_right _ h⟩
 
 /-- **Payments are not free.** The chain collects the fees of all payments in a block, and none is
 below its minimum. -/
 theorem payments_are_paid {c : Chain} {s s' : State n} {l : List (Transfer n)}
     (h : l.foldlM (State.transfer c) s = some s') :
-    s'.fees = s.fees + (l.map (·.fee)).sum ∧ ∀ t ∈ l, s.minFee ≤ t.fee := by
-  obtain ⟨_, _, _, _, _, _, _, a, b⟩ := transfers_spec l h
+    s'.fees + s.keyFee * s.keys = s.fees + (l.map (·.fee)).sum + s.keyFee * s'.keys ∧
+      ∀ t ∈ l, s.minFee ≤ t.fee := by
+  obtain ⟨_, _, _, _, _, _, _, _, a, b⟩ := transfers_spec l h
   exact ⟨a, b⟩
+
+/-- What a chain charges for a key never changes, and it got that much for each key it keeps. -/
+def Paid (key : Nat) (s : State n) : Prop := s.keyFee = key ∧ key * s.keys ≤ s.fees
+
+theorem execute_paid {c : Chain} {h : History n} {key : Nat} {s s' : State n} {b : Block n}
+    (he : s.execute c h b = some s') (hp : Paid key s) : Paid key s' := by
+  obtain ⟨m, t, hm, ht, hj⟩ := execute_inv he
+  obtain ⟨_, _, rfl⟩ := settle_spec hm
+  obtain ⟨k1, k2, k3⟩ := advance_fees c h s s.laneHeight (b.laneHeight - s.laneHeight)
+  obtain ⟨_, _, _, _, _, _, _, t1, t2, _⟩ := transfers_spec _ ht
+  obtain ⟨rfl, hp⟩ := hp
+  have t1 : t.keyFee = s.keyFee := t1.trans k1
+  have hu : Paid s.keyFee t := by
+    refine ⟨t1, ?_⟩
+    simp only [State.keys, k1, k2, k3] at t2 hp ⊢; omega
+  cases e : b.join with
+  | none => rw [e] at hj; simp only [joinStep, Option.some.injEq] at hj; exact hj ▸ hu
+  | some j =>
+    rw [e] at hj
+    simp only [joinStep] at hj
+    split at hj
+    · simp at hj
+    rename_i u j' hu'
+    split at hj <;> simp at hj
+    subst hj
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, j1, j2, _⟩ := join_spec hu'
+    refine ⟨j1.trans t1, ?_⟩
+    have := hu.2
+    rw [t1] at j2; omega
+
+/-- **Keys are not free.** In every state that a chain can reach, it has collected the price of every
+key it keeps. This holds whatever the partner or faulty validators do. -/
+theorem keys_are_paid {c : Chain} {h : History n} {balance : Fin n → Nat} {bid fee key : Nat}
+    {blocks : List (Block n)} {s : State n}
+    (hr : run c h (.new balance bid fee key) blocks = some s) : key * s.keys ≤ s.fees := by
+  suffices ∀ (l : List (Block n)) (u : State n), Paid key u → run c h u l = some s → Paid key s by
+    refine (this blocks _ ⟨rfl, ?_⟩ hr).2
+    simp [State.keys, State.new]
+  intro l
+  induction l with
+  | nil => intro u hp h; simp [run] at h; exact h ▸ hp
+  | cons b l ih =>
+    intro u hp h
+    obtain ⟨v, hv, h⟩ := run_cons.mp h
+    exact ih v (execute_paid hv hp) h
 
 /-- **Nothing runs twice.** Once a chain applied a merged block that settles a request, no later
 block of the chain joins it again. -/
-theorem never_again {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {lane : List (Merged n)}
+theorem never_again {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat} {lane : List (Merged n)}
     {past rest : List (Block n)} {s last : State n}
-    (hr : run c (ofLane lane) (.new balance bid fee) past = some s)
+    (hr : run c (ofLane lane) (.new balance bid fee key) past = some s)
     (hl : run c (ofLane lane) s rest = some last) {id : Id n} (hs : id ∈ s.spent) :
     ∀ x ∈ rest, ∀ j, x.join = some j → id ∉ ids j.programs := fun x hx j hj hi =>
-  (((run_spec (run_spec (counts_new _ _ _ _) hr).1 hl).2 x hx).2 j hj).2 id hi hs
+  (((run_spec (run_spec (counts_new _ _ _ _ _) hr).1 hl).2 x hx).2 j hj).2 id hi hs
 
 /-- `m` is the merged block at height `k`, and it fits the open joins. -/
 def Settles (lane : List (Merged n)) (k : Nat) (m : Merged n) : Prop :=
@@ -304,18 +350,18 @@ def Settles (lane : List (Merged n)) (k : Nat) (m : Merged n) : Prop :=
 
 /-- One of a chain's finalized blocks makes it apply the merged block at height `k`. `before` holds
 its accounts after the previous block, `after` those before the block's own transactions. -/
-def Applies (c : Chain) (balance : Fin n → Nat) (bid fee : Nat) (lane : List (Merged n)) (k : Nat)
+def Applies (c : Chain) (balance : Fin n → Nat) (bid fee key : Nat) (lane : List (Merged n)) (k : Nat)
     (before after : State n) : Prop :=
   ∃ (past rest : List (Block n)) (next : Block n),
-    Finalized c (.new balance bid fee) lane (past ++ next :: rest) ∧
-    run c (ofLane lane) (.new balance bid fee) past = some before ∧
+    Finalized c (.new balance bid fee key) lane (past ++ next :: rest) ∧
+    run c (ofLane lane) (.new balance bid fee key) past = some before ∧
     before.settle c (ofLane lane) next.laneHeight = some after ∧
     before.laneHeight < k ∧ k ≤ next.laneHeight
 
 /-- A merged block that closes a chain's join closes the open one, and nothing else changes the
 balances meanwhile. -/
-theorem Applies.effect {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {lane : List (Merged n)}
-    {k : Nat} {before after : State n} (h : Applies c balance bid fee lane k before after)
+theorem Applies.effect {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat} {lane : List (Merged n)}
+    {k : Nat} {before after : State n} (h : Applies c balance bid fee key lane k before after)
     {m : Merged n} (hk : Settles lane k m) {j : Join n} (hj : m.claim c = some j) :
     before.openJoin = some j ∧ Held c before j ∧ after.openJoin = none ∧
       after.balance = (before.apply c (resolve m)).balance ∧
@@ -347,9 +393,9 @@ theorem Applies.effect {c : Chain} {balance : Fin n → Nat} {bid fee : Nat} {la
     exact ⟨a5, g.inv.held y a5, a6, by rw [← e]; exact a8, sp⟩
 
 /-- **Aborts change no balance.** They only release what the join locked. -/
-theorem abort_only_unlocks {c : Chain} {balance : Fin n → Nat} {bid fee : Nat}
+theorem abort_only_unlocks {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat}
     {lane : List (Merged n)} {k : Nat} {before after : State n}
-    (h : Applies c balance bid fee lane k before after) {j : Join n}
+    (h : Applies c balance bid fee key lane k before after) {j : Join n}
     (hk : Settles lane k (.abort c j)) :
     before.openJoin = some j ∧ after.openJoin = none ∧ after.balance = before.balance := by
   obtain ⟨a, _, b, d, _⟩ := h.effect hk (j := j) (by simp [Merged.claim])
@@ -378,11 +424,11 @@ height `k` closes the joins `a` and `b`. Then on both chains it has exactly the 
 programs that both joins contain, one after the other, over the real balances of both chains just
 before each applied it. A program with a step that fails changes neither chain. Afterwards both joins
 are closed, and none of these programs can be joined again. -/
-theorem merge_is_atomic {balance : Chain → Fin n → Nat} {bid fee : Chain → Nat}
+theorem merge_is_atomic {balance : Chain → Fin n → Nat} {bid fee key : Chain → Nat}
     {lane : Chain → List (Merged n)} {k : Nat} {a b : Join n} {before after : Chain → State n}
     (agree : ∀ (i : Nat) x y, (lane .A)[i]? = some x → (lane .B)[i]? = some y → x = y)
     (hk : Settles (lane .A) k (.execute a b))
-    (h : ∀ c, Applies c (balance c) (bid c) (fee c) (lane c) k (before c) (after c)) :
+    (h : ∀ c, Applies c (balance c) (bid c) (fee c) (key c) (lane c) k (before c) (after c)) :
     let real : View n := fun c i =>
       if (before c).locks c i then some ((before c).balance i) else none
     ∀ c, (before c).openJoin = (Merged.execute a b).claim c ∧ (after c).openJoin = none ∧
