@@ -44,10 +44,13 @@ async fn world(context: &Context) -> World {
         cash: 100_000,
         price: 1_100_000,
         oracle: Some(oracle().public_key()),
+        treasurer: Some(trader(0).public_key()),
         min_bid: 1,
         ..Contracts::default()
     };
-    let pool = Contracts { reserves: [10_000_000, 8_440_000], min_bid: 1, ..Contracts::default() };
+    let treasurer = Some(trader(0).public_key());
+    let reserves = [10_000_000, 8_440_000];
+    let pool = Contracts { reserves, treasurer, min_bid: 1, ..Contracts::default() };
     let purse = |key: PrivateKey, amount| (key.public_key(), amount);
     let traders = || (0..TRADERS).map(|i| purse(trader(i), 1000));
     let mut accounts = [(); 2].map(|()| traders().collect::<BTreeMap<_, _>>());
@@ -216,6 +219,23 @@ fn many_programs_share_one_lock() {
         assert!(results.iter().all(|(ran, _)| *ran));
         let blocks = results.iter().map(|(_, height)| *height).max().unwrap();
         assert!(blocks <= 4, "{blocks} merged blocks for {TRADERS} trades");
+        assert_supply(&world);
+
+        // The treasurer takes out what the programs paid. The withdrawal itself pays 2 more.
+        let next = trade(1, 1, 100, 1);
+        world.request(&next);
+        assert!(result(&world, &next).await.0);
+        for (chain, asset) in Chain::ALL.into_iter().zip([Asset::A, Asset::B]) {
+            let cost = |r: &Request| r.cost(asset).unwrap();
+            let paid = trades.iter().map(cost).sum::<u64>() + cost(&next);
+            let me = trader(0).public_key();
+            let before = world.views(chain)[0].0.balance(&me);
+            let ops = vec![Op::Withdraw { chain: asset, treasurer: me.clone(), amount: paid }];
+            world.request(&Request::sign_paid(ops, 0, fee(&trader(0), 1), &[&trader(0)]));
+            let after = before + paid - 2;
+            assert!(world.wait(chain, LIMIT, |s, _| s.balance(&me) == after).await);
+            assert!(world.views(chain).iter().all(|(s, _)| s.get(&Slot::Fees) == 2));
+        }
         assert_supply(&world);
     });
 }

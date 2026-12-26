@@ -289,13 +289,14 @@ mod tests {
             patience: Duration::ZERO,
             checkpoint: 1,
         };
-        let changes: [fn(&mut Setup); 6] = [
+        let changes: [fn(&mut Setup); 7] = [
             |s| s.accounts[0].clear(),
             |s| s.accounts.swap(0, 1),
             |s| s.contracts[0].cash = 1,
             |s| s.contracts[1].reserves = [1, 1],
             |s| s.contracts[0].price = 1,
             |s| s.contracts[0].oracle = Some(s.validators[0].clone()),
+            |s| s.contracts[0].treasurer = Some(s.validators[0].clone()),
         ];
         for change in changes {
             let mut other = setup.clone();

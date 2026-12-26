@@ -3,7 +3,7 @@ use crate::{
     market::Slot,
     merger::History,
     sync,
-    tx::{Asset, Block, Join, MAX_TRIES, Program, Request, Transfer, View},
+    tx::{Asset, Block, Join, MAX_TRIES, Program, Request, Role, Transfer, View},
 };
 use bytes::BufMut;
 use commonware_codec::{
@@ -36,6 +36,8 @@ pub struct State {
     pub(crate) lane_tip: Digest,
     /// Who may set prices. Never changes.
     pub(crate) oracle: Option<PublicKey>,
+    /// Who may withdraw fees. Never changes.
+    pub(crate) treasurer: Option<PublicKey>,
     /// Least bid for each slot. Never changes.
     pub(crate) min_bid: u64,
 }
@@ -65,6 +67,7 @@ impl Default for State {
             nonces: BTreeMap::new(),
             lane_tip: Digest::from([0; Digest::SIZE]),
             oracle: None,
+            treasurer: None,
             min_bid: 0,
         }
     }
@@ -83,6 +86,7 @@ impl Write for State {
         self.nonces.write(buf);
         self.lane_tip.write(buf);
         self.oracle.write(buf);
+        self.treasurer.write(buf);
         self.min_bid.write(buf);
     }
 }
@@ -100,6 +104,7 @@ impl EncodeSize for State {
             + self.nonces.encode_size()
             + self.lane_tip.encode_size()
             + self.oracle.encode_size()
+            + self.treasurer.encode_size()
             + self.min_bid.encode_size()
     }
 }
@@ -120,6 +125,7 @@ impl Read for State {
             nonces: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
             lane_tip: Digest::read(buf)?,
             oracle: Option::read(buf)?,
+            treasurer: Option::read(buf)?,
             min_bid: u64::read(buf)?,
         })
     }
@@ -202,7 +208,13 @@ impl State {
             return Err(Refusal::Repeated);
         }
         if footprint.iter().any(|(chain, _)| *chain != asset)
-            || request.oracles().any(|oracle| Some(oracle) != self.oracle.as_ref())
+            || request.officials().any(|(role, user)| {
+                let holder = match role {
+                    Role::Oracle => &self.oracle,
+                    Role::Treasurer => &self.treasurer,
+                };
+                holder.as_ref() != Some(user)
+            })
         {
             return Err(Refusal::Failed);
         }

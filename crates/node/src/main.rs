@@ -66,7 +66,8 @@ enum Command {
         ///
         /// "move A 100 pool carol", "require B@A 10 maker", "cross A 100 to B maker",
         /// "swap A@B 100 for 84 maker", "flash A 80 maker", "borrow A 80 for 100 dave",
-        /// "repay A 80 for 100 dave", "liquidate A 80 for 100 dave maker", "price A 0.84 oracle"
+        /// "repay A 80 for 100 dave", "liquidate A 80 for 100 dave maker", "price A 0.84 oracle",
+        /// "withdraw A 20 treasurer"
         #[arg(required = true)]
         ops: Vec<String>,
         #[command(flatten)]

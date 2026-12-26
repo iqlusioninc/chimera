@@ -42,7 +42,7 @@ pub enum Slot {
     /// Units of the chain's own asset that are on the partner chain. The partner can never send
     /// back more, so if it is captured, it cannot create this asset.
     Abroad,
-    /// What users paid for running programs. Nobody can spend it yet.
+    /// What users paid for running programs. The chain's treasurer can withdraw it.
     Fees,
 }
 
@@ -144,6 +144,8 @@ pub struct Contracts {
     pub price: u64,
     /// Who may change the price.
     pub oracle: Option<PublicKey>,
+    /// Who may withdraw the fees. Without one, they stay where they are.
+    pub treasurer: Option<PublicKey>,
     /// Least that a program has to bid for each slot it uses on this chain.
     pub min_bid: u64,
 }
@@ -179,6 +181,7 @@ pub fn genesis(
             .filter(|(_, amount)| *amount > 0),
         );
         state.oracle = own.oracle.clone();
+        state.treasurer = own.treasurer.clone();
         state.min_bid = own.min_bid;
         states.push(state);
     }
@@ -298,6 +301,10 @@ impl Run {
                 *self.view.get_mut(&(*chain, Slot::Price))? = *price;
                 Some(())
             }
+            Op::Withdraw { chain, treasurer, amount } => {
+                self.take(*chain, Slot::Fees, *amount)?;
+                self.put(*chain, Slot::Native(treasurer.clone()), *amount)
+            }
         }
     }
 
@@ -323,7 +330,10 @@ pub fn execute(ops: &[Op], view: View) -> Option<View> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{state::Refusal, tx::Request};
+    use crate::{
+        state::Refusal,
+        tx::{Fee, Request},
+    };
     use commonware_codec::{Decode as _, Encode as _};
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
     use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
@@ -508,7 +518,7 @@ mod tests {
     /// Whatever users do, no unit of an asset appears or disappears.
     #[test]
     fn random_programs_conserve_assets() {
-        let mut worked = [0; 9];
+        let mut worked = [0; 10];
         for seed in 0..200 {
             let mut r = StdRng::seed_from_u64(seed);
             let contracts = [(); 2].map(|()| Contracts {
@@ -517,11 +527,16 @@ mod tests {
                 cash: r.random_range(0..500),
                 price: r.random_range(0..3_000_000),
                 oracle: Some(user(9)),
+                treasurer: Some(user(8)),
                 min_bid: 0,
             });
             let accounts =
                 [(); 2].map(|()| (1..4).map(|i| (user(i), r.random_range(0..200))).collect());
             let mut states = genesis(&accounts, &contracts).unwrap();
+            for state in &mut states {
+                state.balances.insert(Slot::Fees, 500);
+                state.balances.insert(Slot::Native(user(8)), 0);
+            }
             let before = supply(&states);
             for _ in 0..100 {
                 let mut kinds = Vec::new();
@@ -534,7 +549,7 @@ mod tests {
                         let amount = r.random_range(0..60);
                         let other = r.random_range(0..60);
                         let account = from.clone();
-                        let kind = r.random_range(0..9);
+                        let kind = r.random_range(0..10);
                         kinds.push(kind);
                         match kind {
                             0 => Op::Move { chain, asset, from, to, amount },
@@ -548,7 +563,8 @@ mod tests {
                                 let (repay, seize) = (amount, other / 2);
                                 Op::Liquidate { chain, borrower: to, account, repay, seize }
                             }
-                            _ => Op::SetPrice { chain, oracle: user(9), price: amount * 50_000 },
+                            8 => Op::SetPrice { chain, oracle: user(9), price: amount * 50_000 },
+                            _ => Op::Withdraw { chain, treasurer: user(8), amount },
                         }
                     })
                     .collect();
@@ -613,6 +629,50 @@ mod tests {
         assert_eq!(state.preview(Asset::A, &sign(vec![price(5)], 1, 9)), Err(Refusal::Locked),);
         let another = sign(liquidation(80, 100, 84), 1, 2);
         assert!(state.join(Asset::A, vec![another]).is_none(), "one join at a time");
+
+        let copy = State::decode_cfg(state.encode(), &()).unwrap();
+        assert_eq!(copy, state);
+    }
+
+    #[test]
+    fn only_the_treasurer_withdraws_fees() {
+        let accounts = [[(user(1), 100), (user(8), 5)].into(), [(user(8), 5)].into()];
+        let paid = Contracts { min_bid: 1, ..Contracts::default() };
+        let held = Contracts { treasurer: Some(user(8)), ..paid.clone() };
+        let [mut state, mut other] = genesis(&accounts, &[held, paid]).unwrap();
+        state.balances.insert(Slot::Fees, 30);
+        other.balances.insert(Slot::Fees, 30);
+        let mut nonce = 0;
+        let mut withdraw = |chain, seed, amount, bid| {
+            nonce += 1;
+            let ops = vec![Op::Withdraw { chain, treasurer: user(seed), amount }];
+            let fee = Some(Fee { payer: user(seed), bid_a: bid, bid_b: bid });
+            Request::sign_paid(ops, nonce, fee, &[&key(seed)])
+        };
+        let before = state.clone();
+        assert!(!state.call(Asset::A, &withdraw(Asset::A, 1, 1, 1)), "someone else");
+        assert!(!state.call(Asset::A, &withdraw(Asset::A, 8, 33, 1)), "more than there is");
+        assert!(!state.call(Asset::A, &withdraw(Asset::A, 8, 1, 0)), "does not pay");
+        assert!(!other.call(Asset::B, &withdraw(Asset::B, 8, 1, 1)), "chain B has no treasurer");
+        let mut forged = withdraw(Asset::A, 8, 1, 1);
+        forged.signatures = vec![key(1).sign(b"other", b"message")];
+        assert!(!state.call(Asset::A, &forged));
+        assert_eq!(state, before);
+
+        // The program pays 2 itself, which it can take out again at once.
+        let all = withdraw(Asset::A, 8, 32, 1);
+        assert!(state.call(Asset::A, &all));
+        assert_eq!((state.get(&Slot::Fees), state.balance(&user(8))), (0, 5 - 2 + 32));
+        assert_eq!(state.holdings(Asset::A, Asset::A), before.holdings(Asset::A, Asset::A));
+        assert!(!state.call(Asset::A, &all), "only once");
+
+        // Never in a merged block, where it would lock the fees.
+        let step = |chain| Op::Withdraw { chain, treasurer: user(8), amount: 0 };
+        let balance = |chain| Op::Require { chain, asset: chain, account: user(8), at_least: 0 };
+        let both = vec![step(Asset::A), balance(Asset::B)];
+        assert!(!Request::sign(both, 0, &[&key(8)]).verify());
+        let both = vec![balance(Asset::A), balance(Asset::B)];
+        assert!(Request::sign(both, 0, &[&key(8)]).verify());
 
         let copy = State::decode_cfg(state.encode(), &()).unwrap();
         assert_eq!(copy, state);

@@ -209,6 +209,10 @@ impl Client {
                 let price = (price * PRICE_SCALE as f64).round() as u64;
                 Op::SetPrice { chain: asset(chain)?, oracle: self.public(user)?, price }
             }
+            ["withdraw", chain, amount, user] => {
+                let treasurer = self.public(user)?;
+                Op::Withdraw { chain: asset(chain)?, treasurer, amount: amount.parse()? }
+            }
             _ => bail!("cannot parse step {text:?}"),
         })
     }
@@ -230,7 +234,7 @@ impl Client {
             self.post(chain, "/merge", &request)?;
             return Ok(request);
         }
-        ensure!(request.verify(), "only a single chain's program can set a price");
+        ensure!(request.verify(), "only a single chain's program can set a price or withdraw fees");
         // Either chain may be down. The other one then aborts the merge.
         let results = [Asset::A, Asset::B].map(|chain| self.post(chain, "/merge", &request));
         if results.iter().all(Result::is_err) {

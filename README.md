@@ -90,6 +90,10 @@ Locking is not free. Each chain charges for the locks on its side, in its own as
   and a program whose payer has too little locks nothing.
 - Programs that need only one chain pay the same way. Plain payments are free.
 
+The fees collect on each chain. Its treasurer, a user named when the network starts, can take them out
+with a program like `withdraw A 20 treasurer`. This never happens in a merged block, so it cannot hold up
+a merge. A chain without a treasurer keeps its fees forever.
+
 One lock serves many programs:
 
 - A chain has at most one open join, with every waiting program that fits. They run in order of their bids
@@ -189,12 +193,12 @@ Any base consensus works if it produces finality certificates that the partner c
 - **Application:** forged joins, failing programs, aborts, overlapping requests, and power loss on
   every machine at twelve points around a merge.
 - **Fees and batches:** 40 trades with one pool in at most four merged blocks, 100 useless programs that pay
-  and do not hold up a better bid, programs that cannot pay, a full pool, and programs that only one chain
+  and do not hold up a better bid, programs that cannot pay, withdrawals by the treasurer and by others, a full pool, and programs that only one chain
   joined.
 - **Contracts:** random programs that must conserve both assets, a partner that lies about what it holds,
   and the liquidation above with a healthy loan, two competing programs, a dead partner, and power loss at
   twelve points.
-- **Processes:** both demos above, with real sockets, disks and `SIGKILL`.
+- **Processes:** both demos above, including a withdrawal of the fees, with real sockets, disks and `SIGKILL`.
 
 Removing the freshness rule, the cross-chain check, a quorum member or either log sync each makes a
 test fail.
@@ -319,7 +323,8 @@ after 0.3 s instead of 1.8 s.
   While a partner is down, that takes several rounds, and programs that arrive meanwhile wait.
 - Whoever pays can still hold a pool or a price for one merged block at a time. The minimum bid is fixed
   when a network starts. It does not rise with demand, so it has to be set high enough.
-- Fees pile up on each chain, and nobody can withdraw them yet. Plain payments are free.
+- One key per chain can withdraw all its fees, and it cannot be replaced. Nothing pays validators
+  automatically. Plain payments are free.
 - A program pays even if it fails because the partner is down or a faulty leader aborts.
 - The bid on chain A counts first on both chains, so a high bid on chain B alone does not help much.
 - Validators see a program before it runs and choose the order, so they can take a searcher's profit.

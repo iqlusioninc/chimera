@@ -67,6 +67,8 @@ pub struct Market {
     pub price: u64,
     /// Public key of the user who may change the price.
     pub oracle: Option<String>,
+    /// Public key of the user who may withdraw the fees that the chain collects.
+    pub treasurer: Option<String>,
     /// Least that a program has to bid for each balance, reserve or loan it uses, in the chain's
     /// own asset.
     pub min_bid: u64,
@@ -142,6 +144,7 @@ impl Network {
                 cash: market.cash,
                 price: market.price,
                 oracle: market.oracle.as_deref().map(parse).transpose()?,
+                treasurer: market.treasurer.as_deref().map(parse).transpose()?,
                 min_bid: market.min_bid,
             };
         }
@@ -222,20 +225,24 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
         ("borrower", 10_100, 0),
         ("searcher", 100, 100),
         ("oracle", 100, 0),
+        // Needs something to pay the fee of the first withdrawal.
+        ("treasurer", 2, 2),
     ];
-    let mut oracle = None;
+    let (mut oracle, mut treasurer) = (None, None);
     for (name, a, b) in users {
         let key = hex(&new_key(&user_key(dir, name))?.encode());
         for (chain, amount) in [("A", a), ("B", b)] {
             accounts.entry(chain).or_default().insert(key.clone(), amount);
         }
-        if name == "oracle" {
-            oracle = Some(key);
+        match name {
+            "oracle" => oracle = Some(key),
+            "treasurer" => treasurer = Some(key),
+            _ => {}
         }
     }
-    let lending =
-        Market { cash: 100_000, price: 1_100_000, oracle, min_bid: 1, ..Market::default() };
-    let pool = Market { reserves: [10_000_000, 8_440_000], min_bid: 1, ..Market::default() };
+    let common = Market { treasurer, min_bid: 1, ..Market::default() };
+    let lending = Market { cash: 100_000, price: 1_100_000, oracle, ..common.clone() };
+    let pool = Market { reserves: [10_000_000, 8_440_000], ..common };
     let network = Network {
         validators,
         accounts: accounts.into_iter().map(|(chain, list)| (chain.into(), list)).collect(),

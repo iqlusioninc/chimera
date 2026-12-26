@@ -171,7 +171,7 @@ fn scenario(dir: &Path, processes: &mut Processes) -> Result<()> {
     ensure!(client.account(Asset::B, "carol")?.balance == 10, "balances survived the crash");
     show(&client, "at the end")?;
     for asset in [Asset::A, Asset::B] {
-        let supply = if asset == Asset::A { 11_350 } else { 1150 };
+        let supply = if asset == Asset::A { 11_352 } else { 1152 };
         for view in client.views(asset) {
             let total: u64 = view.accounts.values().map(|a| a.balance).sum();
             ensure!(total + view.market.fees == supply, "asset {asset:?} was created or destroyed");
@@ -236,6 +236,9 @@ fn liquidate(dir: &Path, processes: &mut Processes) -> Result<()> {
     ensure!(searcher.bridged == 406, "the searcher gains 406 B");
     let fees = (100 - searcher.balance, 100 - client.account(Asset::B, "searcher")?.balance);
     ensure!(fees == (14, 10), "both attempts cost 7 A and 5 B, not {fees:?}");
+    say("the treasurer of chain A takes out the fees, including the 2 A that this costs");
+    ensure!(run(&["withdraw A 23 treasurer"], "treasurer")?, "the withdrawal must work");
+    ensure!(client.account(Asset::A, "treasurer")?.balance == 23, "the treasurer has the fees");
     ensure!(supplies(&client)? == supply, "assets were created or destroyed");
     client.print_status(Some(1))?;
     processes.check()?;
