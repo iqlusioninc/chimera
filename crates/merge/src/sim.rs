@@ -88,7 +88,8 @@ impl World {
     }
 
     async fn channel(&self, i: usize, channel: u64) -> (Sender, Receiver) {
-        let quota = Quota::per_second(NZU32!(100_000));
+        // Simplex reserves a queue for this many messages from every peer, so keep it small.
+        let quota = Quota::per_second(NZU32!(1_000));
         let control = self.oracle.control(self.keys[i].public_key());
         control.register(channel, quota).await.expect("network is running")
     }
