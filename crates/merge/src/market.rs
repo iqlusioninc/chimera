@@ -331,7 +331,7 @@ mod tests {
     use super::*;
     use crate::{
         state::Refusal,
-        tx::{Fee, Request, User as _},
+        tx::{Fee, Keys, Request, Transfer, User as _},
     };
     use chimera_lane::keys::PrivateKey;
     use commonware_codec::{Decode as _, Encode as _};
@@ -676,6 +676,81 @@ mod tests {
 
         let copy = State::decode_cfg(state.encode(), &()).unwrap();
         assert_eq!(copy, state);
+    }
+
+    #[test]
+    fn known_keys_can_be_left_out() {
+        let accounts = [[(user(1), 100), (user(2), 100)].into(), [(user(1), 100)].into()];
+        let contracts = [Contracts::default(), Contracts::default()];
+        let [mut a, mut b] = genesis(&accounts, &contracts).unwrap();
+        let pay = |seed, nonce, known| {
+            Transfer::sign_known(&key(seed), Asset::A, &user(3), 1, nonce, known)
+        };
+        let before = a.clone();
+        assert!(!a.transfer(Asset::A, &pay(1, 0, true)), "never seen");
+        let mut forged = pay(1, 0, false);
+        forged.witness.key = Some(key(2).public_key());
+        assert!(!a.transfer(Asset::A, &forged), "someone else's key");
+        let mut forged = pay(2, 0, false);
+        forged.from = user(1);
+        assert!(!a.transfer(Asset::A, &forged), "someone else's key and signature");
+        assert_eq!(a, before, "rejected transactions teach nothing");
+
+        assert!(a.transfer(Asset::A, &pay(1, 0, false)));
+        assert_eq!(a.keys().get(&user(1)), Some(&key(1).public_key()));
+        assert!(!a.keys().contains(&user(3)), "only got money");
+        let (short, full) = (pay(1, 1, true), pay(1, 1, false));
+        assert_eq!(full.encode_size() - short.encode_size(), 1952);
+        // Nobody else can remove or add the key.
+        for (mut changed, key) in [(full, None), (short.clone(), Some(key(1).public_key()))] {
+            changed.witness.key = key;
+            assert!(!a.transfer(Asset::A, &changed));
+        }
+        let mut forged = short.clone();
+        forged.witness.signature = pay(2, 1, true).witness.signature;
+        assert!(!a.transfer(Asset::A, &forged));
+        assert!(a.transfer(Asset::A, &short));
+
+        // Chain A knows user 1, and chain B nobody.
+        let step =
+            |chain, seed| Op::Require { chain, asset: chain, account: user(seed), at_least: 0 };
+        let sign = |ops: &[Op], nonce, known: &[u64]| {
+            let known: Vec<_> = known.iter().map(|seed| user(*seed)).collect();
+            let keys = [&key(1), &key(2)];
+            Request::sign_known(ops.to_vec(), nonce, None, &keys, |user| known.contains(user))
+        };
+        let both = [step(Asset::A, 1), step(Asset::A, 2), step(Asset::B, 1)];
+        assert!(a.clone().join(Asset::A, vec![sign(&both, 0, &[1, 2])]).is_none());
+        let partly = sign(&both, 0, &[1]);
+        assert!(!partly.verify());
+        assert!(b.clone().join(Asset::B, vec![partly.clone()]).is_none());
+        // The other chain cannot check user 1, but still checks user 2.
+        let join = a.clone().join(Asset::A, vec![partly.clone()]).unwrap();
+        assert!(join.verify(Asset::A));
+        let mut bad = join.clone();
+        let last = bad.programs[0].request.owners().iter().position(|u| *u == user(2)).unwrap();
+        let other = sign(&both, 1, &[1]).signatures[last].clone();
+        bad.programs[0].request.signatures[last] = other;
+        assert!(!bad.verify(Asset::A));
+        bad.programs[0].request.signatures.remove(last);
+        assert!(!bad.verify(Asset::A));
+
+        // Joins and programs of a single chain teach keys, too.
+        assert!(a.join(Asset::A, vec![partly]).is_some());
+        assert!(a.keys().contains(&user(2)));
+        let alone = [step(Asset::B, 1)];
+        assert!(!b.call(Asset::B, &sign(&alone, 0, &[1])));
+        assert!(b.call(Asset::B, &sign(&alone, 0, &[])));
+        assert!(b.call(Asset::B, &sign(&alone, 1, &[1])));
+
+        assert_eq!(State::decode_cfg(a.encode(), &()).unwrap(), a);
+        let keys = a.keys().encode();
+        let (count, keys) = keys.split_at(keys.len() - 2 * 1952);
+        let swapped = [count, &keys[1952..], &keys[..1952]].concat();
+        assert!(
+            Keys::decode_cfg(bytes::Bytes::from(swapped), &()).is_err(),
+            "one encoding per state"
+        );
     }
 
     #[test]

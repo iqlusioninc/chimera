@@ -41,6 +41,11 @@ async fn world(context: &Context) -> World {
 
 /// Carol borrows 100 A, sells it for `price` B, and repays 105 B.
 fn arbitrage(price: u64, nonce: u64) -> Request {
+    arbitrage_known(price, nonce, false)
+}
+
+/// The same without anyone's public key, if they are `known`.
+fn arbitrage_known(price: u64, nonce: u64, known: bool) -> Request {
     let u = users();
     let step = |asset, from: &PrivateKey, to: &PrivateKey, amount| Op::Move {
         chain: asset,
@@ -55,7 +60,7 @@ fn arbitrage(price: u64, nonce: u64) -> Request {
         step(Asset::B, &u.maker, &u.carol, price),
         step(Asset::B, &u.carol, &u.pool, 105),
     ];
-    Request::sign(ops, nonce, &[&u.pool, &u.maker, &u.carol])
+    Request::sign_known(ops, nonce, None, &[&u.pool, &u.maker, &u.carol], |_| known)
 }
 
 fn run<F: Future<Output = ()>>(seed: u64, test: impl FnOnce(Context) -> F) {
@@ -181,6 +186,49 @@ fn overlapping_requests_share_a_lock() {
         assert!(world.wait(Chain::B, LIMIT, done).await);
         // The first may go alone, but the others do not wait for each other.
         assert!(world.views(Chain::B)[0].1.height <= 3);
+        assert_supply(&world);
+    });
+}
+
+#[test]
+fn merges_can_leave_out_keys_that_both_chains_know() {
+    run(5, |context| async move {
+        let world = world(&context).await;
+        let u = users();
+        // Chain A sees all keys, and chain B none.
+        world.transfer(Transfer::sign(&u.pool, Asset::A, &u.maker.id(), 1, 0));
+        assert!(world.wait(Chain::A, LIMIT, |s, _| s.nonce(&u.pool.id()) == 1).await);
+        world.transfer(Transfer::sign_known(&u.pool, Asset::A, &u.carol.id(), 1, 1, true));
+        assert!(world.wait(Chain::A, LIMIT, |s, _| s.nonce(&u.pool.id()) == 2).await);
+        for user in [&u.maker, &u.carol] {
+            world.transfer(Transfer::sign(user, Asset::A, &u.pool.id(), 1, 0));
+        }
+        let all = |s: &State, _: &History| {
+            [&u.pool, &u.maker, &u.carol].iter().all(|user| s.keys().contains(&user.id()))
+        };
+        assert!(world.wait(Chain::A, LIMIT, all).await);
+
+        // Only chain A joins this, so it is aborted and changes nothing.
+        let early = arbitrage_known(110, 0, true);
+        world.request(&early);
+        let aborted = |s: &State, h: &History| {
+            let ran = h.resolutions.values().find_map(|r| r.outcomes.get(&early.id()));
+            ran == Some(&false) && s.locks.is_empty()
+        };
+        assert!(world.wait(Chain::A, LIMIT, aborted).await);
+        assert_eq!(world.views(Chain::B)[0].0.balance(&u.carol.id()), 0);
+
+        // With keys it works, and then without them.
+        for (nonce, known) in [(1, false), (2, true)] {
+            world.request(&arbitrage_known(110, nonce, known));
+            let gained = 5 * nonce;
+            for (chain, user) in [(Chain::A, &u.maker), (Chain::B, &u.carol)] {
+                let wanted = if chain == Chain::A { 100 * nonce } else { gained };
+                let done = |s: &State, _: &History| s.balance(&user.id()) == wanted;
+                assert!(world.wait(chain, LIMIT, done).await, "{chain:?} {nonce}");
+            }
+        }
+        assert!(world.wait(Chain::B, LIMIT, all).await);
         assert_supply(&world);
     });
 }

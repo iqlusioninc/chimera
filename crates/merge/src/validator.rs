@@ -6,7 +6,7 @@ use crate::{
     state::State,
     tx::{Asset, MAX_VALIDATORS, Request, Scheme, Transfer, UserId},
 };
-use chimera_lane::keys::{PrivateKey, PublicKey};
+use chimera_lane::keys::{Name, PrivateKey, PublicKey, name};
 use chimera_lane::{Chain, Engine, EngineConfig, Graph};
 use commonware_codec::Encode as _;
 use commonware_consensus::{
@@ -17,10 +17,7 @@ use commonware_cryptography::{Hasher as _, Sha256, Signer as _, sha256::Digest};
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef};
-use commonware_utils::{
-    NZDuration, NZU64, NZUsize, TryCollect as _,
-    ordered::{BiMap, Set},
-};
+use commonware_utils::{NZDuration, NZU64, NZUsize, TryCollect as _, ordered::BiMap};
 use rand::CryptoRng;
 use std::{
     collections::BTreeMap,
@@ -62,13 +59,13 @@ impl Setup {
         Chain::ALL.iter().any(|c| self.graph.is_member(*c, i) && self.graph.is_member(*c, j))
     }
 
-    fn committee(&self, chain: Chain) -> BiMap<PublicKey, PublicKey> {
+    fn committee(&self, chain: Chain) -> BiMap<Name, PublicKey> {
         let members =
             self.validators.iter().enumerate().filter(|(i, _)| self.graph.is_member(chain, *i));
-        let set: Set<PublicKey> =
-            members.map(|(_, key)| key.clone()).try_collect().expect("distinct keys");
+        let set: BiMap<Name, PublicKey> =
+            members.map(|(_, key)| (name(key), key.clone())).try_collect().expect("distinct keys");
         assert!(set.len() <= MAX_VALIDATORS, "too many validators");
-        BiMap::from(set)
+        set
     }
 
     /// # Panics
@@ -145,9 +142,9 @@ impl Validator {
     ) -> Self
     where
         E: Clock + CryptoRng + Spawner + Storage + Metrics,
-        S: Sender<Name = PublicKey>,
-        R: Receiver<Name = PublicKey>,
-        B: Blocker<Name = PublicKey>,
+        S: Sender<Name = Name>,
+        R: Receiver<Name = Name>,
+        B: Blocker<Name = Name>,
     {
         assert_eq!(network.len() as u64, CHANNELS);
         let mut network = network.into_iter();

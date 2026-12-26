@@ -1,6 +1,6 @@
 //! What one validator takes in from faulty ones, without a network.
 use bytes::Bytes;
-use chimera_lane::keys::{PrivateKey, PublicKey};
+use chimera_lane::keys::{Name, PrivateKey, name};
 use chimera_lane::*;
 use commonware_codec::Encode as _;
 use commonware_cryptography::{Hasher as _, Sha256, Signer as _, sha256::Digest};
@@ -35,8 +35,8 @@ fn private(i: usize) -> PrivateKey {
     PrivateKey::from_seed(i as u64)
 }
 
-fn peer(i: usize) -> PublicKey {
-    private(i).public_key()
+fn peer(i: usize) -> Name {
+    name(&private(i).public_key())
 }
 
 fn key() -> Key {
@@ -52,7 +52,7 @@ fn restart(log: Vec<Record>) -> Node<App> {
     let config = Config {
         namespace: NAMESPACE.to_vec(),
         signer: private(0),
-        validators: (0..8).map(peer).collect(),
+        validators: (0..8).map(|i| private(i).public_key()).collect(),
         graph: Graph::new(0..7, 1..8).unwrap(),
         genesis: key().parent,
         timeout: Duration::from_secs(1),
@@ -105,7 +105,7 @@ fn conflicting_messages_are_taken_in_only_when_needed() {
     node.receive(&peer(2), Packet::Message(other.clone()), START);
     let output = node.take_output();
     let request = Packet::Request(key(), vec![low.id()]);
-    assert!(output.packets.contains(&(Target::One(Box::new(peer(2))), request)));
+    assert!(output.packets.contains(&(Target::One(peer(2)), request)));
     assert_eq!(output.records, []);
     assert_eq!(deliver(&mut node, &low), [low, other]);
 }
@@ -211,7 +211,7 @@ fn each_peer_gets_a_limited_share() {
             node.receive(&peer(from), packet.clone(), now);
         }
         let packets = node.take_output().packets;
-        packets.iter().filter(|(to, _)| *to == Target::One(Box::new(peer(from)))).count()
+        packets.iter().filter(|(to, _)| *to == Target::One(peer(from))).count()
     };
     // Answers to summaries, large answers, and submissions so far.
     let mut ask = |from: usize, now: SystemTime| {
@@ -247,7 +247,7 @@ fn an_ignored_peer_cannot_make_a_leader_miss_its_turn() {
     let turn = node.next_tick();
     assert!(turn > START);
     let late = turn + Duration::from_millis(1);
-    for from in [peer(3), PrivateKey::from_seed(99).public_key()] {
+    for from in [peer(3), name(&PrivateKey::from_seed(99).public_key())] {
         node.receive(&from, Packet::Submit(Bytes::new()), late);
         assert_eq!(node.next_tick(), turn, "still has to propose");
     }
@@ -273,7 +273,7 @@ fn peers_that_claim_to_be_ahead_are_asked_in_turn() {
     for _ in 0..1000 {
         node.receive(&peer(3), at(u64::MAX), START);
     }
-    assert_eq!(asked(&mut node), [Target::One(Box::new(peer(3)))], "one at a time");
+    assert_eq!(asked(&mut node), [Target::One(peer(3))], "one at a time");
     // It never sends a block, so others get their turn.
     node.receive(&peer(4), at(3), START);
     node.receive(&peer(7), at(3), START);
@@ -285,11 +285,7 @@ fn peers_that_claim_to_be_ahead_are_asked_in_turn() {
         let due = node.next_tick();
         node.tick(due);
         let asked = asked(&mut node);
-        assert_eq!(
-            asked,
-            [Target::One(Box::new(peer(expected)))],
-            "validator 7 is only in chain B"
-        );
+        assert_eq!(asked, [Target::One(peer(expected))], "validator 7 is only in chain B");
     }
 }
 

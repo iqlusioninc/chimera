@@ -8,7 +8,7 @@
 //! validator 1, which then does nothing else: `silent`, `submissions`,
 //! `resubmissions` (of a real claim), `summaries`, `requests`.
 use bytes::Bytes;
-use chimera_lane::keys::{PrivateKey, PublicKey};
+use chimera_lane::keys::{Name, PrivateKey, name};
 use chimera_lane::{Application, Chain, Content, Graph, Have, Key, Node, Packet, Signed};
 use chimera_merge::{
     merger::{Host, MAX_PAYLOAD, Merger},
@@ -31,7 +31,7 @@ use commonware_runtime::{
     Clock as _, Quota, Runner as _, Spawner as _, Supervisor as _, buffer::paged::CacheRef, tokio,
 };
 use commonware_utils::{
-    NZU16, NZU32, NZUsize, TryCollect as _, non_empty, ordered::BiMap, ordered::Set, probability,
+    NZU16, NZU32, NZUsize, TryCollect as _, non_empty, ordered::BiMap, probability,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -88,8 +88,9 @@ fn balances(users: u64) -> BTreeMap<UserId, u64> {
 
 fn schemes(namespace: &[u8], n: u64) -> Vec<Scheme> {
     let keys: Vec<_> = (0..n).map(PrivateKey::from_seed).collect();
-    let set: Set<_> = keys.iter().map(|k| k.public_key()).try_collect().unwrap();
-    let signer = |k| Scheme::signer(namespace, BiMap::from(set.clone()), k).unwrap();
+    let set: BiMap<_, _> =
+        keys.iter().map(|k| k.public_key()).map(|k| (name(&k), k)).try_collect().unwrap();
+    let signer = |k| Scheme::signer(namespace, set.clone(), k).unwrap();
     keys.into_iter().map(signer).collect()
 }
 
@@ -146,19 +147,19 @@ fn costs() {
         Node::new(config, Merger::new(host(), verifiers, genesis), 0, vec![], start)
     };
     // Every packet comes at a later time, so that no limit applies.
-    let time = |name: &str, node: &mut Node<Merger>, packets: Vec<Bytes>| {
+    let time = |label: &str, node: &mut Node<Merger>, packets: Vec<Bytes>| {
         let _ = node.take_output();
         let (count, mut sent) = (packets.len(), 0);
         let begin = Instant::now();
         for (i, bytes) in packets.into_iter().enumerate() {
             let packet = Packet::decode_cfg(bytes, &MAX_PAYLOAD).unwrap();
-            node.receive(&validators[3], packet, start + Duration::from_secs(i as u64 / 50));
+            node.receive(&name(&validators[3]), packet, start + Duration::from_secs(i as u64 / 50));
             for (_, packet) in node.take_output().packets {
                 sent += packet.encode().len();
             }
         }
         let each = begin.elapsed().as_secs_f64() * 1e6 / count as f64;
-        println!("{name:46} {each:9.1} us each, {:9} bytes sent back", sent / count);
+        println!("{label:46} {each:9.1} us each, {:9} bytes sent back", sent / count);
     };
     let submit = |c: &Claim| Packet::Submit(c.encode()).encode();
 
@@ -235,7 +236,7 @@ fn costs() {
     let content = Content::Proposal { round: 0, payload: merge.encode() };
     let proposal = Signed::sign(namespace, &leader, 1, key, content, vec![]);
     let mut holder = node();
-    holder.receive(&validators[1], Packet::Message(proposal.clone()), start);
+    holder.receive(&name(&validators[1]), Packet::Message(proposal.clone()), start);
     assert_eq!(holder.take_output().records.len(), 2);
     time("request: a proposal", &mut holder, vec![request(proposal.id()); 500]);
     assert!(holder.app().verify(&key, &merge.encode()));
@@ -257,7 +258,7 @@ type Traffic = Arc<Mutex<HashMap<(Kind, usize, usize), Vec<(f64, u64)>>>>;
 struct Tap<R> {
     inner: R,
     me: usize,
-    peers: Vec<PublicKey>,
+    peers: Vec<Name>,
     traffic: TrafficLog,
 }
 
@@ -276,11 +277,11 @@ impl std::fmt::Debug for TrafficLog {
     }
 }
 
-impl<R: Receiver<Name = PublicKey>> Receiver for Tap<R> {
+impl<R: Receiver<Name = Name>> Receiver for Tap<R> {
     type Error = R::Error;
-    type Name = PublicKey;
+    type Name = Name;
 
-    async fn recv(&mut self) -> Result<Message<PublicKey>, R::Error> {
+    async fn recv(&mut self) -> Result<Message<Name>, R::Error> {
         let (peer, bytes) = self.inner.recv().await?;
         let from = self.peers.iter().position(|p| *p == peer).unwrap();
         let size = bytes.len() as u64;
@@ -334,7 +335,7 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
     let attack = attack.to_string();
     tokio::Runner::new(config).start(|context| async move {
         let keys: Vec<_> = (0..VALIDATORS as u64).map(PrivateKey::from_seed).collect();
-        let peers: Vec<_> = keys.iter().map(|k| k.public_key()).collect();
+        let peers: Vec<_> = keys.iter().map(|k| name(&k.public_key())).collect();
         let config = simulated::Config {
             max_size: MAX_MESSAGE_SIZE,
             max_peers_per_set: NZUsize!(VALIDATORS),
@@ -351,11 +352,11 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
                     jitter: Duration::from_millis(5),
                     success_rate: probability!(1.0),
                 };
-                oracle.add_link(a.clone(), b.clone(), link).await.unwrap();
+                oracle.add_link(*a, *b, link).await.unwrap();
             }
         }
         let setup = Setup {
-            validators: peers.clone(),
+            validators: keys.iter().map(|k| k.public_key()).collect(),
             graph: Graph::new(0..7, 1..8).unwrap(),
             accounts: [0, 1].map(|_| balances(merges)),
             contracts: Default::default(),
@@ -370,7 +371,7 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
         let restart = attack == "restart" || attack == "return";
         let received = Arc::new(AtomicU64::new(0));
         let start = async |i: usize| {
-            let control = oracle.control(peers[i].clone());
+            let control = oracle.control(peers[i]);
             let mut network = Vec::new();
             for channel in 0..CHANNELS {
                 let (sender, inner) = control.register(channel, quota).await.unwrap();
@@ -391,7 +392,7 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
         let mut validators = Vec::new();
         for i in (0..VALIDATORS).filter(|i| *i != TRAVELER) {
             if i == FLOODER && flooding {
-                let channel = oracle.control(peers[i].clone()).register(0, quota).await.unwrap();
+                let channel = oracle.control(peers[i]).register(0, quota).await.unwrap();
                 let (kind, received) = (attack.clone(), received.clone());
                 context.child("flood").spawn(|context| flood(context, channel, kind, received));
             } else {
@@ -501,8 +502,8 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
 async fn flood(
     context: tokio::Context,
     (mut sender, mut receiver): (
-        simulated::Sender<PublicKey, tokio::Context>,
-        simulated::Receiver<PublicKey>,
+        simulated::Sender<Name, tokio::Context>,
+        simulated::Receiver<Name>,
     ),
     kind: String,
     received: Arc<AtomicU64>,

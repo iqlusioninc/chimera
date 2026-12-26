@@ -1,6 +1,6 @@
 //! Whole engines on a simulated network, with real signatures and a real write-ahead log.
 use bytes::Bytes;
-use chimera_lane::keys::{PrivateKey, PublicKey};
+use chimera_lane::keys::{Name, PrivateKey, name};
 use chimera_lane::*;
 use commonware_codec::{Decode as _, Encode as _};
 use commonware_cryptography::{Hasher as _, Sha256, Signer as _, sha256::Digest};
@@ -84,7 +84,7 @@ struct Cluster {
     context: Context,
     keys: Vec<PrivateKey>,
     graph: Graph,
-    oracle: Oracle<PublicKey, Context>,
+    oracle: Oracle<Name, Context>,
     nodes: Vec<Option<Validator>>,
     starts: u64,
     retention: u64,
@@ -101,7 +101,7 @@ fn link(success: u64) -> Link {
 impl Cluster {
     async fn new(context: &Context, success: u64) -> Self {
         let keys: Vec<_> = (0..8).map(PrivateKey::from_seed).collect();
-        let peers: Vec<_> = keys.iter().map(|k| k.public_key()).collect();
+        let peers: Vec<_> = keys.iter().map(|k| name(&k.public_key())).collect();
         let config = simulated::Config {
             max_size: 1 << 20,
             max_peers_per_set: NZUsize!(8),
@@ -113,7 +113,7 @@ impl Cluster {
         network.start();
         for a in &peers {
             for b in peers.iter().filter(|b| *b != a) {
-                oracle.add_link(a.clone(), b.clone(), link(success)).await.unwrap();
+                oracle.add_link(*a, *b, link(success)).await.unwrap();
             }
         }
         Self {
@@ -143,9 +143,9 @@ impl Cluster {
     async fn network(
         &self,
         i: usize,
-    ) -> (simulated::Sender<PublicKey, Context>, simulated::Receiver<PublicKey>) {
+    ) -> (simulated::Sender<Name, Context>, simulated::Receiver<Name>) {
         let quota = Quota::per_second(NZU32!(100_000));
-        self.oracle.control(self.keys[i].public_key()).register(0, quota).await.unwrap()
+        self.oracle.control(name(&self.keys[i].public_key())).register(0, quota).await.unwrap()
     }
 
     async fn start(&mut self, i: usize) {
@@ -441,7 +441,7 @@ fn an_equivocating_leader_cannot_split_the_chains() {
             let sign =
                 |content, refs| Signed::sign(NAMESPACE, &config.signer, 1, key, content, refs);
             for (half, peers) in [[0, 2, 3, 4], [5, 6, 7, 4]].iter().enumerate() {
-                let peers: Vec<_> = peers.iter().map(|&i| config.validators[i].clone()).collect();
+                let peers: Vec<_> = peers.iter().map(|&i| name(&config.validators[i])).collect();
                 let payload = (half as u64).encode();
                 let proposal = sign(Content::Proposal { round: 0, payload }, vec![]);
                 let vote = sign(Content::Vote, vec![proposal.id()]);
@@ -533,7 +533,7 @@ fn flooded(seed: u64, victims: &[usize], messages: impl Fn(&Config) -> Vec<Signe
         for i in victims {
             for message in &flood {
                 let bytes = Packet::Message(message.clone()).encode();
-                sender.send(Recipients::One(config.validators[*i].clone()), bytes, true);
+                sender.send(Recipients::One(name(&config.validators[*i])), bytes, true);
             }
         }
         // Validator 1 also answers requests, so that nobody waits for what it withholds.
@@ -544,7 +544,7 @@ fn flooded(seed: u64, victims: &[usize], messages: impl Fn(&Config) -> Vec<Signe
                 };
                 for message in flood.iter().filter(|m| ids.contains(&m.id())) {
                     let bytes = Packet::Message(message.clone()).encode();
-                    sender.send(Recipients::One(peer.clone()), bytes, true);
+                    sender.send(Recipients::One(peer), bytes, true);
                 }
             }
         });
@@ -625,10 +625,10 @@ fn conflicting_messages_do_not_stall_a_chain() {
                 let proposal = sign(1, Content::Proposal { round: 0, payload }, vec![]);
                 let first = sign(1, Content::Vote, vec![proposal.id()]);
                 let second = sign(6, Content::Vote, vec![proposal.id()]);
-                let to = config.validators[honest[i % 5]].clone();
+                let to = name(&config.validators[honest[i % 5]]);
                 for message in [proposal, first, second] {
                     let bytes = Packet::Message(message).encode();
-                    sender.send(Recipients::One(to.clone()), bytes, true);
+                    sender.send(Recipients::One(to), bytes, true);
                 }
             }
             for victim in honest {
@@ -741,7 +741,7 @@ async fn misbehave(context: &Context, cluster: &Cluster, faulty: Faulty) {
                         let vote = sign(vec![m.id()]);
                         votes.insert(m.id(), BTreeMap::from([(1, vote.id())]));
                         for i in OTHERS {
-                            send(config.validators[i].clone(), Packet::Message(vote.clone()));
+                            send(name(&config.validators[i]), Packet::Message(vote.clone()));
                         }
                     }
                     let [proposal] = m.refs[..] else { continue };
@@ -752,7 +752,7 @@ async fn misbehave(context: &Context, cluster: &Cluster, faulty: Faulty) {
                         for i in OTHERS {
                             let refs = votes.iter().filter(|(j, _)| **j != i && **j != 5);
                             let vote = sign(refs.map(|(_, id)| *id).collect());
-                            send(config.validators[i].clone(), Packet::Message(vote));
+                            send(name(&config.validators[i]), Packet::Message(vote));
                         }
                     }
                 }

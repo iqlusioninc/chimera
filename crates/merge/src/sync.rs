@@ -8,7 +8,7 @@ use crate::{
     tx::{Asset, Header, MAX_ITEMS, MAX_VALIDATORS, Scheme, record},
 };
 use bytes::{Buf as _, BufMut, Bytes, BytesMut};
-use chimera_lane::keys::PublicKey;
+use chimera_lane::keys::Name;
 use commonware_codec::{
     Buf, DecodeExt as _, Encode as _, EncodeSize, Error, RangeCfg, Read, Write,
 };
@@ -140,13 +140,13 @@ pub(crate) enum Ask {
     /// Ask everyone for the newest state after this height.
     Offers(u64),
     /// Ask one peer for a chunk of the state with this commitment.
-    Chunk(PublicKey, Digest, u64),
+    Chunk(Name, Digest, u64),
 }
 
 struct Download {
     manifest: Manifest,
     /// Who has it.
-    peers: Vec<PublicKey>,
+    peers: Vec<Name>,
     turn: usize,
     chunks: Vec<Option<Bytes>>,
     missing: usize,
@@ -161,7 +161,7 @@ pub(crate) struct Sync {
     chain: Asset,
     /// Whether a state is needed.
     active: bool,
-    offers: Vec<(Manifest, Vec<PublicKey>)>,
+    offers: Vec<(Manifest, Vec<Name>)>,
     /// When to look at the offers, or to ask for some.
     choose: SystemTime,
     download: Option<Download>,
@@ -211,14 +211,14 @@ impl Sync {
     /// Notes that a peer has a state. `genuine` checks a certificate, which takes a while.
     pub fn offer(
         &mut self,
-        from: &PublicKey,
+        from: &Name,
         manifest: Manifest,
         genuine: impl FnOnce(&Finalization<Scheme, Digest>) -> bool,
     ) {
         let same = |other: &Manifest| other.block().state == manifest.block().state;
         if let Some(download) = &mut self.download {
             if same(&download.manifest) && !download.peers.contains(from) {
-                download.peers.push(from.clone());
+                download.peers.push(*from);
             }
             return;
         }
@@ -226,9 +226,9 @@ impl Sync {
             return; // One each.
         }
         if let Some((_, peers)) = self.offers.iter_mut().find(|(m, _)| same(m)) {
-            peers.push(from.clone());
+            peers.push(*from);
         } else if manifest.links(self.chain) && genuine(&manifest.finalization) {
-            self.offers.push((manifest, vec![from.clone()]));
+            self.offers.push((manifest, vec![*from]));
         }
     }
 
@@ -276,7 +276,7 @@ impl Download {
         for index in late.into_iter().chain(new.collect::<Vec<_>>()) {
             self.turn = (self.turn + 1) % self.peers.len();
             self.asked.insert(index, now);
-            asks.push(Ask::Chunk(self.peers[self.turn].clone(), state, index as u64));
+            asks.push(Ask::Chunk(self.peers[self.turn], state, index as u64));
         }
     }
 }
@@ -284,23 +284,25 @@ impl Download {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tx::UserId;
+    use crate::tx::User as _;
     use crate::{
         merger::tests::{certify, schemes},
         tx::Block,
     };
     use chimera_lane::keys::PrivateKey;
+    use chimera_lane::keys::name;
     use commonware_cryptography::Signer as _;
 
     const START: SystemTime = SystemTime::UNIX_EPOCH;
 
-    fn peer(i: u64) -> PublicKey {
-        PrivateKey::from_seed(i).public_key()
+    fn peer(i: u64) -> Name {
+        name(&PrivateKey::from_seed(i).public_key())
     }
 
     /// The state after the block at `height`, with `accounts` accounts.
     fn snapshot(height: u64, accounts: u64) -> (State, Snapshot) {
-        let mut state = State::new((0..accounts).map(|i| (UserId::new(&peer(i)), i)).collect());
+        let mut state =
+            State::new((0..accounts).map(|i| (PrivateKey::from_seed(i).id(), i)).collect());
         state.height = height;
         let parent = Sha256::hash(&[b"parent"]);
         let block = Block {

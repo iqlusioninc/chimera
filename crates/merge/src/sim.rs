@@ -6,7 +6,7 @@ use crate::{
     tx::{Request, Transfer, UserId},
     validator::{CHANNELS, MAX_MESSAGE_SIZE, Setup, Validator},
 };
-use chimera_lane::keys::{PrivateKey, PublicKey};
+use chimera_lane::keys::{Name, PrivateKey, name};
 use chimera_lane::{Chain, Graph};
 use commonware_cryptography::Signer as _;
 use commonware_p2p::{
@@ -30,15 +30,15 @@ use std::{
 /// Number of validators. Chain A is 0..7 and chain B is 1..8, so six are shared.
 pub const VALIDATORS: usize = 8;
 
-type Sender = simulated::Sender<PublicKey, Context>;
-type Receiver = simulated::Receiver<PublicKey>;
+type Sender = simulated::Sender<Name, Context>;
+type Receiver = simulated::Receiver<Name>;
 
 /// Two chains, their lane, and the network.
 pub struct World {
     context: Context,
     keys: Vec<PrivateKey>,
     setup: Setup,
-    oracle: Oracle<PublicKey, Context>,
+    oracle: Oracle<Name, Context>,
     validators: Vec<Option<Validator>>,
     peer_sets: Arc<AtomicU64>,
     starts: u64,
@@ -57,7 +57,8 @@ impl World {
         contracts: [Contracts; 2],
     ) -> Self {
         let keys: Vec<_> = (0..VALIDATORS as u64).map(PrivateKey::from_seed).collect();
-        let peers: Vec<_> = keys.iter().map(|k| k.public_key()).collect();
+        let validators = keys.iter().map(|k| k.public_key()).collect();
+        let peers: Vec<_> = keys.iter().map(|k| name(&k.public_key())).collect();
         let config = simulated::Config {
             max_size: MAX_MESSAGE_SIZE,
             max_peers_per_set: NZUsize!(VALIDATORS),
@@ -74,14 +75,14 @@ impl World {
                     jitter: Duration::from_millis(10),
                     success_rate: probability!(1.0),
                 };
-                oracle.add_link(a.clone(), b.clone(), link).await.expect("fresh link");
+                oracle.add_link(*a, *b, link).await.expect("fresh link");
             }
         }
         Self {
             context: context.child("world"),
             keys,
             setup: Setup {
-                validators: peers,
+                validators,
                 graph: Graph::new(0..7, 1..8).expect("valid overlap"),
                 accounts,
                 contracts,
@@ -105,7 +106,7 @@ impl World {
     async fn channel(&self, i: usize, channel: u64) -> (Sender, Receiver) {
         // Simplex reserves a queue for this many messages from every peer, so keep it small.
         let quota = Quota::per_second(NZU32!(1_000));
-        let control = self.oracle.control(self.keys[i].public_key());
+        let control = self.oracle.control(name(&self.keys[i].public_key()));
         control.register(channel, quota).await.expect("network is running")
     }
 
@@ -138,7 +139,7 @@ impl World {
             self.keys[i].clone(),
             &format!("validator-{i}"),
             network,
-            self.oracle.control(self.keys[i].public_key()),
+            self.oracle.control(name(&self.keys[i].public_key())),
             self.connector(i),
             CacheRef::new(NZU16!(4096), NZUsize!(256)),
         ));
@@ -179,9 +180,13 @@ impl World {
 
     /// Lets validator `i` widen its peer set to both chains, and narrow it to its own.
     fn connector(&self, i: usize) -> Box<dyn Fn(bool) + Send> {
-        let manager = self.oracle.control(self.keys[i].public_key()).manager();
-        let set = |peers: Vec<usize>| -> Set<PublicKey> {
-            peers.iter().map(|&j| self.keys[j].public_key()).try_collect().expect("distinct keys")
+        let manager = self.oracle.control(name(&self.keys[i].public_key())).manager();
+        let set = |peers: Vec<usize>| -> Set<Name> {
+            peers
+                .iter()
+                .map(|&j| name(&self.keys[j].public_key()))
+                .try_collect()
+                .expect("distinct keys")
         };
         let narrow = set((0..VALIDATORS).filter(|&j| self.setup.neighbors(i, j)).collect());
         let wide = set((0..VALIDATORS).collect());

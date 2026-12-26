@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use bytes::{BufMut, Bytes};
-use chimera_lane::keys::PublicKey;
+use chimera_lane::keys::Name;
 use chimera_lane::{Chain, Key, Mailbox as Lane};
 use commonware_actor::{
     Feedback,
@@ -294,7 +294,7 @@ impl Base {
 }
 
 impl Automaton for Base {
-    type Context = Context<Digest, PublicKey>;
+    type Context = Context<Digest, Name>;
     type Digest = Digest;
 
     async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Digest> {
@@ -314,8 +314,8 @@ impl CertifiableAutomaton for Base {}
 
 impl Relay for Base {
     type Digest = Digest;
-    type Name = PublicKey;
-    type Plan = Plan<PublicKey>;
+    type Name = Name;
+    type Plan = Plan<Name>;
 
     fn broadcast(&mut self, digest: Digest, _: Self::Plan) -> Feedback {
         self.sender.enqueue(Message::Broadcast(digest))
@@ -791,12 +791,12 @@ impl Ledger {
     fn add_transfer(&mut self, transfer: Transfer) -> bool {
         let id = Sha256::hash(&[transfer.encode().as_ref()]);
         let key = (transfer.from, transfer.nonce, id);
-        let old = self.states.get(&self.executed).is_some_and(|s| transfer.nonce < s.nonce(&key.0));
-        let new = !old
+        let Some(state) = self.states.get(&self.executed) else { return false };
+        let new = transfer.nonce >= state.nonce(&key.0)
             && transfer.asset == self.asset
             && !self.transfers.contains_key(&key)
             && self.transfers.len() < MAX_POOL
-            && transfer.verify();
+            && transfer.verify_with(state.keys());
         if new {
             self.transfers.insert(key, transfer);
         }
@@ -805,13 +805,12 @@ impl Ledger {
 
     fn add_request(&mut self, request: Request) -> bool {
         let id = request.id();
-        let state = self.states.get(&self.executed);
-        if self.requests.contains_key(&id)
-            || !state.is_some_and(|state| pending(state, self.asset, &request))
-            || !request
-                .local()
-                .map_or_else(|| request.verify(), |chain| request.verify_local(chain))
-        {
+        let Some(state) = self.states.get(&self.executed) else { return false };
+        let signed = || match request.local() {
+            Some(chain) => request.verify_local(chain, state.keys()),
+            None => request.verify_with(state.keys()),
+        };
+        if self.requests.contains_key(&id) || !pending(state, self.asset, &request) || !signed() {
             return false;
         }
         if self.requests.len() >= MAX_POOL {
@@ -861,7 +860,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
     /// Replays the log and starts serving consensus.
     pub fn start(
         self,
-        network: (impl Sender<Name = PublicKey>, impl Receiver<Name = PublicKey>),
+        network: (impl Sender<Name = Name>, impl Receiver<Name = Name>),
     ) -> Handle<()> {
         let Self { context, config, merger, lane, mailbox, finalized, synced } = self;
         context.spawn(move |context| async move {
@@ -876,10 +875,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
     async fn run(
         mut self,
         context: E,
-        (mut sender, mut receiver): (
-            impl Sender<Name = PublicKey>,
-            impl Receiver<Name = PublicKey>,
-        ),
+        (mut sender, mut receiver): (impl Sender<Name = Name>, impl Receiver<Name = Name>),
     ) -> Result<(), JournalError> {
         const BUFFER: NonZeroUsize = NonZeroUsize::new(1 << 16).unwrap();
         let mut journal = variable::Journal::<_, Record>::init(

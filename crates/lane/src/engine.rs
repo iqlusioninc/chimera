@@ -1,4 +1,4 @@
-use crate::keys::PublicKey;
+use crate::keys::Name;
 use crate::{
     node::{Application, Config, Node, Target},
     wire::{Key, Packet, Record},
@@ -95,7 +95,7 @@ where
     /// Replays the log and starts participating.
     pub fn start(
         self,
-        network: (impl Sender<Name = PublicKey>, impl Receiver<Name = PublicKey>),
+        network: (impl Sender<Name = Name>, impl Receiver<Name = Name>),
     ) -> Handle<()> {
         let Self { context, config, app, mailbox } = self;
         context.spawn(move |context| async move {
@@ -113,7 +113,7 @@ async fn run<E, A>(
     config: EngineConfig,
     app: A,
     mut mailbox: mailbox::Receiver<Command>,
-    (mut sender, mut receiver): (impl Sender<Name = PublicKey>, impl Receiver<Name = PublicKey>),
+    (mut sender, mut receiver): (impl Sender<Name = Name>, impl Receiver<Name = Name>),
 ) -> Result<(), JournalError>
 where
     E: Clock + Spawner + Metrics + Storage,
@@ -157,14 +157,14 @@ where
             for position in positions {
                 if let Record::Message(signed) = journal.read(position).await? {
                     let packet = Packet::Message(signed).encode();
-                    let _ = sender.send(Recipients::One(peer.clone()), packet, true);
+                    let _ = sender.send(Recipients::One(peer), packet, true);
                 }
             }
         }
         for (target, packet) in output.packets {
             let recipients = match target {
                 Target::All => Recipients::All,
-                Target::One(peer) => Recipients::One(*peer),
+                Target::One(peer) => Recipients::One(peer),
             };
             // Lost packets are recovered by the summaries sent every round.
             let _ = sender.send(recipients, packet.encode(), true);

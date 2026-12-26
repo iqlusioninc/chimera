@@ -13,7 +13,7 @@ use std::{
 };
 
 /// Largest merged block or claim.
-pub const MAX_PAYLOAD: usize = 256 * 1024;
+pub const MAX_PAYLOAD: usize = 2 * 1024 * 1024;
 
 /// The effect of a merged block.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,25 +319,22 @@ pub(crate) mod tests {
         tx::{Block, Fee, Op, Request, User as _},
     };
     use chimera_lane::keys::PrivateKey;
+    use chimera_lane::keys::name;
     use commonware_consensus::{
         simplex::types::{Finalize, Proposal},
         types::{Epoch, Round, View as ConsensusView},
     };
     use commonware_cryptography::{Hasher as _, Sha256, Signer as _};
-    use commonware_utils::{
-        TryCollect as _, non_empty,
-        ordered::{BiMap, Set},
-    };
+    use commonware_utils::{TryCollect as _, non_empty, ordered::BiMap};
 
     /// Four validators per chain, so a quorum is three.
     pub(crate) fn schemes(chain: Asset) -> Vec<Scheme> {
         let base = 10 * chain as u64;
         let keys: Vec<_> = (base..base + 4).map(PrivateKey::from_seed).collect();
-        let set: Set<_> = keys.iter().map(|k| k.public_key()).try_collect().unwrap();
+        let set: BiMap<_, _> =
+            keys.iter().map(|k| k.public_key()).map(|k| (name(&k), k)).try_collect().unwrap();
         let namespace = [b'c', chain as u8];
-        keys.into_iter()
-            .map(|k| Scheme::signer(&namespace, BiMap::from(set.clone()), k).unwrap())
-            .collect()
+        keys.into_iter().map(|k| Scheme::signer(&namespace, set.clone(), k).unwrap()).collect()
     }
 
     pub(crate) fn certify(block: &Block, signers: &[Scheme]) -> Finalization<Scheme, Digest> {

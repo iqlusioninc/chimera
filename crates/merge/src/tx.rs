@@ -2,17 +2,20 @@
 use crate::market::{self, Slot};
 use bytes::{BufMut, Bytes};
 use chimera_lane::Chain;
-use chimera_lane::keys::{PrivateKey, PublicKey, Signature, Variant};
-use commonware_codec::{Buf, Encode, EncodeSize, Error, RangeCfg, Read, ReadExt, Write};
+use chimera_lane::keys::{Name, PrivateKey, PublicKey, Signature, Variant};
+use commonware_codec::{
+    Buf, Encode, EncodeSize, Error, FixedSize as _, RangeCfg, Read, ReadExt, Write,
+};
 use commonware_consensus::simplex::{scheme::ml_dsa, types::Finalization};
 use commonware_cryptography::{Hasher as _, Sha256, Signer as _, Verifier as _, sha256::Digest};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 
 /// Certificate scheme of the base chains.
-pub type Scheme = ml_dsa::Scheme<PublicKey, Variant>;
+pub type Scheme = ml_dsa::Scheme<Name, Variant>;
 
 /// Most validators in one base chain.
 pub const MAX_VALIDATORS: usize = 128;
@@ -151,21 +154,98 @@ impl User for PrivateKey {
 record!(
     /// A user's signature, with the key that their id stands for.
     Witness {
-        /// The key.
-        key: PublicKey = (),
+        /// The key. Can be left out where the chain has seen it, see [`Keys`].
+        key: Option<PublicKey> = (),
         /// The signature.
         signature: Signature = (),
     }
 );
 
 impl Witness {
-    fn sign(key: &PrivateKey, terms: &[u8]) -> Self {
-        Self { key: key.public_key(), signature: key.sign(NAMESPACE, terms) }
+    /// Signs the terms, and whether the key is left out. Otherwise others could remove the key from a
+    /// program on its way to a chain that has not seen it.
+    fn sign(key: &PrivateKey, terms: &[u8], known: bool) -> Self {
+        let public = (!known).then(|| key.public_key());
+        Self { key: public, signature: key.sign(NAMESPACE, &Self::message(terms, known)) }
     }
 
-    /// Whether this user signed the terms.
-    fn verify(&self, user: &UserId, terms: &[u8]) -> bool {
-        UserId::new(&self.key) == *user && self.key.verify(NAMESPACE, terms, &self.signature)
+    fn message(terms: &[u8], known: bool) -> Vec<u8> {
+        [terms, &[u8::from(known)]].concat()
+    }
+
+    /// Whether this user signed the terms. `known` is their key, if it was seen before.
+    fn verify(&self, user: &UserId, terms: &[u8], known: Option<&PublicKey>) -> bool {
+        let key = match &self.key {
+            Some(key) if UserId::new(key) == *user => key,
+            Some(_) => return false,
+            None => match known {
+                Some(key) => key,
+                None => return false,
+            },
+        };
+        key.verify(NAMESPACE, &Self::message(terms, self.key.is_none()), &self.signature)
+    }
+}
+
+/// The public keys of users that a chain has seen. A key is 1952 bytes long, so users only send it
+/// with their first transaction on each chain.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keys(BTreeMap<UserId, Arc<PublicKey>>);
+
+impl Keys {
+    /// The user's key.
+    pub fn get(&self, user: &UserId) -> Option<&PublicKey> {
+        self.0.get(user).map(Arc::as_ref)
+    }
+
+    /// Whether the user can leave out their key.
+    pub fn contains(&self, user: &UserId) -> bool {
+        self.0.contains_key(user)
+    }
+
+    /// Remembers the key in a valid witness.
+    fn learn(&mut self, user: UserId, witness: &Witness) {
+        if let Some(key) = &witness.key {
+            self.0.entry(user).or_insert_with(|| Arc::new(key.clone()));
+        }
+    }
+
+    /// Remembers the keys in a payment that this chain accepted.
+    pub(crate) fn learn_payer(&mut self, transfer: &Transfer) {
+        self.learn(transfer.from, &transfer.witness);
+    }
+
+    /// Remembers the keys in a program that this chain accepted.
+    pub(crate) fn learn_owners(&mut self, request: &Request) {
+        for (user, witness) in request.owners().into_iter().zip(&request.signatures) {
+            self.learn(user, witness);
+        }
+    }
+}
+
+// The ids follow from the keys.
+impl Write for Keys {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.0.len().write(buf);
+        self.0.values().for_each(|key| key.write(buf));
+    }
+}
+
+impl EncodeSize for Keys {
+    fn encode_size(&self) -> usize {
+        self.0.len().encode_size() + self.0.len() * PublicKey::SIZE
+    }
+}
+
+impl Read for Keys {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        let keys = Vec::<PublicKey>::read_cfg(buf, &(RangeCfg::from(..), ()))?;
+        let keys: Vec<_> = keys.into_iter().map(|key| (UserId::new(&key), Arc::new(key))).collect();
+        if !keys.is_sorted_by(|(a, _), (b, _)| a < b) {
+            return Err(Error::Invalid("Keys", "not in order"));
+        }
+        Ok(Self(keys.into_iter().collect()))
     }
 }
 
@@ -574,14 +654,32 @@ fn terms(kind: &[u8], fields: &impl Encode) -> Vec<u8> {
 impl Transfer {
     /// Signs a payment.
     pub fn sign(key: &PrivateKey, asset: Asset, to: &UserId, amount: u64, nonce: u64) -> Self {
-        let terms = terms(b"transfer", &(asset, *to, amount, nonce));
-        Self { asset, from: key.id(), to: *to, amount, nonce, witness: Witness::sign(key, &terms) }
+        Self::sign_known(key, asset, to, amount, nonce, false)
     }
 
-    /// Checks the signature.
+    /// Like [`Self::sign`], but leaves out the key if the chain has seen it.
+    pub fn sign_known(
+        key: &PrivateKey,
+        asset: Asset,
+        to: &UserId,
+        amount: u64,
+        nonce: u64,
+        known: bool,
+    ) -> Self {
+        let terms = terms(b"transfer", &(asset, *to, amount, nonce));
+        let witness = Witness::sign(key, &terms, known);
+        Self { asset, from: key.id(), to: *to, amount, nonce, witness }
+    }
+
+    /// Checks the signature of a payment that includes the key.
     pub fn verify(&self) -> bool {
+        self.verify_with(&Keys::default())
+    }
+
+    /// Checks the signature on a chain that has seen these keys.
+    pub fn verify_with(&self, keys: &Keys) -> bool {
         let terms = terms(b"transfer", &(self.asset, self.to, self.amount, self.nonce));
-        self.witness.verify(&self.from, &terms)
+        self.witness.verify(&self.from, &terms, keys.get(&self.from))
     }
 }
 
@@ -601,11 +699,28 @@ impl Request {
     ///
     /// If a key is missing.
     pub fn sign_paid(ops: Vec<Op>, nonce: u64, fee: Option<Fee>, keys: &[&PrivateKey]) -> Self {
+        Self::sign_known(ops, nonce, fee, keys, |_| false)
+    }
+
+    /// Like [`Self::sign_paid`], but leaves out the keys of those who are `known`. Every chain that
+    /// the program touches has to have seen those keys. If only one has, it charges for the program,
+    /// and the other one never joins.
+    ///
+    /// # Panics
+    ///
+    /// If a key is missing.
+    pub fn sign_known(
+        ops: Vec<Op>,
+        nonce: u64,
+        fee: Option<Fee>,
+        keys: &[&PrivateKey],
+        known: impl Fn(&UserId) -> bool,
+    ) -> Self {
         let mut request = Self { ops, nonce, fee, signatures: Vec::new() };
         let terms = request.terms();
         for owner in request.owners() {
             let key = keys.iter().find(|k| k.id() == owner).expect("a key per user");
-            request.signatures.push(Witness::sign(key, &terms));
+            request.signatures.push(Witness::sign(key, &terms, known(&owner)));
         }
         request
     }
@@ -663,10 +778,20 @@ impl Request {
         owners
     }
 
-    fn signed(&self) -> bool {
+    /// Whether the witnesses are those of the owners, and `valid` accepts each of them.
+    fn signed(&self, valid: impl Fn(&Witness, &UserId, &[u8]) -> bool) -> bool {
         let (owners, terms) = (self.owners(), self.terms());
         owners.len() == self.signatures.len()
-            && owners.iter().zip(&self.signatures).all(|(o, s)| s.verify(o, &terms))
+            && owners.iter().zip(&self.signatures).all(|(o, s)| valid(s, o, &terms))
+    }
+
+    fn signed_with(&self, keys: &Keys) -> bool {
+        self.signed(|witness, user, terms| witness.verify(user, terms, keys.get(user)))
+    }
+
+    /// Whether the program is one for a merged block, whoever signed it.
+    pub fn merges(&self) -> bool {
+        self.local().is_none() && self.officials().next().is_none()
     }
 
     /// The oracles and treasurers that the program names. Only their own chain knows if they are.
@@ -685,14 +810,31 @@ impl Request {
         footprint.iter().all(|(other, _)| other == chain).then_some(*chain)
     }
 
-    /// Whether the program touches both chains and everyone who has to agree signed it.
+    /// Whether the program touches both chains and everyone who has to agree signed it, with all keys
+    /// included.
     pub fn verify(&self) -> bool {
-        self.local().is_none() && self.officials().next().is_none() && self.signed()
+        self.verify_with(&Keys::default())
     }
 
-    /// Whether the program only touches this chain and everyone who has to agree signed it.
-    pub fn verify_local(&self, chain: Asset) -> bool {
-        self.local() == Some(chain) && self.signed()
+    /// Like [`Self::verify`], on a chain that has seen these keys.
+    pub fn verify_with(&self, keys: &Keys) -> bool {
+        self.merges() && self.signed_with(keys)
+    }
+
+    /// Whether the program only touches this chain, which has seen these keys, and everyone who has
+    /// to agree signed it.
+    pub fn verify_local(&self, chain: Asset, keys: &Keys) -> bool {
+        self.local() == Some(chain) && self.signed_with(keys)
+    }
+
+    /// All that can be checked without knowing which keys a chain has seen: signatures that come
+    /// without a key are accepted. A chain that joins the program checks them itself, and no program
+    /// runs unless both chains joined it.
+    fn verify_included(&self) -> bool {
+        self.merges()
+            && self.signed(|witness, user, terms| {
+                witness.key.is_none() || witness.verify(user, terms, None)
+            })
     }
 
     /// Runs the program. Returns the new values, or `None` if any step fails.
@@ -710,7 +852,7 @@ impl Join {
         !self.programs.is_empty()
             && self.programs.is_sorted_by(|a, b| a.request.rank() < b.request.rank())
             && slots.iter().eq(self.locked.iter().map(|(slot, _)| slot))
-            && self.programs.iter().all(|p| p.request.verify())
+            && self.programs.iter().all(|p| p.request.verify_included())
     }
 }
 
