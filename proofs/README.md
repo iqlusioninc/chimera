@@ -86,10 +86,9 @@ Take a chain within its fault limit. Its partner can be faulty as a whole.
 
 - **Validators.** The honest ones are a quorum, act without delay, and do not crash any more.
 - **Network.** There is a bound on the time an honest message takes to arrive **with its whole
-  history**. Validators need not know it. The Rust code fetches unknown history one step per round
-  trip, so a faulty validator that builds a long hidden history can break this for a while. A flood
-  that leaves over 4096 messages unreferenced breaks it too, because votes then get too large to
-  send.
+  history**. Validators need not know it. The Rust code refuses some messages of faulty validators
+  to keep histories small (see Flooding in the top-level README). That it never refuses an honest
+  message, nor anything in its history, is tested but not proven.
 - **Work.** Honest leaders have something to propose.
 - **Rounds** get arbitrarily long. The Rust code stops at one year.
 - The rest describes what `Node` does: when rounds start and end, and when leaders propose. This was

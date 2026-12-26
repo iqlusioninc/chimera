@@ -9,6 +9,7 @@
 //! network and a write-ahead log, and makes votes durable before sending them.
 
 mod engine;
+mod fetch;
 mod node;
 mod wire;
 

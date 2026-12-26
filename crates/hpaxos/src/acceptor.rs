@@ -76,8 +76,9 @@ impl<D: Copy + Ord + Hash + fmt::Debug> Acceptor<D> {
         Ok(())
     }
 
-    /// Votes once on a new ballot, then only when a vote would prove more than the last one.
-    /// This bounds honest traffic and can only withhold messages, so it cannot harm agreement.
+    /// Votes for at most one ballot per round, then again only when a vote would prove more than the
+    /// last one. This bounds honest traffic, however many ballots a faulty leader proposes, and can
+    /// only withhold messages, so it cannot harm agreement.
     ///
     /// The first vote references only the proposal and this validator's last vote. Referencing
     /// everything would let a faulty validator spoil the vote, by revealing an old quorum that the
@@ -90,8 +91,11 @@ impl<D: Copy + Ord + Hash + fmt::Debug> Acceptor<D> {
             return None;
         }
         if let Some((_, voted, depth)) = self.last
-            && voted == ballot
+            && voted.round == ballot.round
         {
+            if voted != ballot {
+                return None;
+            }
             let refs = self.proposal_refs();
             let info = self.dag.evaluate(self.me, Body::Vote, &refs).ok()?;
             return (0..2).any(|c| info.depth[c] > depth[c]).then_some(Draft { refs });
