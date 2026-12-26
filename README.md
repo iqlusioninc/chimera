@@ -276,14 +276,18 @@ real time. Their network is simulated, with 20 ms delays, and they share one 32-
 | Per peer and second | Limit | Most that correct validators needed |
 | --- | --- | --- |
 | Submissions | 1000 | 22, with a validator returning |
-| Summaries | 1000 | 65, with a validator returning |
-| Answers | 4 MiB | 1.2 MB, with 128 programs at once and a validator returning |
+| Summaries | 1000 | 61, with a validator returning |
+| Answers | 4 MiB | 5.4 MB, with 128 programs at once, a validator returning and one silent |
 
-One faulty validator that floods at 10,000 packets a second did not slow merges down measurably, compared
-with one that is silent. It made each other validator send it about 4.2 MB/s.
+So a validator that catches up under heavy load can reach the limit on answers, and then waits a moment
+for the rest. With twice the limit it did not catch up faster, but floods cost twice as much.
 
-Without faults, the network settled 33 programs per second in 2.3 merged blocks when 16 were always
-waiting, and 136 in 1.2 merged blocks when 128 were. The median wait was 0.5 s and 0.9 s.
+One faulty validator that floods at 10,000 packets a second did not slow merges down much: the network
+settled 21 to 26 programs per second, compared with 24 when that validator was silent. It made each
+other validator send it up to 4.7 MB/s.
+
+Without faults, the network settled 29 programs per second in 2.6 merged blocks when 16 were always
+waiting, and 199 in 1.8 merged blocks when 128 were. The median wait was 0.5 s and 0.6 s.
 
 ## Catching up
 
@@ -310,10 +314,10 @@ In the load test above, a validator was offline for 10 seconds, too short for a 
 
 | Programs at once | Others | Blocks missed | Caught up after |
 | ---: | --- | ---: | ---: |
-| 16 | all correct | 44 | 0.7 s |
-| 128 | all correct | 24 | 1.9 s |
-| 16 | one silent | 30 | 0.6 s |
-| 128 | one silent | 23 | 2.2 s |
+| 16 | all correct | 48 | 1.1 s |
+| 128 | all correct | 24 | 3.5 s |
+| 16 | one silent | 28 | 0.5 s |
+| 128 | one silent | 26 | 2.9 s |
 
 ## Old blocks
 
