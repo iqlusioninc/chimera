@@ -2,7 +2,7 @@
 
 Machine-checked proofs, in Lean 4, that the voting rules in `crates/hpaxos` are safe and that merges
 in `crates/merge` are atomic. They also show that crashes and restarts never make a validator
-contradict itself.
+contradict itself, and that a chain keeps deciding once the network is stable.
 
 ## Check them
 
@@ -69,6 +69,32 @@ These assume:
 The steps of `Node` and `Engine` may come in any order in the model, so it allows more than the Rust
 code does.
 
+## Progress (`Progress`)
+
+Take a chain within its fault limit. Its partner can be faulty as a whole.
+
+| Theorem | Statement |
+| --- | --- |
+| `Stable.decides` | Once the network is stable, some honest validator of the chain decides the current block. |
+| `Stable.everyone_decides` | If validators that are behind catch up, every honest validator of the chain does. |
+| `Stable.good_round` | Honest validators spend some round with an honest leader together, for as long as needed. |
+| `leaders_rotate` | Every validator leads rounds that serve either chain, again and again. |
+| `Examples.stable` | All assumptions hold in a concrete run with a dead validator. |
+| `Examples.revealing_spoils_votes` | If first votes referenced everything, a faulty validator could spoil them. |
+
+`Stable` lists the assumptions, from some moment on:
+
+- **Validators.** The honest ones are a quorum, act without delay, and do not crash any more.
+- **Network.** There is a bound on the time an honest message takes to arrive **with its whole
+  history**. Validators need not know it. The Rust code fetches unknown history one step per round
+  trip, so a faulty validator that builds a long hidden history can break this for a while. A flood
+  that leaves over 4096 messages unreferenced breaks it too, because votes then get too large to
+  send.
+- **Work.** Honest leaders have something to propose.
+- **Rounds** get arbitrarily long. The Rust code stops at one year.
+- The rest describes what `Node` does: when rounds start and end, and when leaders propose. This was
+  transcribed by hand.
+
 ## Merges (`Merge`)
 
 | Theorem | Statement |
@@ -108,9 +134,10 @@ voting. That step, and the base chain's own consensus (Simplex), are assumed her
 | `pastOf`, `caughtIn` | the history union in `Dag::evaluate`, `Dag::caught` |
 | `binding`, `isFresh`, `depthIn` | `Dag::binding`, `Dag::is_fresh`, `Dag::depth` |
 | `evaluate`, `Node.insert`, `decideFor` | `Dag::evaluate`, `Dag::insert`, `Dag::decide` |
-| `Acceptor.add`, `Acceptor.poll` | `Acceptor::add`, `Acceptor::poll` |
+| `Acceptor.add`, `Acceptor.poll` | `Acceptor::add`, `Acceptor::poll` and `Acceptor::enter` |
 | `Move`, `Replay` | `Node::advance`, `Node::new` |
 | `Step` | `Node::settle`, `propose` and `vote`, and the loop in `engine.rs` |
+| `Timing`, `Stable` | `Node::leader`, `turn`, `round_length`, `tick`, `enter`, `on_have`, `propose` |
 
 `Dag.lean` transcribes the algorithm. `Rules.lean` proves what its output means. `Main.lean` shows
 that two nodes always agree on what a message proves, then applies the argument in `Safety.lean`.
@@ -123,11 +150,12 @@ join it proves, a digest to what it identifies, and a signature list to who vali
 - The Rust code itself. The models were transcribed by hand, and `compare.sh` only tests that they
   match. Whoever changes these rules in Rust has to change them here too.
 - Integer overflow, except where the Rust code checks for it. Models use natural numbers.
-- `Move`, `Replay` and `Step` are not part of the comparison, only `Acceptor` is. The tests in
-  `crates/lane` cover crashes of the Rust code.
+- `Move`, `Replay`, `Step` and `Stable` are not part of the comparison, only `Acceptor` is. The tests
+  in `crates/lane` cover crashes and rounds of the Rust code.
 - `partner_bound`, `required_value`, and error reporting.
 - Signatures, digests, certificate checks, networking, and the storage library.
 - Choosing what goes into blocks and when to abort. A faulty leader can abort a merge that would have
   succeeded.
-- Progress. Nothing here shows that a decision is ever reached, apart from the example run.
+- How long a decision takes, and progress of merges beyond the lane's blocks: that the base chains
+  finalize, or that a leader includes a given request.
 - More than two chains.

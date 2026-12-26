@@ -15,35 +15,61 @@ def OwnVote (S : Setup) (m : Msg) : Prop := m.signer = S.me ∧ m.body = none
 def OwnOrdered (S : Setup) (a : Acceptor) : Prop :=
   ∀ x ∈ a.node.dag, ∀ y ∈ a.node.dag, OwnVote S x.msg → OwnVote S y.msg → Ordered x y
 
-/-- A new message that is not an own vote, or that references all tips, keeps own votes ordered. -/
-theorem OwnOrdered.add {a a' : Acceptor} {m : Msg} (o : OwnOrdered S a) (s : Sound S.graph a)
-    (h : a.add S.graph S.me m = some a')
-    (hm : (∀ e ∈ a.node.dag, e.msg.id ≠ m.id) → ¬ OwnVote S m ∨ m.refs = a.tips) :
-    OwnOrdered S a' := by
+/-- The last vote covers all earlier ones. -/
+def LastCovers (S : Setup) (a : Acceptor) : Prop :=
+  ∀ e ∈ a.node.dag, OwnVote S e.msg → ∃ l ∈ a.node.dag, ∃ b dp,
+    a.last = some (l.msg.id, b, dp) ∧ e.msg.id ∈ l.info.history
+
+/-- What `m` references covers every own vote. -/
+def CoversOwn (S : Setup) (a : Acceptor) (m : Msg) : Prop :=
+  ∀ e ∈ a.node.dag, OwnVote S e.msg → ∃ r ∈ a.node.dag, r.msg.id ∈ m.refs ∧
+    e.msg.id ∈ r.info.history
+
+/-- A new message that is not an own vote, or that covers them all, keeps own votes ordered. -/
+theorem OwnOrdered.add {a a' : Acceptor} {m : Msg} (o : OwnOrdered S a) (c : LastCovers S a)
+    (s : Sound S.graph a) (h : a.add S.graph S.me m = some a')
+    (hm : (∀ e ∈ a.node.dag, e.msg.id ≠ m.id) → ¬ OwnVote S m ∨ CoversOwn S a m) :
+    OwnOrdered S a' ∧ LastCovers S a' := by
   rcases known_or_new a m with hk | hn
-  · rw [add_known hk] at h; cases h; exact o
-  obtain ⟨info, he, hd, _⟩ := add_new h hn
+  · rw [add_known hk] at h; cases h; exact ⟨o, c⟩
+  obtain ⟨info, he, hd, _, hl⟩ := add_new h hn
   have i := (s.built.snoc hn he).inv
   have new : (⟨m, info⟩ : Entry) ∈ a.node.dag ++ [⟨m, info⟩] := by simp
-  have over : OwnVote S m → ∀ e ∈ a.node.dag, e.msg.id ∈ info.history := by
-    intro hv e hed
-    have ht := (hm hn).resolve_left fun h => h hv
-    obtain ⟨t, htd, htt, het⟩ := s.covered e hed
-    exact (i.history _ new _).mpr (.inr ⟨t, List.mem_append_left _ htd, ht ▸ htt, het⟩)
-  intro x hx y hy vx vy
-  rw [hd] at hx hy
-  rcases List.mem_append.mp hx with hx | hx <;> rcases List.mem_append.mp hy with hy | hy
-  · exact o x hx y hy vx vy
-  · simp only [List.mem_singleton] at hy; subst hy; exact .inr (.inl (over vy x hx))
-  · simp only [List.mem_singleton] at hx; subst hx; exact .inr (.inr (over vx y hy))
-  · simp only [List.mem_singleton] at hx hy; subst hx; subst hy; exact .inl rfl
+  have over : OwnVote S m → ∀ e ∈ a.node.dag, OwnVote S e.msg → e.msg.id ∈ info.history := by
+    intro hv e hed ve
+    obtain ⟨t, htd, htt, het⟩ := (hm hn).resolve_left (fun h => h hv) e hed ve
+    exact (i.history _ new _).mpr (.inr ⟨t, List.mem_append_left _ htd, htt, het⟩)
+  constructor
+  · intro x hx y hy vx vy
+    rw [hd] at hx hy
+    rcases List.mem_append.mp hx with hx | hx <;> rcases List.mem_append.mp hy with hy | hy
+    · exact o x hx y hy vx vy
+    · simp only [List.mem_singleton] at hy; subst hy; exact .inr (.inl (over vy x hx vx))
+    · simp only [List.mem_singleton] at hx; subst hx; exact .inr (.inr (over vx y hy vy))
+    · simp only [List.mem_singleton] at hx hy; subst hx; subst hy; exact .inl rfl
+  · intro e hed ve
+    rw [hd] at hed ⊢
+    by_cases hv : OwnVote S m
+    · refine ⟨_, new, info.ballot, info.depth, by simp [hl, hv.1, hv.2], ?_⟩
+      rcases List.mem_append.mp hed with hed | hed
+      · exact over hv e hed ve
+      · simp only [List.mem_singleton] at hed; subst hed; exact i.refl _ new
+    · rcases List.mem_append.mp hed with hed | hed
+      · obtain ⟨l, h1, b, dp, h2, h3⟩ := c e hed ve
+        refine ⟨l, List.mem_append_left _ h1, b, dp, ?_, h3⟩
+        have : (m.signer == S.me && m.body.isNone) = false := by
+          simp only [OwnVote] at hv
+          cases hb : m.body <;> simp_all
+        rw [hl, this]; simpa using h2
+      · simp only [List.mem_singleton] at hed; subst hed; exact absurd ve hv
 
-theorem poll_tips {G : Graph} {me : Nat} {a : Acceptor} {refs : List Nat}
-    (h : a.poll G me = some refs) : refs = a.tips := by
-  simp only [Acceptor.poll] at h
-  split at h
-  · cases h
-  · simp at h; exact h.2.symm
+theorem poll_covers_own {a : Acceptor} {round : Nat} {refs : List Nat} {k : Key}
+    (s : Sound S.graph a) (c : LastCovers S a) (h : a.poll S.graph S.me round = some refs) :
+    CoversOwn S a (S.vote k refs) := by
+  intro e he ve
+  obtain ⟨l, h1, b, dp, h2, h3⟩ := c e he ve
+  obtain ⟨r, h4, h5, h6⟩ := poll_covers s h h1 h2
+  exact ⟨r, h4, h5, s.built.inv.trans h1 h4 h6 _ h3⟩
 
 /-- What holds at every moment of a validator's life. -/
 structure Safe (S : Setup) (σ : Machine) : Prop where
@@ -51,6 +77,7 @@ structure Safe (S : Setup) (σ : Machine) : Prop where
   tracks : Tracks S (σ.log ++ σ.queue) σ.node
   ids : ∀ r ∈ σ.log ++ σ.queue, r.2.id = S.digest r.1 r.2.signer r.2.body r.2.refs
   ordered : ∀ k, OwnOrdered S (accOf S.graph S.me (σ.log ++ σ.queue) k)
+  covered : ∀ n k, LastCovers S (accOf S.graph S.me ((σ.log ++ σ.queue).take n) k)
   length : σ.durable ≤ σ.log.length
   /-- Own votes in the log are durable. -/
   synced : ∀ r ∈ σ.log, OwnVote S r.2 → r ∈ σ.log.take σ.durable
@@ -60,10 +87,13 @@ structure Safe (S : Setup) (σ : Machine) : Prop where
 theorem Safe.record {σ : Machine} (h : Safe S σ) {k : Key} {m : Msg} {a a' : Acceptor}
     (hs : σ.node.slots k = some a) (ha : a.add S.graph S.me m = some a')
     (hid : m.id = S.digest k m.signer m.body m.refs)
-    (hm : (∀ e ∈ a.node.dag, e.msg.id ≠ m.id) → ¬ OwnVote S m ∨ m.refs = a.tips) :
+    (hm : (∀ e ∈ a.node.dag, e.msg.id ≠ m.id) → ¬ OwnVote S m ∨ CoversOwn S a m) :
     Safe S { σ with node := σ.node.set k a', queue := σ.queue ++ [(k, m)] } := by
   have e := h.tracks.acceptors k a hs
-  refine ⟨?_, ?_, ?_, ?_, h.length, h.synced, h.kept⟩
+  have cov := h.covered (σ.log ++ σ.queue).length
+  rw [List.take_length] at cov
+  have both := (e ▸ h.ordered k : OwnOrdered S a).add (e ▸ cov k) (e ▸ accOf_sound _ _) ha hm
+  refine ⟨?_, ?_, ?_, ?_, ?_, h.length, h.synced, h.kept⟩
   · simp only [← List.append_assoc]
     obtain ⟨c, kc, h1, h2, _⟩ := h.tracks.slots k a hs
     exact h.written.snoc ⟨c, (h.tracks.chains c).mpr (by simp [h1]), h2⟩ (by rw [← e, ha]; rfl)
@@ -78,8 +108,17 @@ theorem Safe.record {σ : Machine} (h : Safe S σ) {k : Key} {m : Msg} {a a' : A
     by_cases ek : k = k'
     · subst ek
       rw [accOf_snoc_eq (e ▸ ha)]
-      exact (e ▸ h.ordered k : OwnOrdered S a).add (e ▸ accOf_sound _ _) ha hm
+      exact both.1
     · rw [accOf_snoc_ne ek]; exact h.ordered k'
+  · intro n k'
+    simp only [← List.append_assoc]
+    by_cases hn : n ≤ (σ.log ++ σ.queue).length
+    · rw [List.take_append_of_le_length hn]; exact h.covered n k'
+    · rw [List.take_of_length_le (by simp only [List.length_append, List.length_singleton] at hn ⊢; omega)]
+      by_cases ek : k = k'
+      · subst ek
+        rw [accOf_snoc_eq (e ▸ ha)]; exact both.2
+      · rw [accOf_snoc_ne ek]; exact cov k'
 
 theorem mem_dag_of_record (hd : IdealDigest S.digest) {log : List Record} (w : Written S log)
     (ids : ∀ r ∈ log, r.2.id = S.digest r.1 r.2.signer r.2.body r.2.refs) {k : Key} {m : Msg}
@@ -118,8 +157,13 @@ theorem Safe.step (hd : IdealDigest S.digest) (hm : S.Member) {σ σ' : Machine}
     obtain ⟨e, he, hem⟩ := mem_dag_of_record hd h.written h.ids
       (List.mem_append_left _ (List.mem_of_mem_take hk))
     exact hn e (h.tracks.acceptors k a hs ▸ he) (by rw [hem])
-  | @vote k a a' refs hs hp ha => exact h.record hs ha rfl fun _ => .inr (poll_tips hp)
-  | move mv => exact ⟨h.written, h.tracks.move mv, h.ids, h.ordered, h.length, h.synced, h.kept⟩
+  | @vote k a a' refs round hs hp ha =>
+    have cov := h.covered (σ.log ++ σ.queue).length k
+    rw [List.take_length, ← h.tracks.acceptors k a hs] at cov
+    exact h.record hs ha rfl fun _ => .inr
+      (poll_covers_own (h.tracks.acceptors k a hs ▸ accOf_sound _ _) cov hp)
+  | move mv => exact ⟨h.written, h.tracks.move mv, h.ids, h.ordered, h.covered, h.length, h.synced,
+    h.kept⟩
   | flush =>
     have grow : ∀ r, r ∈ σ.log.take σ.durable → r ∈ (σ.log ++ σ.queue).take
         (if σ.queue.any (S.isOwnVote ·.2) then (σ.log ++ σ.queue).length else σ.durable) := by
@@ -128,7 +172,7 @@ theorem Safe.step (hd : IdealDigest S.digest) (hm : S.Member) {σ σ' : Machine}
       · rw [List.take_length]; exact List.mem_append_left _ (List.mem_of_mem_take hr)
       · rw [List.take_append_of_le_length h.length]; exact hr
     refine ⟨by simpa using h.written, by simpa using h.tracks, by simpa using h.ids,
-      by simpa using h.ordered, ?_, ?_, fun r hr => ⟨(h.kept r hr).1, grow r (h.kept r hr).2⟩⟩
+      by simpa using h.ordered, by simpa using h.covered, ?_, ?_, fun r hr => ⟨(h.kept r hr).1, grow r (h.kept r hr).2⟩⟩
     · have := h.length
       simp only; split
       · exact Nat.le_refl _
@@ -141,7 +185,7 @@ theorem Safe.step (hd : IdealDigest S.digest) (hm : S.Member) {σ σ' : Machine}
           List.any_eq_true.mpr ⟨r, h', by simp [Setup.isOwnVote, hv.1, hv.2]⟩
         rw [ite_eq_left this, List.take_length]; exact hr
   | @send k a e hq hs he h1 h2 =>
-    refine ⟨h.written, h.tracks, h.ids, h.ordered, h.length, h.synced, fun r hr => ?_⟩
+    refine ⟨h.written, h.tracks, h.ids, h.ordered, h.covered, h.length, h.synced, fun r hr => ?_⟩
     simp only [List.mem_cons] at hr
     rcases hr with rfl | hr
     · have := mem_log (h.tracks.acceptors k a hs ▸ he)
@@ -151,7 +195,7 @@ theorem Safe.step (hd : IdealDigest S.digest) (hm : S.Member) {σ σ' : Machine}
   | @crash n s hn hr =>
     have w := h.written.take n
     refine ⟨by simpa using w, by simpa using (hr.tracks hm w).1,
-      fun r hr => h.ids r (List.mem_of_mem_take (by simpa using hr)), ?_, Nat.le_refl _,
+      fun r hr => h.ids r (List.mem_of_mem_take (by simpa using hr)), ?_, ?_, Nat.le_refl _,
       fun r hr _ => by rw [List.take_length]; exact hr, fun r hr => ⟨(h.kept r hr).1, ?_⟩⟩
     · intro k x hx y hy
       obtain ⟨more, e⟩ := accOf_append (G := S.graph) (me := S.me)
@@ -159,6 +203,9 @@ theorem Safe.step (hd : IdealDigest S.digest) (hm : S.Member) {σ σ' : Machine}
       rw [List.take_append_drop] at e
       simp only [List.append_nil] at hx hy
       exact h.ordered k x (e ▸ List.mem_append_left _ hx) y (e ▸ List.mem_append_left _ hy)
+    · intro n' k
+      simp only [List.append_nil, List.take_take]
+      exact h.covered _ k
     · rw [List.take_length]
       have := (h.kept r hr).2
       rw [← List.take_append_of_le_length (l₂ := σ.queue) h.length] at this
@@ -168,10 +215,12 @@ theorem Reachable.safe (hd : IdealDigest S.digest) (hm : S.Member) {σ : Machine
     (h : Reachable S σ) : Safe S σ := by
   induction h with
   | start =>
-    refine ⟨?_, tracks_init hm, by simp [Machine.start], ?_, Nat.le_refl _, by simp [Machine.start],
+    refine ⟨?_, tracks_init hm, by simp [Machine.start], ?_, ?_, Nat.le_refl _,
+      by simp [Machine.start],
       by simp [Machine.start]⟩
     · intro l k m l' e; simp [Machine.start] at e
     · intro k x hx; simp [Machine.start, accOf, Acceptor.new, Node.empty] at hx
+    · intro n k x hx; simp [Machine.start, accOf, Acceptor.new, Node.empty] at hx
   | step _ st ih => exact ih.step hd hm st
 
 /-! ## Results -/

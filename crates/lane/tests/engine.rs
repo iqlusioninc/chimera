@@ -413,3 +413,20 @@ fn power_loss_never_makes_a_validator_contradict_itself() {
         });
     }
 }
+
+/// Validator 0 waits alone for a long time, so it is many rounds ahead when others appear.
+#[test]
+fn a_validator_that_ran_ahead_does_not_block_the_others() {
+    run(3, |context| async move {
+        let mut cluster = Cluster::new(&context, 10).await;
+        cluster.start(0).await;
+        cluster.submit(0, 0);
+        context.sleep(Duration::from_secs(200)).await;
+        // Validators 5, 6 and 7 stay down, so chain A needs all of the other five.
+        for i in 1..5 {
+            cluster.start(i).await;
+        }
+        cluster.wait(Chain::A, 1).await;
+        cluster.assert_atomic();
+    });
+}

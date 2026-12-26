@@ -83,6 +83,7 @@ def stepVoting (s : Voting) (tag : String) : Parse (Voting × List Nat) := do
 structure Voter where
   graph : HPaxos.Graph
   me : Nat
+  round : Nat
   acceptor : Restart.Acceptor
 
 def stepVoter (s : Voter) (tag : String) : Parse (Voter × List Nat) := do
@@ -92,17 +93,18 @@ def stepVoter (s : Voter) (tag : String) : Parse (Voter × List Nat) := do
     let b := (← next, ← next)
     return (⟨⟨n, fun
       | .A => fun i => decide (a.1 ≤ i ∧ i < a.2)
-      | .B => fun i => decide (b.1 ≤ i ∧ i < b.2)⟩, ← next, .new⟩, [])
+      | .B => fun i => decide (b.1 ≤ i ∧ i < b.2)⟩, ← next, 0, .new⟩, [])
   else
     let m ← message
     let known := s.acceptor.node.dag.any (·.msg.id == m.id)
     let (result, acceptor) := match s.acceptor.add s.graph s.me m with
       | none => (0, s.acceptor)
       | some a => (if known then 2 else 1, a)
-    let vote := match acceptor.poll s.graph s.me with
+    let round ← next
+    let vote := match acceptor.poll s.graph s.me round with
       | none => [0]
       | some refs => 1 :: counted refs
-    return ({ s with acceptor }, result :: counted acceptor.tips ++ vote)
+    return ({ s with acceptor, round }, result :: counted acceptor.tips ++ vote)
 
 /-! ## Merges -/
 
@@ -213,7 +215,7 @@ def main (args : List String) : IO UInt32 := do
   let a ← IO.asTask (prio := .dedicated)
     (replay voting ⟨⟨0, fun _ _ => false⟩, fun _ => 1, .empty⟩ stepVoting)
   let c ← IO.asTask (prio := .dedicated)
-    (replay acceptors ⟨⟨0, fun _ _ => false⟩, 0, .new⟩ stepVoter)
+    (replay acceptors ⟨⟨0, fun _ _ => false⟩, 0, 0, .new⟩ stepVoter)
   let b ← replay merges ⟨0, fun _ => .new fun _ => 0, fun _ => .empty⟩ stepMerge
   let a ← IO.ofExcept a.get
   let c ← IO.ofExcept c.get

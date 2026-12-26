@@ -221,8 +221,13 @@ fn trace_acceptors() {
         // Sometimes a vote of its own arrives from elsewhere, as when it replays a log.
         let active = (0..n).filter(|i| *i != me || r.below(4) == 0).collect();
         let cast = Cast { n, faulty, active };
-        let mut votes = 0;
+        let (mut votes, mut round) = (0, 0);
         for step in 0..45 {
+            if r.below(12) == 0 {
+                let highest = acceptor.dag().highest_ballot().map_or(0, |b| b.round);
+                round = round.max(highest + r.below(2) as u64);
+                acceptor.enter(round);
+            }
             // Not casting a vote at once is what a crash looks like.
             let message = match acceptor.poll() {
                 Some(draft) if r.below(5) > 0 => {
@@ -237,7 +242,7 @@ fn trace_acceptors() {
                 }
                 _ => random_message(&mut r, acceptor.dag(), &cast, step),
             };
-            write!(text, "R {} =", describe(&message)).unwrap();
+            write!(text, "R {} {round} =", describe(&message)).unwrap();
             let known = acceptor.dag().contains(&message.id);
             let received = acceptor.receive(message);
             let result = match &received {

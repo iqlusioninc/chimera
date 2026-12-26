@@ -70,7 +70,7 @@ def G : Graph where
 def proposal (id value : Nat) : Msg := ⟨id, 0, some ⟨value, value⟩, []⟩
 
 def voteAfter (id : Nat) (p : Msg) : Option Msg :=
-  (Acceptor.new.add G 1 p).bind fun a => (a.poll G 1).map fun refs => ⟨id, 1, none, refs⟩
+  (Acceptor.new.add G 1 p).bind fun a => (a.poll G 1 0).map fun refs => ⟨id, 1, none, refs⟩
 
 /-- **The log matters.** A validator that votes, forgets everything, and votes on another proposal
 contradicts itself. Anyone who sees both votes knows it is faulty. -/
@@ -104,7 +104,7 @@ theorem vote_survives : ∃ σ, Reachable S σ ∧ (S.first, v) ∈ σ.sent ∧
   have start : (NodeState.init S).slots S.first = some .new := by simp [NodeState.init, update]
   have r1 := (Reachable.start (S := S)).step (.learn (k := S.first) (m := p) start
     (by simp [Acceptor.new, Node.empty]) rfl (by simp [p, proposal]) hp)
-  have r2 := r1.step (.vote (k := S.first) (refs := [1]) (open' _ _) (by decide +kernel) hv)
+  have r2 := r1.step (.vote (k := S.first) (refs := [1]) (round := 0) (open' _ _) (by decide +kernel) hv)
   have r3 := r2.step .flush
   have hin : ∃ e ∈ voted.node.dag, e.msg = v := by decide +kernel
   obtain ⟨e, he, hev⟩ := hin

@@ -68,7 +68,8 @@ pub struct Config {
     pub genesis: Digest,
     /// Length of the first leader round. Should exceed five network delays.
     pub timeout: Duration,
-    /// Upper bound on the round length, which doubles each round. Also the idle sync interval.
+    /// Rounds double in length up to this, then grow by an eighth each. Also the idle sync
+    /// interval.
     pub max_timeout: Duration,
     /// Finished heights kept in memory to help slow peers.
     pub retention: u64,
@@ -103,6 +104,10 @@ struct Instance {
     round: u64,
     /// When the round ends. `None` while the instance is idle.
     deadline: Option<SystemTime>,
+    /// Whether the round has ended, but too few validators have reached it to start the next.
+    expired: bool,
+    /// When this validator may propose, if it leads the round.
+    propose_at: SystemTime,
     /// Highest round each validator reported.
     reported: Vec<u64>,
     /// Round of this validator's last proposal.
@@ -124,6 +129,8 @@ pub struct Node<A> {
     /// Next undecided instance of each chain this validator belongs to.
     cursors: [Option<Key>; 2],
     heartbeat: SystemTime,
+    /// Time of the last call that passed one.
+    now: SystemTime,
     output: Output,
 }
 
@@ -146,6 +153,7 @@ impl<A: Application> Node<A> {
             instances: BTreeMap::new(),
             cursors,
             heartbeat: now,
+            now,
             output: Output::default(),
         };
         node.open(first);
@@ -167,7 +175,9 @@ impl<A: Application> Node<A> {
             }
         }
         for key in node.instances.keys().copied().collect::<Vec<_>>() {
-            let draft = node.instances[&key].acceptor.poll();
+            let instance = node.instances.get_mut(&key).expect("listed");
+            instance.acceptor.enter(instance.round);
+            let draft = instance.acceptor.poll();
             node.vote(key, draft);
             node.advance(key);
         }
@@ -201,6 +211,7 @@ impl<A: Application> Node<A> {
 
     /// Handles a packet from an authenticated peer.
     pub fn receive(&mut self, from: &PublicKey, packet: Packet, now: SystemTime) {
+        self.now = now;
         let Some(peer) = self.config.validators.iter().position(|v| v == from) else { return };
         match packet {
             Packet::Message(signed) => self.on_message(from, signed),
@@ -224,12 +235,19 @@ impl<A: Application> Node<A> {
     pub fn next_tick(&self) -> SystemTime {
         self.active()
             .iter()
-            .filter_map(|key| self.instances[key].deadline)
+            .filter_map(|key| {
+                let instance = &self.instances[key];
+                let waits = self.leader(key.height, instance.round) == self.me
+                    && instance.proposed < Some(instance.round)
+                    && instance.propose_at > self.now;
+                instance.deadline.map(|d| if waits { d.min(instance.propose_at) } else { d })
+            })
             .fold(self.heartbeat, SystemTime::min)
     }
 
     /// Starts and expires leader rounds.
     pub fn tick(&mut self, now: SystemTime) {
+        self.now = now;
         if self.heartbeat <= now {
             self.heartbeat = now + self.config.max_timeout;
             for key in self.active() {
@@ -238,13 +256,28 @@ impl<A: Application> Node<A> {
         }
         for key in self.active() {
             let work = !self.app.pending().is_empty();
-            let instance = &self.instances[&key];
-            match instance.deadline {
-                Some(deadline) if deadline <= now => self.enter(key, instance.round + 1, now),
-                None if work || !instance.signed.is_empty() || !instance.waiting.is_empty() => {
-                    self.enter(key, instance.round, now);
+            let round = self.instances[&key].round;
+            let length = self.round_length(round);
+            let instance = self.instances.get_mut(&key).expect("open instance");
+            let Some(deadline) = instance.deadline else {
+                if work || !instance.signed.is_empty() || !instance.waiting.is_empty() {
+                    self.enter(key, round, now);
+                } else {
+                    self.propose(key);
                 }
-                _ => self.propose(key),
+                continue;
+            };
+            let late = deadline <= now;
+            instance.expired |= late;
+            // Nobody runs ahead alone. Its votes would then not count toward the others' ballots.
+            let joined = joint_round(&self.config.graph, &instance.reported) >= round;
+            if instance.expired && joined {
+                self.enter(key, round + 1, now);
+            } else if late {
+                instance.deadline = Some(now + length);
+                self.remind(key);
+            } else {
+                self.propose(key);
             }
         }
     }
@@ -264,6 +297,8 @@ impl<A: Application> Node<A> {
             waiting: BTreeMap::new(),
             round: 0,
             deadline: None,
+            expired: false,
+            propose_at: SystemTime::UNIX_EPOCH,
             reported: vec![0; n],
             proposed: None,
         });
@@ -273,25 +308,49 @@ impl<A: Application> Node<A> {
         (height.wrapping_add(round) % self.config.validators.len() as u64) as usize
     }
 
+    /// Rounds never stop growing, so in the end they are long enough for any network delay and
+    /// for any head start that some validators have.
+    fn round_length(&self, round: u64) -> Duration {
+        const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+        let mut length = self.config.timeout;
+        for _ in 0..round {
+            if length >= LONGEST {
+                return LONGEST;
+            }
+            length = if length < self.config.max_timeout {
+                (length * 2).min(self.config.max_timeout)
+            } else {
+                length + (length / 8).max(Duration::from_nanos(1))
+            };
+        }
+        length
+    }
+
     fn enter(&mut self, key: Key, round: u64, now: SystemTime) {
-        let length = 1u32
-            .checked_shl(round.min(31) as u32)
-            .and_then(|factor| self.config.timeout.checked_mul(factor))
-            .map_or(self.config.max_timeout, |t| t.min(self.config.max_timeout));
+        let length = self.round_length(round);
         let me = self.me;
         let instance = self.instances.get_mut(&key).expect("open instance");
         debug!(height = key.height, round, "entering round");
         instance.round = round;
+        instance.acceptor.enter(round);
         instance.reported[me] = round;
         instance.deadline = Some(now + length);
+        instance.expired = false;
+        // A later leader first waits for the votes that others cast before they got here.
+        instance.propose_at = if round == 0 { now } else { now + length / 4 };
         if round > 0 {
-            self.announce(key, Target::All, false);
-            for item in self.app.pending() {
-                self.broadcast(Packet::Submit(item));
-            }
+            self.remind(key);
         }
         self.settle(key);
         self.propose(key);
+    }
+
+    /// Repeats what peers may have missed.
+    fn remind(&mut self, key: Key) {
+        self.announce(key, Target::All, false);
+        for item in self.app.pending() {
+            self.broadcast(Packet::Submit(item));
+        }
     }
 
     fn announce(&mut self, key: Key, target: Target, reply: bool) {
@@ -424,13 +483,17 @@ impl<A: Application> Node<A> {
     fn propose(&mut self, key: Key) {
         let Some(instance) = self.instances.get(&key) else { return };
         let round = instance.round;
-        if self.leader(key.height, round) != self.me || instance.proposed >= Some(round) {
+        if self.leader(key.height, round) != self.me
+            || instance.proposed >= Some(round)
+            || instance.propose_at > self.now
+        {
             return;
         }
         let dag = instance.acceptor.dag();
         let open: Vec<Chain> =
             Chain::ALL.into_iter().filter(|c| dag.decision(*c).is_none()).collect();
-        let Some(target) = open.get(round as usize % open.len().max(1)) else { return };
+        let turn = turn(round, self.config.validators.len() as u64);
+        let Some(target) = open.get(turn % open.len().max(1)) else { return };
         let payload_of = |value: Digest| {
             dag.messages().iter().find_map(|m| match m.body {
                 Body::Proposal(ballot) if ballot.value == value => payload(&instance.signed[&m.id]),
@@ -505,6 +568,12 @@ impl<A: Application> Node<A> {
     }
 }
 
+/// Alternates between the chains that rounds serve. After `n` rounds each leader serves the other
+/// chain, so neither depends on just some of the leaders.
+fn turn(round: u64, n: u64) -> usize {
+    (round / n + round % n) as usize
+}
+
 fn payload(signed: &Signed) -> Option<Bytes> {
     match &signed.content {
         Content::Proposal { payload, .. } => Some(payload.clone()),
@@ -539,4 +608,18 @@ fn joint_round(graph: &Graph, reported: &[u64]) -> u64 {
         })
         .min()
         .expect("two chains")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turn;
+
+    #[test]
+    fn every_leader_serves_both_chains() {
+        for n in 1..12 {
+            for leader in 0..n {
+                assert_ne!(turn(leader, n) % 2, turn(leader + n, n) % 2, "{leader} of {n}");
+            }
+        }
+    }
 }

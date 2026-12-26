@@ -29,7 +29,7 @@ structure Setup where
 structure Acceptor where
   node : Node
   tips : List Nat
-  last : Option (Ballot × Both Nat)
+  last : Option (Nat × Ballot × Both Nat)
 deriving DecidableEq
 
 def Acceptor.new : Acceptor := ⟨.empty, [], none⟩
@@ -47,20 +47,40 @@ def Acceptor.add (G : Graph) (me : Nat) (a : Acceptor) (m : Msg) : Option Accept
     | some info => some {
         node := a.node.insert G G.maxDepth m
         tips := insertTip m.id (a.tips.filter fun t => !info.history.contains t)
-        last := if m.signer == me && m.body.isNone then some (info.ballot, info.depth) else a.last }
+        last := if m.signer == me && m.body.isNone then some (m.id, info.ballot, info.depth) else a.last }
 
-/-- `Acceptor::poll`: the references of the vote to cast now, if any. -/
-def Acceptor.poll (G : Graph) (me : Nat) (a : Acceptor) : Option (List Nat) :=
-  match evaluate G G.maxDepth a.node.dag ⟨0, me, none, a.tips⟩ with
+/-- The depths of the last vote, if it was in this ballot. -/
+def Acceptor.voted (a : Acceptor) (ballot : Ballot) : Option (Both Nat) :=
+  match a.last with
+  | some (_, b, depth) => if b = ballot then some depth else none
   | none => none
-  | some info =>
-    let progress := match a.last with
-      | none => true
-      | some (ballot, depth) =>
-        if ballot = info.ballot then
-          decide (depth.a < info.depth.a) || decide (depth.b < info.depth.b)
-        else ballot.lt info.ballot
-    if progress then some a.tips else none
+
+/-- References of the first vote in a ballot, given its proposal: the proposal and the last vote. -/
+def Acceptor.firstRefs (a : Acceptor) (p : Entry) : List Nat :=
+  match a.last with
+  | some (id, _, _) =>
+    if p.info.history.contains id then [p.msg.id]
+    else if id < p.msg.id then [id, p.msg.id] else [p.msg.id, id]
+  | none => [p.msg.id]
+
+/-- `Acceptor::poll`: the references of the vote to cast now, if any. `round` is the round last
+passed to `Acceptor::enter`. -/
+def Acceptor.poll (G : Graph) (me round : Nat) (a : Acceptor) : Option (List Nat) :=
+  match maxBallot (a.node.dag.map (·.info.ballot)) with
+  | none => none
+  | some ballot =>
+    if ballot.round < round then none
+    else match a.voted ballot with
+    | some depth =>
+      match evaluate G G.maxDepth a.node.dag ⟨0, me, none, a.tips⟩ with
+      | none => none
+      | some info =>
+        if depth.a < info.depth.a ∨ depth.b < info.depth.b then some a.tips else none
+    | none =>
+      match a.node.dag.find? (·.msg.body == some ballot) with
+      | none => none
+      | some p =>
+        (evaluate G G.maxDepth a.node.dag ⟨0, me, none, a.firstRefs p⟩).map fun _ => a.firstRefs p
 
 abbrev Record := Key × Msg
 
@@ -147,9 +167,9 @@ inductive Step : Machine → Machine → Prop
       (m.signer = S.me → m.body = none → (k, m) ∈ σ.sent) →
       a.add S.graph S.me m = some a' →
       Step σ { σ with node := σ.node.set k a', queue := σ.queue ++ [(k, m)] }
-  /-- `Node::vote`. -/
-  | vote {σ : Machine} {k a a' refs} : σ.node.slots k = some a →
-      a.poll S.graph S.me = some refs →
+  /-- `Node::vote`, in any round. -/
+  | vote {σ : Machine} {k a a' refs round} : σ.node.slots k = some a →
+      a.poll S.graph S.me round = some refs →
       a.add S.graph S.me (S.vote k refs) = some a' →
       Step σ { σ with node := σ.node.set k a', queue := σ.queue ++ [(k, S.vote k refs)] }
   | move {σ : Machine} {s} : Move σ.node s → Step σ { σ with node := s }
