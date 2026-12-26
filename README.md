@@ -106,7 +106,11 @@ One lock serves many programs:
   on chain A, then on chain B. If one fails, the others still run.
 - If one chain has already joined, the other joins the same programs.
 - A program that only one chain joined does not run. It stays in line without paying again, up to
-  three times. Then it fails.
+  three times. Then it fails. Both chains see it in the merged block, so both put it first next time,
+  even if only one of them had received it.
+- If a join is due, waiting programs may use at least 3/4 of the block before payments and
+  single-chain programs get their share. So no chain fills up with payments and leaves its partner
+  waiting.
 - Between two joins, single-chain programs go first. So merges cannot keep the oracle from changing its
   price for long.
 
@@ -363,8 +367,10 @@ after 0.3 s instead of 1.8 s.
 - If a user leaves out a key that only one chain knows, that chain charges for the program, but it never
   runs. The client avoids this.
 - A block has room for 1 MiB of transactions, about 150 programs with two signatures each. If more are
-  waiting, both chains may pick different ones, and a program that is unlucky three times fails after
-  paying. With 256 always waiting, 5 of about 5800 did.
+  waiting, both chains may pick different ones at first. With 256 always waiting, none of about 36,000
+  failed because of that, but a program still can if one chain cannot charge it three times in a row, or
+  if programs that one chain refuses take up all the room. Payments then get only 1/4 of every block
+  that contains a join.
 - Merged blocks run one at a time, and each chain's join locks its accounts until a merged block closes it.
   While a partner is down, that takes several rounds, and programs that arrive meanwhile wait.
 - Whoever pays can still hold a pool or a price for one merged block at a time. The minimum bid, the

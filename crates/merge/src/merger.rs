@@ -1,5 +1,5 @@
 //! The lane application: decides what goes into merged blocks and what they do.
-use crate::tx::{Asset, Claim, Join, Merge, Scheme, View};
+use crate::tx::{Asset, Claim, Join, Merge, Request, Scheme, View};
 use bytes::Bytes;
 use chimera_lane::{Application, Chain, Decided, Key, Submission};
 use commonware_codec::{Decode as _, DecodeExt as _, Encode as _};
@@ -27,6 +27,19 @@ pub struct Resolution {
     pub writes: View,
 }
 
+/// Merged blocks after which a missed program is forgotten, unless it was missed again.
+const KEEP_MISSED: u64 = 8;
+
+/// A program that only one chain had joined, so it could not run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Missed {
+    pub(crate) request: Arc<Request>,
+    /// How often that happened.
+    pub(crate) times: u32,
+    /// Lane height of the last time.
+    height: u64,
+}
+
 /// Merged blocks as one chain decided them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct History {
@@ -38,12 +51,40 @@ pub struct History {
     pub resolutions: BTreeMap<u64, Resolution>,
     /// Number of joins of each chain that are closed.
     pub closed: [u64; 2],
+    /// Programs that should go first in the next joins. Both chains see the same ones, so they pick
+    /// the same, even if a block has no room for all or nobody sent one of them to this chain. Only a
+    /// preference, so a validator that starts from a saved state can do without.
+    missed: BTreeMap<Digest, Missed>,
 }
 
 impl History {
     /// Whether a request took effect, or `None` if it is not settled or that was long ago.
     pub fn outcome(&self, request: &Digest) -> Option<bool> {
         self.resolutions.values().find_map(|r| r.outcomes.get(request).copied())
+    }
+
+    /// Programs that only one chain had joined.
+    pub(crate) fn missed(&self) -> &BTreeMap<Digest, Missed> {
+        &self.missed
+    }
+
+    /// Notes which programs the merge at this height could not run, because one chain left them out.
+    fn miss(&mut self, height: u64, merge: &Merge, outcomes: &BTreeMap<Digest, bool>) {
+        self.missed.retain(|id, missed| {
+            !outcomes.contains_key(id) && height < missed.height + KEEP_MISSED
+        });
+        let Merge::Execute { a, b } = merge else { return };
+        for program in [a, b].into_iter().filter_map(Claim::join).flat_map(|j| &j.programs) {
+            let id = program.request.id();
+            if !outcomes.contains_key(&id) {
+                let request = || Arc::new(program.request.clone());
+                let missed = self.missed.entry(id);
+                let missed =
+                    missed.or_insert_with(|| Missed { request: request(), times: 0, height });
+                missed.times += 1;
+                missed.height = height;
+            }
+        }
     }
 
     /// The merged block at this height, or what the first one builds on at height 0.
@@ -85,6 +126,7 @@ impl Merger {
             tips: BTreeMap::from([(0, genesis)]),
             resolutions: BTreeMap::new(),
             closed: [0; 2],
+            missed: BTreeMap::new(),
         };
         let histories = [history.clone(), history];
         let claims = BTreeMap::new();
@@ -293,6 +335,7 @@ impl Application for Merger {
             for (closed, closes) in history.closed.iter_mut().zip(resolution.closes) {
                 *closed += u64::from(closes);
             }
+            history.miss(height, &merge, &resolution.outcomes);
             history.resolutions.insert(height, resolution);
         }
         inner.drop_closed();
@@ -306,6 +349,7 @@ impl Application for Merger {
         history.height = next.height - 1;
         history.tips = BTreeMap::from([(history.height, next.parent)]);
         history.closed = closed.into();
+        history.missed.clear();
         inner.drop_closed();
     }
 }
@@ -316,7 +360,7 @@ pub(crate) mod tests {
     use crate::{
         market::Slot,
         state::State,
-        tx::{Block, Fee, Op, Request, User as _},
+        tx::{Block, Fee, Op, User as _},
     };
     use chimera_lane::keys::PrivateKey;
     use chimera_lane::keys::name;
@@ -378,6 +422,29 @@ pub(crate) mod tests {
         let block = block(chain, request);
         let finalization = certify(&block, &schemes(chain)[..3]);
         Claim { seq: 1, block, headers: vec![], finalization }
+    }
+
+    #[test]
+    fn missed_programs_are_noted_for_a_while() {
+        let mut history = History {
+            height: 0,
+            tips: BTreeMap::new(),
+            resolutions: BTreeMap::new(),
+            closed: [0; 2],
+            missed: BTreeMap::new(),
+        };
+        let programs = [0, 1, 2].map(request);
+        let mut merge = |height, a: usize, b: usize| {
+            let a = claim(Asset::A, &programs[a]);
+            let merge = Merge::Execute { a, b: claim(Asset::B, &programs[b]) };
+            history.miss(height, &merge, &resolve(&merge).outcomes);
+            programs.each_ref().map(|p| history.missed().get(&p.id()).map_or(0, |m| m.times))
+        };
+        assert_eq!(merge(1, 0, 1), [1, 1, 0]);
+        assert_eq!(merge(2, 2, 0), [2, 1, 1], "whichever chain it was");
+        assert_eq!(merge(3, 0, 0), [0, 1, 1], "it ran");
+        assert_eq!(merge(KEEP_MISSED, 0, 0), [0, 1, 1]);
+        assert_eq!(merge(KEEP_MISSED + 1, 0, 0), [0, 0, 1], "nobody wants it any more");
     }
 
     /// Users 50 and 51 have 10 of each asset, and pay each other on both chains.

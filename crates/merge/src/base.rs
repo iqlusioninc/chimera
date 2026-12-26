@@ -8,8 +8,8 @@ use crate::{
     state::{Refusal, State},
     sync::{Ask, Manifest, Snapshot, Sync},
     tx::{
-        Asset, Block, Claim, Header, MAX_ITEMS, MAX_VALIDATORS, Request, Scheme, Transfer, UserId,
-        record,
+        Asset, Block, Claim, Header, MAX_ITEMS, MAX_VALIDATORS, Rank, Request, Scheme, Transfer,
+        UserId, record,
     },
 };
 use bytes::{BufMut, Bytes};
@@ -59,6 +59,9 @@ use tracing::{debug, error, info};
 pub const MAX_MESSAGE: usize = 2 * MAX_PAYLOAD;
 /// Target size of a block's transactions. Keeps two claims within one merged block.
 const MAX_BODY: usize = MAX_PAYLOAD / 3;
+/// Part of that which payments and single-chain programs leave to waiting programs for both chains, if
+/// a join is due. It is the same on both chains, so that they have room for the same programs.
+const JOIN_BODY: usize = MAX_BODY / 4 * 3;
 /// Ancestors sent along with a requested block, to speed up catching up.
 const FETCH_BLOCKS: usize = 64;
 /// Blocks kept that arrived before consensus mentioned them.
@@ -570,9 +573,9 @@ impl Ledger {
     }
 
     /// Known requests, best bid first.
-    fn ranked(&self) -> Vec<&Request> {
-        let mut requests: Vec<_> = self.requests.values().collect();
-        requests.sort_by_cached_key(|request| request.rank());
+    fn ranked(&self) -> Vec<(Rank, &Request)> {
+        let mut requests: Vec<_> = self.requests.values().map(|r| (r.rank(), r)).collect();
+        requests.sort_unstable_by_key(|(rank, _)| *rank);
         requests
     }
 
@@ -584,10 +587,35 @@ impl Ledger {
             if !state.settle(asset, history, lane_height) {
                 return Err(Unknown::Lane);
             }
+            // Only programs that both chains join can run. So follow the partner if it joined already.
+            // Else begin with those that only one chain joined before, the most often missed first.
+            let (idle, missed) = (state.idle(asset), history.missed());
+            let urgency = |request: &&Request| {
+                let rank = request.rank();
+                (Reverse(missed.get(&rank.2).map_or(0, |missed| missed.times)), rank)
+            };
+            let mut theirs: Vec<_> =
+                partner.iter().flat_map(|join| &join.programs).map(|p| &p.request).collect();
+            let mut ours: Vec<_> = missed.values().map(|missed| &*missed.request).collect();
+            theirs.sort_by_cached_key(urgency);
+            ours.sort_by_cached_key(urgency);
+            let known = requests.iter().filter(|(rank, _)| !missed.contains_key(&rank.2));
+            ours.extend(known.map(|(_, request)| *request).filter(|r| r.local().is_none()));
+            // Keep room for them.
+            let (mut reserved, mut count) = (0, 0);
+            for request in if theirs.is_empty() { &ours } else { &theirs } {
+                if !idle || count == MAX_ITEMS || reserved == JOIN_BODY {
+                    break;
+                }
+                if state.ready(asset, request) {
+                    reserved = JOIN_BODY.min(reserved + room(request));
+                    count += 1;
+                }
+            }
             // Decide on the size first, because applying a transaction changes `state`.
             let mut size = 0;
-            let mut fits = |bytes: usize| {
-                let fits = size + bytes <= MAX_BODY;
+            let mut fits = |bytes: usize, limit: usize| {
+                let fits = size + bytes <= limit;
                 size += if fits { bytes } else { 0 };
                 fits
             };
@@ -604,7 +632,10 @@ impl Ledger {
                 && let Some((_, Reverse(key))) = heads.pop()
             {
                 let t = &transfers[&key];
-                if state.expects(asset, t) && fits(t.encode_size()) && state.transfer(asset, t) {
+                if state.expects(asset, t)
+                    && fits(t.encode_size(), MAX_BODY - reserved)
+                    && state.transfer(asset, t)
+                {
                     chosen.push(t.clone());
                 }
                 let next = transfers.range((Bound::Excluded(key), Bound::Unbounded)).next();
@@ -616,32 +647,38 @@ impl Ledger {
             // Between two joins, programs for this chain alone go first. So no merge can keep an
             // oracle from changing its price for long.
             let mut calls = Vec::new();
-            for request in requests.iter().filter(|r| r.local().is_some()) {
+            for (_, request) in requests.iter().filter(|(_, r)| r.local().is_some()) {
                 if calls.len() < MAX_ITEMS
                     && state.preview(asset, request).is_ok()
-                    && fits(request.encode_size())
+                    && fits(request.encode_size(), MAX_BODY - reserved)
                     && state.call(asset, request)
                 {
                     calls.push((*request).clone());
                 }
             }
             let mut programs = Vec::new();
-            if state.idle(asset) {
-                let mut admit = |request: &Request| {
-                    // Each slot adds its value to the join.
-                    let size = request.encode_size() + 48 * request.slots(asset).count();
-                    if programs.len() < MAX_ITEMS && state.ready(asset, request) && fits(size) {
-                        programs.extend(state.admit(asset, request));
+            if idle {
+                // The programs run and pay in the order of their bids, whatever order they are picked
+                // in. So pick them first, and then start over.
+                let before = (!missed.is_empty()).then(|| state.clone());
+                for candidates in [theirs, ours] {
+                    for request in candidates {
+                        if programs.len() < MAX_ITEMS
+                            && state.ready(asset, request)
+                            && fits(room(request), MAX_BODY)
+                        {
+                            programs.extend(state.admit(asset, request));
+                        }
                     }
-                    !programs.is_empty()
-                };
-                // Only programs that both chains join can run. So follow the partner if it joined
-                // already.
-                let theirs = partner.into_iter().flat_map(|join| &join.programs);
-                if !theirs.fold(false, |_, program| admit(&program.request)) {
-                    requests.iter().filter(|r| r.local().is_none()).for_each(|request| {
-                        admit(request);
-                    });
+                    if !programs.is_empty() {
+                        break;
+                    }
+                }
+                if let Some(before) = before {
+                    state = before;
+                    programs.sort_by_cached_key(|program| program.request.rank());
+                    let picked = std::mem::take(&mut programs);
+                    programs.extend(picked.iter().filter_map(|p| state.admit(asset, &p.request)));
                 }
             }
             let join = (!programs.is_empty()).then(|| state.lock(asset, programs));
@@ -865,6 +902,12 @@ impl Ledger {
         self.requests.insert(id, request);
         true
     }
+}
+
+/// Bytes that a program takes up in a join, at most. Each slot adds its value there. The same on both
+/// chains, unlike the number of slots.
+fn room(request: &Request) -> usize {
+    request.encode_size() + 48 * request.footprint().len()
 }
 
 /// Whether to keep a request for a later block. Programs that a single chain would refuse have to be
@@ -1092,7 +1135,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                     if context.current() >= regossip {
                         regossip = context.current() + REGOSSIP;
                         let transfers = ledger.transfers.values().take(64).cloned();
-                        let requests = ledger.ranked().into_iter().take(64).cloned();
+                        let requests = ledger.ranked().into_iter().take(64).map(|(_, r)| r.clone());
                         for packet in transfers.map(Packet::Transfer)
                             .chain(requests.map(Packet::Request))
                         {
@@ -1391,7 +1434,7 @@ mod tests {
         }
         let (worst, best) = {
             let ranked = ledger.ranked();
-            (ranked.last().unwrap().id(), ranked[0].id())
+            (ranked.last().unwrap().1.id(), ranked[0].1.id())
         };
         assert!(!ledger.add_request(payment(9999, 1)), "bids less than all others");
         assert!(ledger.requests.contains_key(&worst));
@@ -1399,7 +1442,7 @@ mod tests {
         assert!(ledger.add_request(better.clone()));
         assert_eq!(ledger.requests.len(), MAX_POOL);
         assert!(!ledger.requests.contains_key(&worst) && ledger.requests.contains_key(&best));
-        assert_eq!(ledger.ranked()[0].id(), better.id());
+        assert_eq!(ledger.ranked()[0].1.id(), better.id());
     }
 
     #[test]
@@ -1515,5 +1558,154 @@ mod tests {
         // Even if nobody sent it to this chain.
         ledger.requests.clear();
         assert_eq!(both(&mut ledger), [1].into());
+    }
+
+    /// A program that needs more than half a block, because 102 users sign it.
+    fn large(nonce: u64) -> Request {
+        let users: Vec<_> = (200..302).map(PrivateKey::from_seed).collect();
+        let ops = users.chunks(2).enumerate().map(|(i, pair)| {
+            let chain = if i == 0 { Asset::A } else { Asset::B };
+            let (from, to) = (pair[0].id(), pair[1].id());
+            Op::Move { chain, asset: chain, from, to, amount: 1 }
+        });
+        Request::sign(ops.collect(), nonce, &users.iter().collect::<Vec<_>>())
+    }
+
+    /// What goes into chain A's next block.
+    fn next(ledger: &mut Ledger) -> Block {
+        let digest = ledger.build(ledger.finalized).unwrap();
+        ledger.blocks[&digest].clone()
+    }
+
+    fn joined(block: &Block) -> Vec<Digest> {
+        block.join.iter().flat_map(|join| &join.programs).map(|p| p.request.id()).collect()
+    }
+
+    #[test]
+    fn the_most_often_missed_goes_first() {
+        let programs = [large(0), large(1)];
+        let ids = programs.each_ref().map(Request::id);
+        // Whichever goes first without that.
+        for often in [0, 1] {
+            let mut ledger = ledger();
+            ledger.states.values_mut().for_each(|state| state.joined = 2);
+            let mut parent = Sha256::hash(&[b"lane"]);
+            for (height, other) in [(1, &programs[1 - often]), (2, &request(0))] {
+                let mut a = claim(Asset::A, &programs[often]);
+                let mut b = claim(Asset::B, other);
+                for claim in [&mut a, &mut b] {
+                    claim.seq = height;
+                    claim.block.join.as_mut().unwrap().seq = height;
+                }
+                let (chain, key) = (Chain::A, Key { height, parent });
+                let payload = Merge::Execute { a, b }.encode();
+                let digest = block_digest(&key, &payload);
+                let decided = Decided { chain, key, digest, payload, partner_bound: true };
+                ledger.merger.decided(decided);
+                parent = digest;
+            }
+            let picked = joined(&next(&mut ledger));
+            assert!(picked.contains(&ids[often]) && !picked.contains(&ids[1 - often]));
+        }
+    }
+
+    #[test]
+    fn payments_and_joins_leave_room_for_each_other() {
+        let mut ledger = ledger();
+        let payer = PrivateKey::from_seed(1);
+        let start = State::new([(payer.id(), 1000)].into());
+        ledger.states.values_mut().for_each(|state| *state = start.clone());
+        for nonce in 0..250 {
+            let t = Transfer::sign(&payer, Asset::A, &PrivateKey::from_seed(50).id(), 1, nonce);
+            ledger.transfers.insert((t.from, nonce, Sha256::hash(&[t.encode().as_ref()])), t);
+        }
+        let alone = next(&mut ledger);
+        assert!(alone.transfers.len() < 250, "more than fits");
+        ledger.requests.insert(request(0).id(), request(0));
+        let few = next(&mut ledger);
+        assert_eq!(joined(&few), [request(0).id()]);
+        assert!(few.transfers.len() + 5 > alone.transfers.len(), "takes only what it needs");
+        for request in [large(0), large(1)] {
+            ledger.requests.insert(request.id(), request);
+        }
+        let many = next(&mut ledger);
+        assert!(many.transfers.len() * 5 > alone.transfers.len(), "a quarter is left");
+        assert!(!joined(&many).is_empty());
+    }
+
+    /// Both chains fill every block, know different programs, and join at the same time. Payments
+    /// also take up room on chain A. Yet no program may fail because the chains pick different ones.
+    #[test]
+    fn full_blocks_do_not_fail_programs() {
+        const PROGRAMS: u64 = 50;
+        let users: Vec<_> = (100..116).map(PrivateKey::from_seed).collect();
+        let step = |chain, from: &PrivateKey, to: &PrivateKey| Op::Move {
+            chain,
+            asset: chain,
+            from: from.id(),
+            to: to.id(),
+            amount: 1,
+        };
+        let pairs = || users.iter().zip(users.iter().skip(1)).step_by(2);
+        let ops: Vec<_> =
+            pairs().flat_map(|(x, y)| [step(Asset::A, x, y), step(Asset::B, y, x)]).collect();
+        let signers: Vec<_> = users.iter().collect();
+        let programs: Vec<_> =
+            (0..PROGRAMS).map(|nonce| Request::sign(ops.clone(), nonce, &signers)).collect();
+        let payer = PrivateKey::from_seed(99);
+        let pay = |nonce| Transfer::sign(&payer, Asset::A, &users[0].id(), 1, nonce);
+
+        let mut ledgers = [Chain::A, Chain::B].map(|chain| {
+            let keys = users.iter().chain([&payer]);
+            let state = State::new(keys.map(|key| (key.id(), 100_000)).collect());
+            Ledger::new(chain, state, ledger().merger, CHECKPOINT)
+        });
+        // Each chain misses some that the other knows.
+        for (i, program) in programs.iter().enumerate() {
+            for (own, ledger) in ledgers.iter_mut().enumerate() {
+                if i % 5 != own {
+                    ledger.requests.insert(program.id(), program.clone());
+                }
+            }
+        }
+        for t in (0..1000).map(pay) {
+            let id = Sha256::hash(&[t.encode().as_ref()]);
+            ledgers[0].transfers.insert((t.from, t.nonce, id), t);
+        }
+
+        let (mut outcomes, mut parent) = (BTreeMap::new(), Sha256::hash(&[b"lane"]));
+        let (mut open, mut height, mut paid) = ([None, None], 1, 0);
+        for _ in 0..30 {
+            // Both build before they hear of the other's join.
+            for (ledger, open) in ledgers.iter_mut().zip(&mut open) {
+                let block = ledger.build(ledger.finalized).unwrap();
+                paid += ledger.blocks[&block].transfers.len();
+                ledger.ahead = Some(certify(&ledger.blocks[&block], &schemes(ledger.asset)[..3]));
+                *open = ledger.finalize().unwrap().pop().or(open.take());
+                ledger.execute().unwrap();
+            }
+            for claim in open.iter().flatten() {
+                for ledger in &mut ledgers {
+                    ledger.merger.submit(claim.encode());
+                }
+            }
+            let [Some(a), Some(b)] = &open else { continue };
+            let payload = Merge::Execute { a: a.clone(), b: b.clone() }.encode();
+            open = [None, None];
+            let key = Key { height, parent };
+            let digest = block_digest(&key, &payload);
+            for ledger in &mut ledgers {
+                let (key, payload, chain) = (key, payload.clone(), ledger.chain);
+                let decided = Decided { chain, key, digest, payload, partner_bound: true };
+                ledger.merger.decided(decided);
+            }
+            let history = ledgers[0].merger.history(Chain::A);
+            assert_eq!(history, ledgers[1].merger.history(Chain::B));
+            outcomes.extend(history.resolutions[&height].outcomes.clone());
+            (parent, height) = (digest, height + 1);
+        }
+        let ran = outcomes.values().filter(|ran| **ran).count();
+        assert_eq!((ran, outcomes.len()), (programs.len(), programs.len()), "in {height} merges");
+        assert!(paid > 100, "payments go on, but only {paid}");
     }
 }

@@ -647,6 +647,9 @@ impl Read for Merge {
     }
 }
 
+/// A program's place among others: its bids on chain A and chain B, and its id.
+pub type Rank = (Reverse<u64>, Reverse<u64>, Digest);
+
 const NAMESPACE: &[u8] = b"chimera-merge-user";
 
 fn terms(kind: &[u8], fields: &impl Encode) -> Vec<u8> {
@@ -762,7 +765,7 @@ impl Request {
 
     /// Its place among others, best first. Both chains use the same order: the bid on chain A, then
     /// the bid on chain B.
-    pub fn rank(&self) -> (Reverse<u64>, Reverse<u64>, Digest) {
+    pub fn rank(&self) -> Rank {
         (Reverse(self.bid(Asset::A)), Reverse(self.bid(Asset::B)), self.id())
     }
 
