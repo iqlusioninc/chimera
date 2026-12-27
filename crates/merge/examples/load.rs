@@ -111,6 +111,7 @@ fn claim(namespace: &[u8], seq: u64, requests: &[Request], users: u64) -> Claim 
         chain: Asset::A,
         parent: Sha256::hash(&[b"parent"]),
         height: 1,
+        time: 0,
         lane_height: 0,
         transfers: vec![],
         calls: vec![],

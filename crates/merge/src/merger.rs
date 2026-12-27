@@ -183,6 +183,12 @@ impl Merger {
         read(history, claim.and_then(|(claim, _)| claim.join()), lead)
     }
 
+    /// The local clock, in milliseconds since 1970.
+    pub(crate) fn now(&self) -> u64 {
+        let now = (self.lock().host.now)().duration_since(SystemTime::UNIX_EPOCH);
+        now.map_or(0, |now| now.as_millis() as u64)
+    }
+
     /// Notes that `chain` finalized a block just now.
     pub(crate) fn progressed(&self, chain: Chain) {
         let mut inner = self.lock();
@@ -444,6 +450,7 @@ pub(crate) mod tests {
             chain,
             parent: Sha256::hash(&[b"parent"]),
             height: 1,
+            time: 0,
             lane_height: 0,
             transfers: vec![],
             calls: vec![],

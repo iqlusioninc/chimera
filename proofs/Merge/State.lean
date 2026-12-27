@@ -233,7 +233,7 @@ theorem admitAll_spec {c : Chain} (rs : List (Request n)) {s s' : State n} {ps :
     · intro x hx
       simp only [List.mem_cons] at hx
       rcases hx with rfl | hx
-      · exact ⟨hc.2, hc.1⟩
+      · exact ⟨hc.1.2, hc.1.1⟩
       · have := a8 x hx; simp only at this; rw [b5] at this; exact this
     · intro hn
       simp only [List.map_cons, List.nodup_cons] at hn
@@ -259,7 +259,102 @@ theorem admitAll_spec {c : Chain} (rs : List (Request n)) {s s' : State n} {ps :
           simp only [List.mem_cons, ne x hx, false_or] at this
           rw [b7, b8] at this; exact this
 
+theorem pay_time {c : Chain} {s s' : State n} {r : Request n} (h : s.pay c r = some s') :
+    s'.time = s.time := by
+  simp only [State.pay] at h
+  split at h
+  · simp at h
+  split at h
+  · simp only [Option.some.injEq] at h; subst h; rfl
+  split at h
+  · simp at h
+  split at h
+  · simp at h
+  simp only [Option.some.injEq] at h; subst h; rfl
+
+/-- A chain only joins programs in time. -/
+theorem admitAll_time {c : Chain} (rs : List (Request n)) {s s' : State n} {ps : List (Program n)}
+    (h : s.admitAll c rs = some (s', ps)) :
+    s'.time = s.time ∧ ∀ r ∈ rs, r.id.expired s.time = false := by
+  induction rs generalizing s ps with
+  | nil =>
+    simp only [State.admitAll, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨rfl, by simp⟩
+  | cons r rs ih =>
+    simp only [State.admitAll] at h
+    split at h
+    · simp at h
+    rename_i u p hu
+    split at h
+    · simp at h
+    rename_i v qs hv
+    simp only [Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    simp only [State.admit] at hu
+    split at hu
+    · simp at hu
+    rename_i hc
+    simp only [Bool.or_eq_true, not_or, Bool.not_eq_true] at hc
+    split at hu
+    · simp at hu
+    rename_i w hw
+    simp only [Option.some.injEq, Prod.mk.injEq] at hu
+    obtain ⟨rfl, rfl⟩ := hu
+    have e : w.time = s.time := by
+      split at hw
+      · exact pay_time hw
+      · simp only [Option.some.injEq] at hw; rw [hw]
+    obtain ⟨a, b⟩ := ih hv
+    refine ⟨a.trans e, fun x hx => ?_⟩
+    simp only [List.mem_cons] at hx
+    rcases hx with rfl | hx
+    · exact hc.2
+    · have := b x hx; simp only [e] at this; exact this
+
+theorem transfers_time {c : Chain} (l : List (Transfer n)) {s s' : State n}
+    (h : l.foldlM (State.transfer c) s = some s') : s'.time = s.time := by
+  induction l generalizing s with
+  | nil => simp at h; rw [h]
+  | cons t l ih =>
+    simp only [List.foldlM_cons, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+    obtain ⟨u, hu, h⟩ := h
+    refine (ih h).trans ?_
+    simp only [State.transfer] at hu
+    split at hu
+    · simp at hu
+    split at hu
+    · simp at hu
+    simp only [Option.some.injEq] at hu; subst hu; rfl
+
 /-! ## Joining -/
+
+theorem joinStep_time {c : Chain} {s s' : State n} {o : Option (Join n)}
+    (h : joinStep c s o = some s') :
+    s'.time = s.time ∧ ∀ j, o = some j → ∀ id ∈ ids j.programs, id.expired s.time = false := by
+  cases o with
+  | none => simp only [joinStep, Option.some.injEq] at h; subst h; exact ⟨rfl, by simp⟩
+  | some j =>
+    simp only [joinStep] at h
+    split at h
+    · simp at h
+    rename_i u j' hu
+    split at h <;> simp at h
+    subst h
+    simp only [State.join] at hu
+    split at hu
+    · simp at hu
+    split at hu
+    · simp at hu
+    rename_i v ps hv
+    simp only [Option.some.injEq, Prod.mk.injEq] at hu
+    obtain ⟨rfl, -⟩ := hu
+    obtain ⟨a, b⟩ := admitAll_time _ hv
+    refine ⟨a, fun x hx id hid => ?_⟩
+    cases hx
+    simp only [ids, List.mem_map] at hid
+    obtain ⟨p, hp, rfl⟩ := hid
+    exact b p.request (List.mem_map_of_mem hp)
 
 theorem join_spec {c : Chain} {s s' : State n} {rs : List (Request n)} {j : Join n}
     (h : s.join c rs = some (s', j)) :

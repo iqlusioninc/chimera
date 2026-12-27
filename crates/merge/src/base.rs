@@ -70,6 +70,9 @@ const EARLY_BLOCKS: usize = 256;
 const MAX_POOL: usize = 4096;
 /// Most waiting payments of one account.
 const MAX_QUEUE: usize = 64;
+/// How far a block's time may be ahead of the local clock before a validator votes for it, in
+/// milliseconds.
+const MAX_AHEAD: u64 = 2000;
 /// How often to ask again for missing blocks, and to look for lane progress.
 const RETRY: Duration = Duration::from_millis(200);
 /// How often to send waiting transactions again, since peers may have been offline.
@@ -369,6 +372,8 @@ enum Unknown {
     Lane,
     /// The block, or one below it, breaks the rules.
     Invalid,
+    /// The block is from the future, going by the local clock.
+    Early,
 }
 
 struct Proposal {
@@ -582,11 +587,13 @@ impl Ledger {
     fn build(&mut self, parent: Digest) -> Result<Digest, Unknown> {
         let mut state = self.state(parent)?.clone();
         let (asset, transfers, requests) = (self.asset, &self.transfers, self.ranked());
+        let time = self.merger.now().max(state.time);
         let block = self.merger.with_partner(self.chain, |history, partner, lead| {
             let lane_height = history.height;
             if !state.settle(asset, history, lane_height) {
                 return Err(Unknown::Lane);
             }
+            state.begin(asset, time);
             // Only programs that both chains join can run. So follow the partner if it joined already.
             // Else begin with those that only one chain joined before, the most often missed first.
             let (idle, missed) = (state.idle(asset), history.missed());
@@ -685,9 +692,9 @@ impl Ledger {
                 }
             }
             let join = (!programs.is_empty()).then(|| state.lock(asset, programs));
-            state.height += 1;
-            let (height, state) = (state.height, state.commitment(self.checkpoint));
-            Ok(Block { chain: asset, parent, height, lane_height, transfers, calls, join, state })
+            let (chain, height) = (asset, state.height);
+            let state = state.commitment(self.checkpoint);
+            Ok(Block { chain, parent, height, time, lane_height, transfers, calls, join, state })
         })?;
         let digest = block.digest();
         self.arrived(block, true);
@@ -696,8 +703,14 @@ impl Ledger {
 
     /// Whether the block may be voted for. An error means it is too early to tell.
     fn check(&mut self, parent: Digest, block: Digest) -> Result<bool, Unknown> {
-        if self.block(block)?.parent != parent {
+        let now = self.merger.now();
+        let known = self.block(block)?;
+        if known.parent != parent {
             return Ok(false);
+        }
+        // The time of a finalized block is not checked again. A quorum has done that.
+        if known.time > now.saturating_add(MAX_AHEAD) {
+            return Err(Unknown::Early);
         }
         match self.state(block) {
             Ok(_) => Ok(true),
@@ -1032,7 +1045,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                     Unknown::Missing(digest) => {
                         missing.insert(digest);
                     }
-                    Unknown::Lane => {}
+                    Unknown::Lane | Unknown::Early => {}
                     Unknown::Invalid => error!("finalized block is invalid"),
                 }
             };
@@ -1613,6 +1626,40 @@ mod tests {
             let picked = joined(&next(&mut ledger));
             assert!(picked.contains(&ids[often]) && !picked.contains(&ids[1 - often]));
         }
+    }
+
+    #[test]
+    fn blocks_follow_the_clock() {
+        let clock = Arc::new(Mutex::new(SystemTime::UNIX_EPOCH));
+        let set = |ms| *clock.lock().unwrap() = SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        let (time, mut ledger) = (clock.clone(), ledger());
+        let host = Host {
+            now: Box::new(move || *time.lock().unwrap()),
+            connect: Box::new(|_| {}),
+            patience: Duration::ZERO,
+        };
+        let verifiers = [Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0));
+        ledger.merger = Merger::new(host, verifiers, Sha256::hash(&[b"lane"]));
+        set(10_000);
+        extend(&mut ledger, 1);
+        assert_eq!(ledger.states[&ledger.finalized].time, 10_000);
+        // A slow clock does not turn back time.
+        set(9000);
+        let parent = ledger.finalized;
+        let block = next(&mut ledger);
+        assert_eq!(block.time, 10_000);
+
+        let mut check = |time| {
+            let block = Block { time, ..block.clone() };
+            let digest = block.digest();
+            ledger.arrived(block, true);
+            ledger.check(parent, digest)
+        };
+        assert_eq!(check(9999), Ok(false), "before its parent");
+        assert_eq!(check(9000 + MAX_AHEAD), Ok(true));
+        assert_eq!(check(9001 + MAX_AHEAD), Err(Unknown::Early));
+        set(9001);
+        assert_eq!(check(9001 + MAX_AHEAD), Ok(true), "the time has come");
     }
 
     /// Chain A does not lock accounts for a partner that is down.

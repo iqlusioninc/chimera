@@ -13,7 +13,10 @@ use commonware_runtime::{
     Clock as _, Runner as _,
     deterministic::{self, Context},
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime},
+};
 
 const LIMIT: Duration = Duration::from_secs(90);
 
@@ -158,6 +161,13 @@ fn only_locked_accounts_wait_for_a_dead_partner() {
         assert!(world.wait(Chain::A, LIMIT, |s, _| s.balance(&shop) == 3).await);
 
         world.request(&arbitrage(110, 1));
+        // This one does not wait that long.
+        let now = context.current().duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        let Request { ops, .. } = arbitrage(110, 2);
+        let expires = Some(now.as_millis() as u64 + 60_000);
+        let keys = [&u.pool, &u.maker, &u.carol];
+        let brief = Request::sign_until(ops, 2, None, expires, &keys, |_| false);
+        world.request(&brief);
         for _ in 0..60 {
             context.sleep(Duration::from_secs(5)).await;
             let views = world.views(Chain::A);
@@ -176,6 +186,8 @@ fn only_locked_accounts_wait_for_a_dead_partner() {
         for chain in Chain::ALL {
             assert!(world.wait(chain, LIMIT, ran).await);
         }
+        assert!(world.views(Chain::A).iter().all(|(s, _)| s.balance(&u.pool.id()) == 789));
+        assert!(Chain::ALL.iter().all(|c| !world.views(*c)[0].0.done(&brief.id())));
         assert_eq!(world.views(Chain::A)[0].1.closed, world.views(Chain::B)[0].1.closed);
         assert_supply(&world);
     });

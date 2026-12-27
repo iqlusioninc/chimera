@@ -309,6 +309,7 @@ mod tests {
             chain: Asset::A,
             parent,
             height,
+            time: 0,
             lane_height: 0,
             transfers: vec![],
             calls: vec![],
@@ -400,6 +401,7 @@ mod tests {
             chain: Asset::A,
             parent: good.manifest.headers[0].digest(),
             height: 21,
+            time: 0,
             lane_height: 0,
             state: None,
         };

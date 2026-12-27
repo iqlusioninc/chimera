@@ -21,14 +21,19 @@ theorem settle_spec {c : Chain} {h : History n} {s s' : State n} {k : Nat}
 theorem execute_inv {c : Chain} {h : History n} {s s' : State n} {b : Block n}
     (he : s.execute c h b = some s') : ∃ m t,
       s.settle c h b.laneHeight = some m ∧
-      b.transfers.foldlM (State.transfer c) { m with height := m.height + 1 } = some t ∧
-      joinStep c t b.join = some s' := by
+      b.transfers.foldlM (State.transfer c) (m.begin c b.time) = some t ∧
+      joinStep c t b.join = some s' ∧ m.time ≤ b.time := by
   simp only [State.execute] at he
   split at he
   · simp at he
   simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at he
-  obtain ⟨m, hm, t, ht, hj⟩ := he
-  exact ⟨m, t, hm, ht, hj⟩
+  obtain ⟨m, hm, he⟩ := he
+  split at he
+  · simp at he
+  rename_i hl
+  simp only [Option.bind_eq_some_iff] at he
+  obtain ⟨t, ht, hj⟩ := he
+  exact ⟨m, t, hm, ht, hj, Nat.not_lt.mp hl⟩
 
 /-- A chain counts the joins that the merged blocks it applied have closed. -/
 def Counts (h : History n) (s : State n) : Prop :=
@@ -41,11 +46,11 @@ theorem execute_spec' {c : Chain} {h : History n} {s s' : State n} {b : Block n}
       (∀ id ∈ s.spent, id ∈ s'.spent) ∧
       ∀ j, b.join = some j → j.seq = closedBy c (h.effects.take b.laneHeight) + 1 ∧
         ∀ id ∈ ids j.programs, id ∉ s.spent := by
-  obtain ⟨m, t, hm, ht, hj⟩ := execute_inv he
+  obtain ⟨m, t, hm, ht, hj, _⟩ := execute_inv he
   obtain ⟨l1, _, rfl⟩ := settle_spec hm
   obtain ⟨t1, t2, t3, t4, t5, t6, _, _⟩ := transfers_spec _ ht
   obtain ⟨j1, j2, j3, _, _, _, _, j8⟩ := joinStep_spec hj
-  simp only at t1 t3 t5
+  simp only [State.begin] at t1 t3 t5
   obtain ⟨_, _, _, sp⟩ := advance_keeps c h s s.laneHeight (b.laneHeight - s.laneHeight)
   have cl : ∀ c', t.closed c' = closedBy c' (h.effects.take b.laneHeight) := fun c' => by
     rw [t3, advance_closed (hc c')]; congr 2; omega
@@ -172,7 +177,7 @@ theorem good_of_prefix {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat}
       have : done ++ b :: (l ++ rest) = past ++ rest := by rw [← e]; simp
       rw [this]; exact hf
     have ec := (execute_spec' g.counts hv).2.2.1
-    obtain ⟨m, t, hm, ht, hj⟩ := execute_inv hv
+    obtain ⟨m, t, hm, ht, hj, _⟩ := execute_inv hv
     obtain ⟨l1, _, rfl⟩ := settle_spec hm
     have hb : ∀ e, u.laneHeight ≤ e → e < u.laneHeight + (b.laneHeight - u.laneHeight) →
         ∀ r, (ofLane lane).effects[e]? = some (some r) → ∃ m, Backed c (ofLane lane) u e r m :=
@@ -183,7 +188,7 @@ theorem good_of_prefix {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat}
       (b.laneHeight - u.laneHeight)
     obtain ⟨_, t2, t3, t4, _, t6, t7, _⟩ := transfers_spec _ ht
     obtain ⟨_, j2, _, j4, j5, j6, j7, j8⟩ := joinStep_spec hj
-    simp only at t2 t3 t4
+    simp only [State.begin] at t2 t3 t4
     refine ⟨j6 (t7 ⟨i1.idle, fun j ho => ⟨(i1.held j ho).joined, (i1.held j ho).verified,
       (i1.held j ho).seq, (i1.held j ho).real⟩⟩), ec, ?_, ?_⟩
     · rw [j4, t6]; exact s1.trans g.supply
@@ -295,7 +300,7 @@ def Paid (key : Nat) (s : State n) : Prop := s.keyFee = key ∧ key * s.keys ≤
 
 theorem execute_paid {c : Chain} {h : History n} {key : Nat} {s s' : State n} {b : Block n}
     (he : s.execute c h b = some s') (hp : Paid key s) : Paid key s' := by
-  obtain ⟨m, t, hm, ht, hj⟩ := execute_inv he
+  obtain ⟨m, t, hm, ht, hj, _⟩ := execute_inv he
   obtain ⟨_, _, rfl⟩ := settle_spec hm
   obtain ⟨k1, k2, k3⟩ := advance_fees c h s s.laneHeight (b.laneHeight - s.laneHeight)
   obtain ⟨_, _, _, _, _, _, _, t1, t2, _⟩ := transfers_spec _ ht
@@ -303,7 +308,7 @@ theorem execute_paid {c : Chain} {h : History n} {key : Nat} {s s' : State n} {b
   have t1 : t.keyFee = s.keyFee := t1.trans k1
   have hu : Paid s.keyFee t := by
     refine ⟨t1, ?_⟩
-    simp only [State.keys, k1, k2, k3] at t2 hp ⊢; omega
+    simp only [State.keys, State.begin, k1, k2, k3] at t2 hp ⊢; omega
   cases e : b.join with
   | none => rw [e] at hj; simp only [joinStep, Option.some.injEq] at hj; exact hj ▸ hu
   | some j =>
@@ -343,6 +348,57 @@ theorem never_again {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat} {l
     (hl : run c (ofLane lane) s rest = some last) {id : Id n} (hs : id ∈ s.spent) :
     ∀ x ∈ rest, ∀ j, x.join = some j → id ∉ ids j.programs := fun x hx j hj hi =>
   (((run_spec (run_spec (counts_new _ _ _ _ _) hr).1 hl).2 x hx).2 j hj).2 id hi hs
+
+theorem advance_time (c : Chain) (h : History n) (s : State n) (k d : Nat) :
+    (s.advance c h k d).time = s.time := by
+  induction d with
+  | zero => rfl
+  | succ d ih =>
+    simp only [State.advance]
+    split
+    · exact ih
+    · exact ih
+
+theorem execute_time {c : Chain} {h : History n} {s s' : State n} {b : Block n}
+    (he : s.execute c h b = some s') : s.time ≤ b.time ∧ s'.time = b.time ∧
+      ∀ j, b.join = some j → ∀ id ∈ ids j.programs, id.expired b.time = false := by
+  obtain ⟨m, t, hm, ht, hj, hl⟩ := execute_inv he
+  obtain ⟨_, _, rfl⟩ := settle_spec hm
+  have a : t.time = b.time := transfers_time _ ht
+  obtain ⟨d, e⟩ := joinStep_time hj
+  simp only [advance_time] at hl
+  exact ⟨hl, d.trans a, a ▸ e⟩
+
+theorem expired_later {id : Id n} {t t' : Nat} (h : id.expired t = true) (ht : t ≤ t') :
+    id.expired t' = true := by
+  simp only [Id.expired, Option.any_eq_true, decide_eq_true_eq] at h ⊢
+  obtain ⟨e, h1, h2⟩ := h
+  exact ⟨e, h1, by omega⟩
+
+/-- **Expired programs do not run.** Once a block of a chain is later than a program allows, neither
+that block nor a later one joins it. So a merged block only runs it if both chains joined it in
+time. -/
+theorem expired_never_joins {c : Chain} {h : History n} {s last : State n} {b : Block n}
+    {rest : List (Block n)} (hr : run c h s (b :: rest) = some last) {id : Id n}
+    (hi : id.expired b.time = true) :
+    ∀ x ∈ b :: rest, ∀ j, x.join = some j → id ∉ ids j.programs := by
+  induction rest generalizing s b with
+  | nil =>
+    obtain ⟨u, hu, _⟩ := run_cons.mp hr
+    intro x hx j hj hm
+    simp only [List.mem_singleton] at hx; subst hx
+    have := (execute_time hu).2.2 j hj id hm
+    rw [hi] at this; cases this
+  | cons b' rest ih =>
+    obtain ⟨u, hu, hr⟩ := run_cons.mp hr
+    obtain ⟨_, e, f⟩ := execute_time hu
+    obtain ⟨v, hv, _⟩ := run_cons.mp hr
+    intro x hx j hj hm
+    simp only [List.mem_cons] at hx
+    rcases hx with rfl | hx
+    · have := f j hj id hm
+      rw [hi] at this; cases this
+    · exact ih hr (expired_later hi (e ▸ (execute_time hv).1)) x (by simpa using hx) j hj hm
 
 /-- `m` is the merged block at height `k`, and it fits the open joins. -/
 def Settles (lane : List (Merged n)) (k : Nat) (m : Merged n) : Prop :=

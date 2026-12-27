@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     str::FromStr,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// How long to wait for a program that runs on one chain. If it fails, nobody reports that.
@@ -43,7 +43,7 @@ fn name(asset: Asset) -> &'static str {
     }
 }
 
-/// Who pays for a program, whether it succeeds or not.
+/// Who pays for a program, whether it succeeds or not, and how long it may wait.
 #[derive(clap::Args, Clone, Debug)]
 pub struct FeeArgs {
     /// User who pays both chains, each in its own asset.
@@ -56,12 +56,15 @@ pub struct FeeArgs {
     /// The same for chain B.
     #[arg(long)]
     pub bid_b: Option<u64>,
+    /// Seconds after which no chain starts the program any more. 0 if it may wait forever.
+    #[arg(long, default_value_t = 600)]
+    pub expires_in: u64,
 }
 
 impl FeeArgs {
     /// Pays the least that is possible.
     pub fn least(payer: &str) -> Self {
-        Self { payer: payer.into(), bid_a: None, bid_b: None }
+        Self { payer: payer.into(), bid_a: None, bid_b: None, expires_in: 600 }
     }
 }
 
@@ -246,18 +249,25 @@ impl Client {
         let steps = ops.iter().map(|text| self.op(text.as_ref())).collect::<Result<_>>()?;
         // Signs only for those who have to agree.
         let least = |chain| self.network.markets.get(name(chain)).map_or(0, |m| m.min_bid);
+        let expires = match fee.expires_in {
+            0 => None,
+            seconds => {
+                let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis();
+                Some((now as u64).saturating_add(seconds.saturating_mul(1000)))
+            }
+        };
         let fee = Fee {
             payer: self.public(&fee.payer)?,
             bid_a: fee.bid_a.unwrap_or(least(Asset::A)),
             bid_b: fee.bid_b.unwrap_or(least(Asset::B)),
         };
         let keys: Vec<_> = self.users.values().collect();
-        let unsigned = Request { ops: steps, nonce: 0, fee: None, signatures: Vec::new() };
+        let unsigned = Request { ops: steps, nonce: 0, fee: None, expires, signatures: Vec::new() };
         let chains: BTreeSet<_> = unsigned.footprint().into_iter().map(|(c, _)| c).collect();
         let known = self.known(chains);
-        let request = Request::sign_known(unsigned.ops, rand::random(), Some(fee), &keys, |user| {
-            known.contains(&hex(&user.encode()))
-        });
+        let known = |user: &UserId| known.contains(&hex(&user.encode()));
+        let (ops, nonce) = (unsigned.ops, rand::random());
+        let request = Request::sign_until(ops, nonce, Some(fee), expires, &keys, known);
         if let Some(chain) = request.local() {
             self.post(chain, "/merge", &request)?;
             return Ok(request);
@@ -293,24 +303,32 @@ impl Client {
             return Ok(match ran {
                 Ok(()) => format!("The program took effect on chain {}.", name(chain)),
                 Err(_) => {
-                    "The program did not run. A step failed, or it bids or pays too little.".into()
+                    "The program did not run. A step failed, it expired, or it bids or pays too little.".into()
                 }
             });
         }
-        let mut results = Vec::new();
+        // A chain without an open join that is past the time never joins it again, so no merged block
+        // can run it, even if the partner is down.
+        let missed = |view: &ChainStatus| {
+            request.expired(view.time) && !view.joining && !view.merges.contains_key(&id)
+        };
+        let (mut results, mut expired) = (Vec::new(), false);
         wait(limit, || {
-            let views = [self.views(Asset::A), self.views(Asset::B)].concat();
+            let views = [self.views(Asset::A), self.views(Asset::B)];
+            expired = views.iter().any(|v| !v.is_empty() && v.iter().all(missed));
+            let views = views.concat();
             results = views.iter().map(|v| v.merges.get(&id).copied()).collect();
-            !results.is_empty() && results.iter().all(Option::is_some)
+            expired || !results.is_empty() && results.iter().all(Option::is_some)
         })
         .with_context(|| {
             if results.iter().all(Option::is_none) {
-                return format!(
-                    "merge {id} is still waiting. It can run later without paying again"
-                );
+                return format!("merge {id} is still waiting. It can run later, unless it expires");
             }
             format!("merge {id} is not settled everywhere: {results:?}")
         })?;
+        if expired {
+            return Ok("The merge expired before both chains joined it.".into());
+        }
         let executed = results.iter().filter(|r| **r == Some(true)).count();
         match executed {
             0 => Ok("The merge had no effect: a step failed, or one chain refused it.".into()),

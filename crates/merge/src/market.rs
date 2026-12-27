@@ -369,7 +369,13 @@ mod tests {
 
     /// Runs a program over both chains at once.
     fn run(states: &mut [State; 2], ops: &[Op]) -> bool {
-        let request = Request { ops: ops.to_vec(), nonce: 0, fee: None, signatures: Vec::new() };
+        let request = Request {
+            ops: ops.to_vec(),
+            nonce: 0,
+            fee: None,
+            expires: None,
+            signatures: Vec::new(),
+        };
         let view = request.footprint().into_iter().map(|key| {
             let value = states[key.0 as usize].get(&key.1);
             (key, value)
@@ -776,6 +782,43 @@ mod tests {
         // For two new keys, this would wrap around to nothing.
         free.key_fee = 1 << 63;
         assert_eq!(free.price(Asset::A, &program(1, 0)), None);
+    }
+
+    #[test]
+    fn expired_programs_do_not_run() {
+        let accounts = [[(user(1), 100), (user(2), 100)].into(), BTreeMap::new()];
+        let charges = Contracts { min_bid: 1, ..Contracts::default() };
+        let [mut start, _] = genesis(&accounts, &[charges, Contracts::default()]).unwrap();
+        let sign = |chain, expires| {
+            let step = |chain, account| Op::Require { chain, asset: chain, account, at_least: 0 };
+            let ops = vec![step(Asset::A, user(2)), step(chain, user(2))];
+            let fee = Some(Fee { payer: user(1), bid_a: 1, bid_b: 0 });
+            Request::sign_until(ops, 0, fee, expires, &[&key(1), &key(2)], |_| false)
+        };
+        assert!(start.begin(Asset::A, 1000));
+        assert!(!start.clone().begin(Asset::A, 999), "time does not go back");
+        for (expires, runs) in [(None, true), (Some(1000), true), (Some(999), false)] {
+            let (call, merge) = (sign(Asset::A, expires), sign(Asset::B, expires));
+            let refusal = start.preview(Asset::A, &call).err();
+            assert_eq!(refusal, (!runs).then_some(Refusal::Expired));
+            assert_eq!(start.clone().call(Asset::A, &call), runs);
+            assert_eq!(start.ready(Asset::A, &merge), runs);
+            assert_eq!(start.clone().join(Asset::A, vec![merge]).is_some(), runs);
+        }
+
+        // Nobody can change when it expires.
+        let mut later = sign(Asset::B, Some(999));
+        later.expires = Some(2000);
+        assert!(start.clone().join(Asset::A, vec![later]).is_none());
+
+        // A chain keeps the tries of an open join, and then forgets those that are over.
+        let merge = sign(Asset::B, Some(1500));
+        assert!(start.join(Asset::A, vec![merge.clone()]).is_some());
+        assert!(start.begin(Asset::A, 1501));
+        assert!(start.tries.contains_key(&merge.id()));
+        start.closed[0] = 1;
+        assert!(start.begin(Asset::A, 1501));
+        assert!(start.tries.is_empty() && !start.ready(Asset::A, &merge));
     }
 
     #[test]

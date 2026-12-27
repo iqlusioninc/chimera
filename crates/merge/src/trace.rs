@@ -39,6 +39,7 @@ impl Certificate {
             chain: Asset::A,
             parent: Sha256::hash(&[b"any"]),
             height: 1,
+            time: 0,
             lane_height: 0,
             transfers: vec![],
             calls: vec![],
@@ -55,6 +56,7 @@ impl Certificate {
             chain,
             parent,
             height: 1,
+            time: 0,
             lane_height: 0,
             transfers: vec![],
             calls: vec![],
@@ -170,7 +172,8 @@ impl<'a> World<'a> {
             bid_b: self.r.random_range(0..=3),
         });
         let keys: Vec<_> = self.keys.iter().collect();
-        let mut request = Request::sign_paid(ops, nonce, fee, &keys);
+        let expires = self.r.random_ratio(1, 3).then(|| self.r.random_range(0..40));
+        let mut request = Request::sign_until(ops, nonce, fee, expires, &keys, |_| false);
         if self.r.random_ratio(1, 10) {
             let at = self.r.random_range(0..request.signatures.len());
             request.signatures[at].signature = self.keys[0].sign(b"other", b"message");
@@ -216,10 +219,11 @@ impl<'a> World<'a> {
             Some(fee) => out.extend([1, self.index(&fee.payer), fee.bid_a, fee.bid_b]),
             None => out.push(0),
         }
+        out.extend(request.expires.map_or(vec![0], |expires| vec![1, expires]));
         // Whose signatures are valid. Signing again gives the same signature.
         let all: Vec<_> = self.keys.iter().collect();
-        let honest =
-            Request::sign_paid(request.ops.clone(), request.nonce, request.fee.clone(), &all);
+        let Request { ops, nonce, fee, expires, .. } = request.clone();
+        let honest = Request::sign_until(ops, nonce, fee, expires, &all, |_| false);
         let owners = request.owners();
         assert_eq!(owners.len(), request.signatures.len());
         let signatures = honest.signatures.iter().zip(&request.signatures);
@@ -254,7 +258,8 @@ impl<'a> World<'a> {
     }
 
     fn show_block(&self, block: &Block) -> Vec<u64> {
-        let mut out = vec![block.chain as u64, block.lane_height, block.transfers.len() as u64];
+        let mut out =
+            vec![block.chain as u64, block.time, block.lane_height, block.transfers.len() as u64];
         for t in &block.transfers {
             let (from, to) = (self.index(&t.from), self.index(&t.to));
             let signed = u64::from(t.verify());
@@ -270,12 +275,12 @@ impl<'a> World<'a> {
         let locked = |a: &UserId| state.locks.contains(&Slot::Native(*a));
         let mut out: Vec<u64> = accounts.iter().map(|a| state.balance(a)).collect();
         out.extend(accounts.iter().map(|a| u64::from(locked(a))));
-        out.extend([state.lane_height, state.height]);
+        out.extend([state.lane_height, state.height, state.time]);
         out.extend(accounts.iter().map(|a| state.nonce(a)));
         out.extend(accounts.iter().map(|a| u64::from(state.keys().contains(a))));
         out.extend([state.joined, state.closed[0], state.closed[1], state.get(&Slot::Fees)]);
         for id in self.requests.iter().map(Request::id) {
-            let tries = state.tries.get(&id).copied().unwrap_or(0);
+            let tries = state.tries.get(&id).map_or(0, |(tries, _)| *tries);
             out.extend([u64::from(tries), u64::from(state.done(&id))]);
         }
         out
@@ -289,7 +294,7 @@ impl<'a> World<'a> {
     // Steps.
 
     /// Programs that a chain might join, best bid first. Often those of the partner's last join.
-    fn random_batch(&mut self, chain: Chain) -> Vec<Request> {
+    fn random_batch(&mut self, chain: Chain, time: u64) -> Vec<Request> {
         let partner = self.joined[1 - chain.index()].last().cloned();
         let mut batch: Vec<_> = match partner {
             Some(join) if self.r.random_ratio(2, 3) => {
@@ -307,7 +312,7 @@ impl<'a> World<'a> {
         }
         // Chain A never learns of some requests, so that chain B gives up on them.
         batch.retain(|request| {
-            let usable = !state.done(&request.id()) && request.verify();
+            let usable = !state.done(&request.id()) && !request.expired(time) && request.verify();
             (chain == Chain::B || request.nonce % 3 != 0) && (usable || self.r.random_ratio(1, 10))
         });
         batch.sort_by_key(Request::rank);
@@ -318,7 +323,7 @@ impl<'a> World<'a> {
     }
 
     fn try_join(&mut self, chain: Chain) {
-        let batch = self.random_batch(chain);
+        let batch = self.random_batch(chain, self.states[chain.index()].time);
         let requests = batch.iter().flat_map(|r| self.show_request(r)).collect();
         let join = self.states[chain.index()].clone().join(chain.into(), batch.clone());
         let output = join.map_or(vec![0], |join| [vec![1], self.show_join(&join)].concat());
@@ -337,6 +342,13 @@ impl<'a> World<'a> {
         }
         let mut next = state.clone();
         next.settle(asset, &history, lane_height);
+        let past = self.r.random_ratio(1, 30);
+        let time = if past {
+            state.time.saturating_sub(1)
+        } else {
+            state.time + self.r.random_range(0..=3)
+        };
+        next.begin(asset, time);
         let mut transfers = Vec::new();
         for _ in 0..self.r.random_range(0..3) {
             let transfer = self.random_transfer(asset, &next);
@@ -351,7 +363,10 @@ impl<'a> World<'a> {
                 transfers.push(transfer);
             }
         }
-        let batch = self.random_batch(chain);
+        let batch = self.random_batch(chain, time);
+        if batch.iter().any(|request| request.expired(time)) {
+            self.saw("expired program offered");
+        }
         let mut join = next.join(asset, batch);
         if let Some(join) = join.as_mut().filter(|_| self.r.random_ratio(1, 15)) {
             match self.r.random_range(0..3) {
@@ -365,22 +380,31 @@ impl<'a> World<'a> {
             chain: if wrong { ASSETS[1 - chain.index()] } else { asset },
             parent: Sha256::hash(&[b"any"]),
             height: state.height + 1,
+            time,
             lane_height,
             transfers,
             calls: vec![],
             join,
             state: None,
         };
-        let result = state.execute(asset, &history, &block);
+        let result = state.clone().execute(asset, &history, &block);
         let output = match &result {
             Some(state) => [vec![1], self.show_state(state)].concat(),
             None => vec![0],
         };
         self.record("B", &[vec![chain.index() as u64], self.show_block(&block)], &output);
+        if time < state.time {
+            self.saw("time went backwards");
+        }
         if let Some(state) = result {
             self.saw("block accepted");
+            let before = &self.states[chain.index()].tries;
+            let gone = before.iter().filter(|(id, _)| !state.tries.contains_key(id));
+            if gone.filter(|(id, _)| !state.done(id)).count() > 0 {
+                self.saw("tries forgotten");
+            }
             for program in block.join.iter().flat_map(|join| &join.programs) {
-                let again = state.tries[&program.request.id()] > 1;
+                let again = state.tries[&program.request.id()].0 > 1;
                 self.saw(if again { "program joined again" } else { "program paid" });
             }
             self.states[chain.index()] = state;
@@ -514,7 +538,7 @@ impl<'a> World<'a> {
 fn trace() {
     let certificate = Certificate::new();
     let (mut text, mut coverage) = (String::new(), BTreeMap::<_, usize>::new());
-    for seed in 0..100 {
+    for seed in 0..150 {
         let mut world = World::new(seed, &certificate);
         for _ in 0..200 {
             world.step();
@@ -524,7 +548,7 @@ fn trace() {
             *coverage.entry(what).or_default() += count;
         }
     }
-    let cases = coverage.len() == 16 && coverage.values().all(|n| *n >= 50);
+    let cases = coverage.len() == 19 && coverage.values().all(|n| *n >= 50);
     assert!(cases, "the traces miss cases: {coverage:?}");
     if let Some(dir) = std::env::var_os("CHIMERA_TRACE_DIR") {
         std::fs::write(std::path::Path::new(&dir).join("merges"), text).unwrap();

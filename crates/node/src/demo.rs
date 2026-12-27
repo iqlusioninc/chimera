@@ -146,6 +146,10 @@ fn scenario(dir: &Path, processes: &mut Processes) -> Result<()> {
     let settled = |v: &crate::run::ChainStatus| v.merges.contains_key(&hex(&request.id()));
     ensure!(!client.views(Asset::A).iter().any(settled), "the merge must stay in line");
     say("chain A aborted the merge by itself and unlocked the accounts. The merge stays in line");
+    let brief = FeeArgs { expires_in: 1, ..FeeArgs::least("dave") };
+    let result = client.outcome(&client.merge(&arbitrage, &brief)?, LIMIT)?;
+    ensure!(result.contains("expired"), "nobody can run this: {result}");
+    say("another merge that could only wait for one second expired without paying");
 
     for i in 5..8 {
         processes.start(i)?;

@@ -24,8 +24,13 @@ inductive Op (n : Nat) where
   | require (asset : Chain) (account : Fin n) (atLeast : Nat)
 deriving DecidableEq
 
-/-- `Request::id`: the program, the nonce, the payer and both bids. -/
-abbrev Id (n : Nat) := List (Op n) × Nat × Option (Fin n) × Nat × Nat
+/-- `Request::id`: the program, the nonce, the payer, both bids and when it expires. -/
+abbrev Id (n : Nat) := List (Op n) × Nat × Option (Fin n) × Nat × Nat × Option Nat
+
+instance : DecidableEq (Id n) :=
+  have : DecidableEq (Option (Fin n) × Nat × Nat × Option Nat) := inferInstance
+  have : DecidableEq (Nat × Option (Fin n) × Nat × Nat × Option Nat) := inferInstance
+  instDecidableEqProd
 
 /-- `Request`, with its `Fee`. Without a payer, Rust counts the bids as zero. -/
 structure Request (n : Nat) where
@@ -34,10 +39,14 @@ structure Request (n : Nat) where
   payer : Option (Fin n)
   bidA : Nat
   bidB : Nat
+  expires : Option Nat
   signers : List (Fin n)
 deriving DecidableEq
 
-def Request.id (r : Request n) : Id n := (r.ops, r.nonce, r.payer, r.bidA, r.bidB)
+def Request.id (r : Request n) : Id n := (r.ops, r.nonce, r.payer, r.bidA, r.bidB, r.expires)
+
+/-- `Request::expired`, which only depends on the id. -/
+def Id.expired (time : Nat) (id : Id n) : Bool := id.2.2.2.2.2.any (· < time)
 
 def Op.touches (c : Chain) (a : Fin n) : Op n → Bool
   | .move x s d _ => x == c && (s == a || d == a)
@@ -213,6 +222,7 @@ structure Transfer (n : Nat) where
 /-- `Block`, without its parent, and without programs that only concern one chain. -/
 structure Block (n : Nat) where
   chain : Chain
+  time : Nat
   laneHeight : Nat
   transfers : List (Transfer n)
   join : Option (Join n)
@@ -233,10 +243,11 @@ structure State (n : Nat) where
   minFee : Nat
   keyFee : Nat
   known : Fin n → Bool
+  time : Nat
 
 /-- `State::new`. -/
 def State.new (balance : Fin n → Nat) (minBid minFee keyFee : Nat) : State n :=
-  ⟨balance, none, 0, 0, 0, fun _ => 0, [], [], fun _ => 0, 0, minBid, minFee, keyFee, fun _ => false⟩
+  ⟨balance, none, 0, 0, 0, fun _ => 0, [], [], fun _ => 0, 0, minBid, minFee, keyFee, fun _ => false, 0⟩
 
 def update {α : Type} (f : Fin n → α) (a : Fin n) (x : α) : Fin n → α :=
   fun i => if i = a then x else f i
@@ -288,7 +299,7 @@ def maxTries : Nat := 3
 
 /-- `State::admit`. -/
 def State.admit (c : Chain) (s : State n) (r : Request n) : Option (State n × Program n) :=
-  if s.spent.contains r.id || !r.verify then none
+  if s.spent.contains r.id || !r.verify || r.id.expired s.time then none
   else
     let tries := s.tries.count r.id
     match if tries = 0 then s.pay c r else some s with
@@ -346,13 +357,22 @@ def joinStep (c : Chain) (s : State n) : Option (Join n) → Option (State n)
     | none => none
     | some (s, j') => if j' = j then some s else none
 
+/-- `State::begin`, for a time that is not before the last block's. -/
+def State.begin (c : Chain) (s : State n) (time : Nat) : State n :=
+  { s with
+    height := s.height + 1
+    time
+    tries := if s.joined = s.closed c then s.tries.filter (!Id.expired time ·) else s.tries }
+
 /-- `State::execute`. -/
 def State.execute (c : Chain) (h : History n) (s : State n) (b : Block n) : Option (State n) :=
   if b.chain != c then none
   else do
     let s ← s.settle c h b.laneHeight
-    let s ← b.transfers.foldlM (State.transfer c) { s with height := s.height + 1 }
-    joinStep c s b.join
+    if b.time < s.time then none
+    else do
+      let s ← b.transfers.foldlM (State.transfer c) (s.begin c b.time)
+      joinStep c s b.join
 
 /-- Accounts after a list of blocks, or `none` if one of them is invalid. -/
 def run (c : Chain) (h : History n) (s : State n) (blocks : List (Block n)) : Option (State n) :=
