@@ -106,6 +106,7 @@ Take a chain within its fault limit. Its partner can be faulty as a whole.
 | `payments_are_paid` | A chain collects the fee of every payment in a block, and none is below its minimum. |
 | `keys_are_paid` | In every state that a chain can reach, it has collected the price of every key it keeps. |
 | `never_again` | Once a chain has applied the merged block that settles a request, it never joins it again. |
+| `expired_never_joins` | Once a block of a chain is later than a program allows, neither that block nor a later one joins it. |
 | `can_abort_alone` | A chain's own open join is all it needs for a valid abort. |
 | `lagging_agrees` | Learning more merged blocks never changes accounts already computed. |
 | `lanes_agree` | `cross_agreement` provides the agreement that `merge_is_atomic` assumes. |
@@ -166,6 +167,7 @@ join it proves, a digest to what it identifies, and a signature list to who vali
   The Rust code can skip old blocks or remove them, but then never votes on them again. It logs where
   it continues before it votes on later blocks or removes anything.
 - Signatures, digests, certificate checks, networking, and the storage library.
+- Clocks. The proofs only use that the time in a chain's blocks never goes back.
 - Choosing what goes into blocks and when to abort. A faulty leader can delay a merge that would have
   succeeded.
 - How long a decision takes, and progress of merges beyond the lane's blocks: that the base chains

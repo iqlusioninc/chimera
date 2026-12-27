@@ -56,6 +56,10 @@ pub struct Status {
 pub struct ChainStatus {
     /// Blocks applied.
     pub height: u64,
+    /// Time of the last block, in milliseconds since 1970.
+    pub time: u64,
+    /// Whether the chain has joined a merge that is not decided.
+    pub joining: bool,
     /// Merged blocks applied.
     pub merged_height: u64,
     /// Height of the last state sync, or zero. The validator never saw some of the blocks before.
@@ -130,6 +134,8 @@ fn status(validator: &Validator) -> Status {
         let applied = history.resolutions.range(..=state.lane_height);
         let status = ChainStatus {
             height: state.height,
+            time: state.time,
+            joining: !state.idle(chain.into()),
             merged_height: state.lane_height,
             synced_height: base.synced(),
             accounts: users.into_iter().map(|k| (hex(&k.encode()), account(k))).collect(),

@@ -513,6 +513,8 @@ record!(
         nonce: u64 = (),
         /// Who pays for it, and how much. Higher bids go first.
         fee: Option<Fee> = (),
+        /// No chain runs or joins the program in a block with a later time, in milliseconds since 1970.
+        expires: Option<u64> = (),
         /// Keys and signatures of the payer and every user whose balance the program touches, in the
         /// order of their ids.
         signatures: Vec<Witness> = (RangeCfg::from(..=2 * MAX_OPS + 1), ()),
@@ -551,6 +553,8 @@ record!(
         parent: Digest = (),
         /// Number of blocks up to this one.
         height: u64 = (),
+        /// When the leader proposed it, in milliseconds since 1970. Never less than below.
+        time: u64 = (),
         /// Merged blocks up to this lane height have been applied.
         lane_height: u64 = (),
         /// Payments.
@@ -573,6 +577,8 @@ record!(
         parent: Digest = (),
         /// Number of blocks up to this one.
         height: u64 = (),
+        /// When the leader proposed it, in milliseconds since 1970. Never less than below.
+        time: u64 = (),
         /// Merged blocks up to this lane height have been applied.
         lane_height: u64 = (),
         /// Digest of the transactions.
@@ -722,7 +728,23 @@ impl Request {
         keys: &[&PrivateKey],
         known: impl Fn(&UserId) -> bool,
     ) -> Self {
-        let mut request = Self { ops, nonce, fee, signatures: Vec::new() };
+        Self::sign_until(ops, nonce, fee, None, keys, known)
+    }
+
+    /// Like [`Self::sign_known`], for a program that expires.
+    ///
+    /// # Panics
+    ///
+    /// If a key is missing.
+    pub fn sign_until(
+        ops: Vec<Op>,
+        nonce: u64,
+        fee: Option<Fee>,
+        expires: Option<u64>,
+        keys: &[&PrivateKey],
+        known: impl Fn(&UserId) -> bool,
+    ) -> Self {
+        let mut request = Self { ops, nonce, fee, expires, signatures: Vec::new() };
         let terms = request.terms();
         for owner in request.owners() {
             let key = keys.iter().find(|k| k.id() == owner).expect("a key per user");
@@ -732,7 +754,12 @@ impl Request {
     }
 
     fn terms(&self) -> Vec<u8> {
-        terms(b"merge", &(self.ops.clone(), self.nonce, self.fee.clone()))
+        terms(b"merge", &(self.ops.clone(), self.nonce, self.fee.clone(), self.expires))
+    }
+
+    /// Whether it is too late to run it in a block with this time.
+    pub fn expired(&self, time: u64) -> bool {
+        self.expires.is_some_and(|expires| expires < time)
     }
 
     /// Digest that identifies the request, whatever its signatures.
@@ -877,6 +904,7 @@ impl Block {
             chain: self.chain,
             parent: self.parent,
             height: self.height,
+            time: self.time,
             lane_height: self.lane_height,
             body: Sha256::hash(&[b"chimera-merge-body", body.as_ref()]),
             state: self.state,

@@ -126,8 +126,10 @@ def op : Parse (Merge.Op n) := do
 def request : Parse (Merge.Request n) := do
   let ops ← many op
   let nonce ← next
-  if (← next) == 0 then return ⟨ops, nonce, none, 0, 0, ← many account⟩
-  else return ⟨ops, nonce, some (← account), ← next, ← next, ← many account⟩
+  let (payer, bidA, bidB) ← if (← next) == 0 then pure (none, 0, 0)
+    else pure (some (← account), ← next, ← next)
+  let expires ← if (← next) == 0 then pure none else some <$> next
+  return ⟨ops, nonce, payer, bidA, bidB, expires, ← many account⟩
 
 def join : Parse (Merge.Join n) := do
   return ⟨← next, ← many (do return ⟨← request, (← next) == 1⟩),
@@ -150,7 +152,7 @@ def showState (c : Chain) (s : Merge.State n) : List Nat :=
   let all := List.finRange n
   let tries := s.tries.map (·.2.1)
   let spent := s.spent.map (·.2.1)
-  all.map s.balance ++ all.map (fun a => flag (s.locks c a)) ++ [s.laneHeight, s.height]
+  all.map s.balance ++ all.map (fun a => flag (s.locks c a)) ++ [s.laneHeight, s.height, s.time]
     ++ all.map s.nonce ++ all.map (fun a => flag (s.known a)) ++ [s.joined, s.closed .A, s.closed .B, s.fees]
     ++ (List.range requests).flatMap fun i => [tries.count i, flag (spent.contains i)]
 
@@ -160,6 +162,7 @@ def showJoin (j : Merge.Join n) : List Nat :=
       | .move c a b x => [0, if c = .A then 0 else 1, a.val, b.val, x]
       | .require c a x => [1, if c = .A then 0 else 1, a.val, x])
     ++ [r.nonce] ++ (match r.payer with | none => [0] | some p => [1, p.val, r.bidA, r.bidB])
+    ++ (match r.expires with | none => [0] | some e => [1, e])
     ++ counted (r.signers.map (·.val))
   j.seq :: counted' (j.programs.map fun p => request p.request ++ [flag p.last])
     ++ counted' (j.locked.map fun p => [p.1.val, p.2])
@@ -206,7 +209,7 @@ def stepMerge (s : Chains) (tag : String) : Parse (Chains × List Nat) := do
       [h.effects.length, closed.1, closed.2] ++ result)
   | "B" =>
     let c ← chain
-    let b : Merge.Block s.n := ⟨← chain, ← next, ← many transfer,
+    let b : Merge.Block s.n := ⟨← chain, ← next, ← next, ← many transfer,
       ← if (← next) == 0 then pure none else some <$> join⟩
     return match (s.state c).execute c (s.history c) b with
       | none => (s, [0])

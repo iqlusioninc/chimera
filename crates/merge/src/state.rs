@@ -23,12 +23,15 @@ pub struct State {
     pub lane_height: u64,
     /// Number of blocks applied.
     pub height: u64,
+    /// Time of the last block, in milliseconds since 1970.
+    pub time: u64,
     /// Number of joins that this chain made.
     pub(crate) joined: u64,
     /// Number of joins of each chain that those merged blocks closed.
     pub(crate) closed: [u64; 2],
-    /// How often this chain joined programs that are not settled yet. They have paid.
-    pub(crate) tries: BTreeMap<Digest, u8>,
+    /// How often this chain joined programs that are not settled yet, and when they expire. They have
+    /// paid.
+    pub(crate) tries: BTreeMap<Digest, (u8, Option<u64>)>,
     /// Requests that ran or failed.
     pub(crate) spent: BTreeSet<Digest>,
     nonces: BTreeMap<UserId, u64>,
@@ -55,6 +58,8 @@ pub enum Refusal {
     Repeated,
     /// A merge has locked something it needs.
     Locked,
+    /// It is too late for it.
+    Expired,
     /// A step fails, or it is not for this chain.
     Failed,
 }
@@ -66,6 +71,7 @@ impl Default for State {
             locks: BTreeSet::new(),
             lane_height: 0,
             height: 0,
+            time: 0,
             joined: 0,
             closed: [0; 2],
             tries: BTreeMap::new(),
@@ -88,6 +94,7 @@ impl Write for State {
         self.locks.write(buf);
         self.lane_height.write(buf);
         self.height.write(buf);
+        self.time.write(buf);
         self.joined.write(buf);
         (self.closed[0], self.closed[1]).write(buf);
         self.tries.write(buf);
@@ -109,6 +116,7 @@ impl EncodeSize for State {
             + self.locks.encode_size()
             + self.lane_height.encode_size()
             + self.height.encode_size()
+            + self.time.encode_size()
             + self.joined.encode_size()
             + (self.closed[0], self.closed[1]).encode_size()
             + self.tries.encode_size()
@@ -133,9 +141,10 @@ impl Read for State {
             locks: BTreeSet::read_cfg(buf, &(any, ()))?,
             lane_height: u64::read(buf)?,
             height: u64::read(buf)?,
+            time: u64::read(buf)?,
             joined: u64::read(buf)?,
             closed: <(u64, u64)>::read_cfg(buf, &((), ()))?.into(),
-            tries: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
+            tries: BTreeMap::read_cfg(buf, &(any, ((), ((), ()))))?,
             spent: BTreeSet::read_cfg(buf, &(any, ()))?,
             nonces: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
             keys: Keys::read(buf)?,
@@ -266,6 +275,9 @@ impl State {
         if self.done(&request.id()) {
             return Err(Refusal::Repeated);
         }
+        if request.expired(self.time) {
+            return Err(Refusal::Expired);
+        }
         if footprint.iter().any(|(chain, _)| *chain != asset)
             || request.officials().any(|(role, user)| {
                 let holder = match role {
@@ -308,24 +320,26 @@ impl State {
     /// Whether the next join may contain this program, as far as this chain is concerned.
     pub fn ready(&self, asset: Asset, request: &Request) -> bool {
         let id = request.id();
-        !self.done(&id) && (self.tries.contains_key(&id) || self.pay(asset, request).is_some())
+        !self.done(&id)
+            && !request.expired(self.time)
+            && (self.tries.contains_key(&id) || self.pay(asset, request).is_some())
     }
 
     /// Charges a program for the next join. If the other chain left it out before, it has paid.
     pub(crate) fn admit(&mut self, asset: Asset, request: &Request) -> Option<Program> {
         let id = request.id();
-        if self.done(&id) || !request.verify_with(&self.keys) {
+        if self.done(&id) || request.expired(self.time) || !request.verify_with(&self.keys) {
             return None;
         }
         let tries = match self.tries.get(&id) {
-            Some(tries) => tries + 1,
+            Some((tries, _)) => tries + 1,
             None => {
                 self.balances.extend(self.pay(asset, request)?);
                 self.keys.learn_owners(request);
                 1
             }
         };
-        self.tries.insert(id, tries);
+        self.tries.insert(id, (tries, request.expires));
         Some(Program { request: request.clone(), last: tries >= MAX_TRIES })
     }
 
@@ -378,6 +392,20 @@ impl State {
         true
     }
 
+    /// Starts the next block, after [`Self::settle`]. Returns whether its time is possible.
+    pub(crate) fn begin(&mut self, asset: Asset, time: u64) -> bool {
+        if time < self.time {
+            return false;
+        }
+        self.time = time;
+        self.height += 1;
+        // Nobody can join expired programs any more. An open join may still settle its own.
+        if self.idle(asset) {
+            self.tries.retain(|_, (_, expires)| expires.is_none_or(|expires| expires >= time));
+        }
+        true
+    }
+
     /// Applies a block whose lane height the local history has reached. Returns `None` if the
     /// block is invalid.
     pub(crate) fn execute(
@@ -386,10 +414,12 @@ impl State {
         history: &History,
         block: &Block,
     ) -> Option<Self> {
-        if block.chain != asset || !self.settle(asset, history, block.lane_height) {
+        if block.chain != asset
+            || !self.settle(asset, history, block.lane_height)
+            || !self.begin(asset, block.time)
+        {
             return None;
         }
-        self.height += 1;
         let valid = block.transfers.iter().all(|t| self.transfer(asset, t))
             && block.calls.iter().all(|call| self.call(asset, call))
             && block.join.as_ref().is_none_or(|join| {

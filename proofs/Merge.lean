@@ -11,6 +11,7 @@ import Merge.Examples
 #print axioms Merge.payments_are_paid
 #print axioms Merge.keys_are_paid
 #print axioms Merge.never_again
+#print axioms Merge.expired_never_joins
 #print axioms Merge.lagging_agrees
 #print axioms Merge.lanes_agree
 #print axioms Merge.Examples.good_merge

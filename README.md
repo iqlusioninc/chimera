@@ -112,6 +112,10 @@ One lock serves many programs:
 - A program that only one chain joined does not run, because the other picked different ones, refused it
   or was down. It stays in line without paying again, up to three times. Then it fails. Both chains see it in the merged block, so both put it first next time,
   even if only one of them had received it.
+- A program can have an expiry time, which everyone who agrees to it signs. After that, no chain runs or
+  joins it, so a merged block only runs it if both chains joined it in time. The client sets 10 minutes,
+  or what `--expires-in` says. A program that a chain joined before it expired has paid, even if
+  the partner is too late.
 - If a join is due, waiting programs may use at least 3/4 of the block before payments and
   single-chain programs get their share. So no chain fills up with payments and leaves its partner
   waiting.
@@ -386,8 +390,12 @@ after 0.3 s instead of 1.8 s.
 - A program pays even if it fails because one chain refuses it, or because three merges were aborted. That
   takes three separate outages, or faulty leaders. For one payment, a program that one chain always
   refuses can lock its accounts on the other three times until the timeout.
-- Programs have no expiry date and cannot be withdrawn. One that waited for a partner may run much later.
-  `require` steps protect against prices that have changed.
+- Blocks carry the time of their leader's clock. Validators do not vote for a block that is over 2 seconds
+  ahead of their own clock, so clocks have to be about right. A faulty leader can repeat the time of the last block,
+  and so accept a program that has just expired. The next honest leader ends that.
+- A merge that both chains joined in time can finish after its programs expire. What they use stays locked
+  until then, so it does not change meanwhile.
+- Programs cannot be withdrawn before they expire, and those without an expiry time may run much later.
 - The bid on chain A counts first on both chains, so a high bid on chain B alone does not help much.
 - Validators see a program before it runs and choose the order, so they can take a searcher's profit.
 - Loans carry no interest, and nobody covers a loss if collateral becomes worth less than the debt. One
