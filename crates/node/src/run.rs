@@ -33,7 +33,7 @@ use commonware_utils::{NZU16, NZU32, NZUsize, TryCollect as _, ordered::Map};
 use futures::future::select_all;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     net::{IpAddr, SocketAddr},
     path::Path,
     sync::{
