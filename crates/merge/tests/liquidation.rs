@@ -2,6 +2,7 @@
 use chimera_lane::Chain;
 use chimera_lane::keys::PrivateKey;
 use chimera_merge::{
+    evm::{Data, MARKET},
     market::{Contracts, Slot},
     merger::History,
     sim::World,
@@ -38,6 +39,11 @@ fn trader(i: u64) -> PrivateKey {
 /// The borrower has 10000 A to pledge. Chain A lends B, and chain B swaps A for B. The searcher
 /// owns just enough for fees. Both chains charge at least 1 for each slot.
 async fn world(context: &Context) -> World {
+    world_with(context, [None; 2]).await
+}
+
+/// Chains with a price for gas keep all that in an EVM.
+async fn world_with(context: &Context, evm: [Option<u64>; 2]) -> World {
     let lending = Contracts {
         cash: 100_000,
         price: 1_100_000,
@@ -45,11 +51,14 @@ async fn world(context: &Context) -> World {
         treasurer: Some(trader(0).id()),
         min_bid: 1,
         min_fee: 1,
+        evm: evm[0],
         ..Contracts::default()
     };
     let treasurer = Some(trader(0).id());
     let reserves = [10_000_000, 8_440_000];
-    let pool = Contracts { reserves, treasurer, min_bid: 1, min_fee: 1, ..Contracts::default() };
+    let evm = evm[1];
+    let pool =
+        Contracts { reserves, treasurer, min_bid: 1, min_fee: 1, evm, ..Contracts::default() };
     let purse = |key: PrivateKey, amount| (key.id(), amount);
     let traders = || (0..TRADERS).map(|i| purse(trader(i), 1000));
     let mut accounts = [(); 2].map(|()| traders().collect::<BTreeMap<_, _>>());
@@ -164,8 +173,22 @@ async fn result(world: &World, request: &Request) -> (bool, u64) {
 
 #[test]
 fn a_liquidation_uses_both_chains() {
+    liquidate([None; 2]);
+}
+
+/// The other chain does not notice.
+#[test]
+fn a_liquidation_works_with_an_evm() {
+    std::thread::scope(|scope| {
+        for evm in [[None, Some(1)], [Some(1), None], [Some(1); 2]] {
+            scope.spawn(move || liquidate(evm));
+        }
+    });
+}
+
+fn liquidate(evm: [Option<u64>; 2]) {
     deterministic::Runner::seeded(1).start(|context| async move {
-        let world = world(&context).await;
+        let world = world_with(&context, evm).await;
         world.request(&borrow());
         assert!(world.wait(Chain::A, LIMIT, |s, _| debt(s) == 8000).await);
         // The loan is healthy, so nothing happens. The searcher pays for the attempt.
@@ -201,6 +224,53 @@ fn a_liquidation_uses_both_chains() {
             assert_eq!(state.get(&Slot::Fees), 5 * 5);
         }
         assert_supply(&world);
+    });
+}
+
+/// Users of the EVM trade with the pool while merged blocks use it.
+#[test]
+fn transactions_and_merges_share_a_pool() {
+    deterministic::Runner::seeded(5).start(|context| async move {
+        let mut world = world_with(&context, [None, Some(0)]).await;
+        // Sells 10 B, and accepts any price.
+        let sell = |i: u64, nonce| {
+            let selector = [0xbf, 0x72, 0xd9, 0x17];
+            let data = Data([&selector[..], &[0; 32]].concat().into());
+            let (chain, from) = (Asset::B, trader(i).id());
+            let op = Op::Evm { chain, from, to: Some(MARKET), value: 10, gas: 100_000, data };
+            Request::sign_paid(vec![op], nonce, fee(&trader(i), 1), MAX_EXPIRY, &[&trader(i)])
+        };
+        let ran = |s: &State, r: &Request| {
+            s.evm.as_ref().unwrap().receipt(&r.id()).is_some_and(|receipt| receipt.ran)
+        };
+        // All at once.
+        let trades: Vec<_> = (0..8).map(|i| trade(i, 0, 500, 1)).collect();
+        let sales: Vec<_> = (0..16).map(|i| sell(i, 1)).collect();
+        trades.iter().chain(&sales).for_each(|request| world.request(request));
+        for request in &trades {
+            assert!(result(&world, request).await.0);
+        }
+        let all = |s: &State, _: &History| sales.iter().all(|sale| ran(s, sale));
+        assert!(world.wait(Chain::B, LIMIT, all).await);
+        assert_supply(&world);
+
+        // While chain A is down, chain B's join keeps the pool locked. So a sale waits, and a transaction
+        // that does not need the pool does not.
+        for i in 0..3 {
+            world.stop(i).await;
+        }
+        world.request(&trade(0, 2, 500, 1));
+        let locked = |s: &State, _: &History| s.locks.contains(&Slot::Reserve(Asset::A));
+        assert!(world.wait(Chain::B, LIMIT, locked).await);
+        let (late, from) = (sell(1, 3), trader(2).id());
+        let (to, data) = (Some([7; 20]), Data::default());
+        let op = Op::Evm { chain: Asset::B, from, to, value: 5, gas: 21_000, data };
+        let other = Request::sign_paid(vec![op], 4, fee(&trader(2), 1), MAX_EXPIRY, &[&trader(2)]);
+        world.request(&late);
+        world.request(&other);
+        let only_other = |s: &State, h: &History| ran(s, &other) && !ran(s, &late) && locked(s, h);
+        assert!(world.wait(Chain::B, Duration::from_secs(5), only_other).await);
+        assert!(world.wait(Chain::B, LIMIT, |s, _| ran(s, &late)).await);
     });
 }
 

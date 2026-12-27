@@ -1,0 +1,831 @@
+//! Lets a chain that runs an EVM take part in merged blocks.
+//!
+//! The partner knows nothing about this. It only sees [`Slot`]s with numbers in them, and both chains run
+//! a merged program over those by the same rules. This module says where each slot is in the EVM:
+//!
+//! - [`Slot::Native`] is the ether of the user's account, and [`Slot::Fees`] that of [`FEES`].
+//! - All others are numbers in the storage of one contract, [`MARKET`] (`contracts/Market.sol`), which
+//!   also keeps the ether that they stand for.
+//!
+//! Slots are read and written directly, not by calling the contract, because the result of a merge has to
+//! be applied whatever happens. In between, users send ordinary transactions to any contract. A
+//! transaction that would change a locked slot does not get into a block, whichever contract does it.
+use crate::{
+    market::Slot,
+    tx::{Asset, UserId, record},
+};
+use bytes::{BufMut, Bytes};
+use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write};
+use commonware_cryptography::sha256::Digest;
+use revm::{
+    Context, Database, ExecuteEvm as _, MainBuilder as _, MainContext as _,
+    bytecode::Bytecode,
+    context::{BlockEnv, TxEnv, result::ExecutionResult},
+    primitives::{Address as RevmAddress, B256, TxKind, U256, hardfork::SpecId, keccak256},
+    state::{AccountInfo, EvmState},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+};
+
+/// Names an account of the EVM.
+pub type Address = [u8; 20];
+
+/// The contract that holds everything besides users' own ether.
+pub const MARKET: Address = *b"chimera-merge-market";
+/// The account that collects fees.
+pub const FEES: Address = *b"chimera-merge-fees--";
+/// Most gas that the transactions of a block can ask for.
+pub const BLOCK_GAS: u64 = 10_000_000;
+/// Most bytes that a transaction can carry. Enough to create the largest contracts.
+const MAX_DATA: usize = 64 * 1024;
+/// What contracts see as the chain's id.
+const CHAIN_ID: u64 = 0x6368_696d;
+/// The rules never change, or validators would disagree about old blocks.
+const RULES: SpecId = SpecId::PRAGUE;
+
+/// Runtime code of `contracts/Market.sol`, from `contracts/build.sh`.
+const CODE: &str = include_str!("../contracts/Market.hex");
+
+/// Input of a transaction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Data(pub Bytes);
+
+impl Write for Data {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.0.write(buf);
+    }
+}
+
+impl EncodeSize for Data {
+    fn encode_size(&self) -> usize {
+        self.0.encode_size()
+    }
+}
+
+impl Read for Data {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        Ok(Self(Bytes::read_cfg(buf, &RangeCfg::from(..=MAX_DATA))?))
+    }
+}
+
+/// A transaction for the EVM. Whoever sends it pays for its gas with their ether.
+#[derive(Clone, Debug)]
+pub struct Call {
+    /// Who sends it.
+    pub from: UserId,
+    /// The account to call, or `None` to create a contract.
+    pub to: Option<Address>,
+    /// Ether to send along.
+    pub value: u64,
+    /// Most gas that it can use.
+    pub gas: u64,
+    /// Input, or the code that creates the contract.
+    pub data: Bytes,
+}
+
+record!(
+    /// What a transaction did.
+    Receipt {
+        /// Whether it succeeded. Otherwise it only paid for its gas.
+        ran: bool = (),
+        /// Gas that it used.
+        gas: u64 = (),
+        /// The contract that it created.
+        created: Option<Address> = (),
+    }
+);
+
+record!(
+    /// An account of the EVM. Users' accounts have no code.
+    Account {
+        balance: u64 = (),
+        nonce: u64 = (),
+        code: Bytes = RangeCfg::from(..),
+        /// Never contains zeros, because the EVM cannot tell them from missing ones.
+        storage: BTreeMap<[u8; 32], [u8; 32]> = (RangeCfg::from(..), ((), ())),
+    }
+);
+
+impl Account {
+    const EMPTY: Self = Self { balance: 0, nonce: 0, code: Bytes::new(), storage: BTreeMap::new() };
+}
+
+record!(
+    /// The accounts of a chain with an EVM.
+    Evm {
+        /// The chain. Its own asset is the ether.
+        home: Asset = (),
+        /// What a unit of gas costs. Never changes.
+        gas_price: u64 = (),
+        /// Gas that the transactions of this block asked for.
+        gas: u64 = (),
+        /// Without empty ones.
+        accounts: BTreeMap<Address, Account> = (RangeCfg::from(..), ((), ())),
+        /// The user of each address. Addresses are shorter than ids, so two users could have the same one.
+        /// Then only the first who signs something or gets paid by name can use it.
+        users: BTreeMap<Address, UserId> = (RangeCfg::from(..), ((), ())),
+        /// What the transactions of recent programs did, by the program's id.
+        receipts: BTreeMap<Digest, Receipt> = (RangeCfg::from(..), ((), ())),
+    }
+);
+
+/// The user's account.
+pub fn address(user: &UserId) -> Address {
+    user.as_ref()[12..].try_into().expect("20 bytes")
+}
+
+/// The numbers of the contract that are only there to agree with others.
+const SUPPLY: u8 = 9;
+
+/// Where the contract has `held[kind][user]`.
+fn place(kind: u8, user: Address) -> [u8; 32] {
+    let word = |bytes: &[u8]| U256::from_be_slice(bytes).to_be_bytes::<32>();
+    let outer = keccak256([word(&[kind]), [0; 32]].concat());
+    keccak256([word(&user), outer.0].concat()).0
+}
+
+fn whole(number: U256) -> u64 {
+    number.try_into().expect("there are at most u64::MAX units of each asset")
+}
+
+impl Evm {
+    /// A chain where nobody has anything.
+    pub(crate) fn new(home: Asset, gas_price: u64) -> Self {
+        let code = commonware_formatting::from_hex(CODE.trim()).expect("built from the contract");
+        let market = Account { nonce: 1, code: code.into(), ..Account::EMPTY };
+        let accounts = BTreeMap::from([(MARKET, market)]);
+        Self {
+            home,
+            gas_price,
+            gas: 0,
+            accounts,
+            users: BTreeMap::new(),
+            receipts: BTreeMap::new(),
+        }
+    }
+
+    /// Where the contract has the slot, or `None` for ether of an account.
+    fn stored(&self, slot: &Slot) -> Option<[u8; 32]> {
+        let (kind, user) = match slot {
+            Slot::Native(_) | Slot::Fees => return None,
+            Slot::Bridged(user) => (1, address(user)),
+            Slot::Reserve(asset) => (if *asset == self.home { 2 } else { 3 }, [0; 20]),
+            Slot::Cash => (4, [0; 20]),
+            Slot::Collateral(user) => (5, address(user)),
+            Slot::Debt(user) => (6, address(user)),
+            Slot::Price => (7, [0; 20]),
+            Slot::Abroad => (8, [0; 20]),
+        };
+        Some(place(kind, user))
+    }
+
+    fn balance(&self, address: &Address) -> u64 {
+        self.accounts.get(address).map_or(0, |account| account.balance)
+    }
+
+    fn word(&self, place: &[u8; 32]) -> u64 {
+        let word = self.accounts.get(&MARKET).and_then(|market| market.storage.get(place));
+        word.map_or(0, |word| whole(U256::from_be_bytes(*word)))
+    }
+
+    fn put(&mut self, place: [u8; 32], number: u64) {
+        let storage = &mut self.accounts.get_mut(&MARKET).expect("never removed").storage;
+        if number == 0 {
+            storage.remove(&place);
+        } else {
+            storage.insert(place, U256::from(number).to_be_bytes());
+        }
+    }
+
+    /// The number in a slot.
+    pub(crate) fn get(&self, slot: &Slot) -> u64 {
+        let taken = |user: &UserId| self.users.get(&address(user)).is_some_and(|u| u != user);
+        if slot.user().is_some_and(taken) {
+            return 0;
+        }
+        match (self.stored(slot), slot) {
+            (Some(place), _) => self.word(&place),
+            (None, Slot::Native(user)) => self.balance(&address(user)),
+            (None, _) => self.balance(&FEES),
+        }
+    }
+
+    /// Whether these users have addresses of their own.
+    pub(crate) fn fits<'a>(&self, users: impl Iterator<Item = &'a UserId>) -> bool {
+        let mut new = BTreeMap::new();
+        users.into_iter().all(|user| {
+            let address = address(user);
+            *self.users.get(&address).unwrap_or_else(|| new.entry(address).or_insert(user)) == *user
+        })
+    }
+
+    /// Keeps their addresses for these users, who fit.
+    pub(crate) fn claim(&mut self, users: impl Iterator<Item = UserId>) {
+        for user in users {
+            self.users.entry(address(&user)).or_insert(user);
+        }
+    }
+
+    /// Writes a slot of a user that fits. The contract gets or gives up the ether behind them.
+    pub(crate) fn set(&mut self, slot: &Slot, number: u64) {
+        let old = self.get(slot);
+        match self.stored(slot) {
+            None => {
+                let account = if let Slot::Native(user) = slot { address(user) } else { FEES };
+                self.accounts.entry(account).or_insert(Account::EMPTY).balance = number;
+                self.drop_empty(&account);
+            }
+            Some(place) => {
+                self.put(place, number);
+                match slot {
+                    Slot::Collateral(_) | Slot::Abroad => self.back(old, number),
+                    Slot::Reserve(asset) if *asset == self.home => self.back(old, number),
+                    Slot::Bridged(_) | Slot::Cash | Slot::Reserve(_) => {
+                        let supply = place_of_supply();
+                        self.put(supply, swing(self.word(&supply), old, number));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Changes the contract's ether along with a number that stands for some of it.
+    fn back(&mut self, old: u64, new: u64) {
+        let market = self.accounts.get_mut(&MARKET).expect("never removed");
+        market.balance = swing(market.balance, old, new);
+    }
+
+    fn drop_empty(&mut self, address: &Address) {
+        if self.accounts.get(address) == Some(&Account::EMPTY) {
+            self.accounts.remove(address);
+        }
+    }
+
+    /// Everyone who has an address.
+    pub(crate) fn users(&self) -> impl Iterator<Item = &UserId> {
+        self.users.values()
+    }
+
+    /// Units of an asset on this chain, except for its own asset on the partner chain.
+    pub(crate) fn holdings(&self, asset: Asset) -> u128 {
+        if asset != self.home {
+            return self.word(&place_of_supply()).into();
+        }
+        let ether = self.accounts.values().map(|account| u128::from(account.balance)).sum::<u128>();
+        ether - u128::from(self.get(&Slot::Abroad))
+    }
+
+    /// An account's code, or `None` if it has none.
+    pub fn code(&self, address: &Address) -> Option<&Bytes> {
+        self.accounts.get(address).map(|account| &account.code).filter(|code| !code.is_empty())
+    }
+
+    /// Starts the next block. Forgets receipts of programs that are not `recent`.
+    pub(crate) fn begin(&mut self, recent: impl Fn(&Digest) -> bool) {
+        self.gas = 0;
+        self.receipts.retain(|id, _| recent(id));
+    }
+
+    /// What the transaction of a program did, unless that was long ago.
+    pub fn receipt(&self, program: &Digest) -> Option<&Receipt> {
+        self.receipts.get(program)
+    }
+
+    /// Whether this block has room for the transaction.
+    pub(crate) fn has_room(&self, call: &Call) -> bool {
+        self.gas.checked_add(call.gas).is_some_and(|gas| gas <= BLOCK_GAS)
+    }
+
+    /// Whether the sender can pay for the transaction, and some block has room for it.
+    pub(crate) fn affords(&self, call: &Call) -> bool {
+        let cost = call.gas.checked_mul(self.gas_price).and_then(|c| c.checked_add(call.value));
+        call.gas <= BLOCK_GAS && cost.is_some_and(|cost| cost <= self.get(&Slot::Native(call.from)))
+    }
+
+    /// Runs a program's transaction in a block with this height and time in milliseconds, or changes nothing. That is
+    /// if the sender cannot pay, the block is full, or it would change a slot that is locked.
+    pub(crate) fn run(
+        &mut self,
+        program: Digest,
+        call: &Call,
+        locks: &BTreeSet<Slot>,
+        (height, time): (u64, u64),
+    ) -> bool {
+        if !self.fits([call.from].iter()) || !self.affords(call) || !self.has_room(call) {
+            return false;
+        }
+        let Some((receipt, _, changes)) = self.simulate(call, height, time, self.gas_price) else {
+            return false;
+        };
+        if self.breaks(&changes, locks) {
+            return false;
+        }
+        self.receipts.insert(program, receipt);
+        self.gas += call.gas;
+        for (address, account) in changes {
+            let address = address.into_array();
+            if !account.is_touched() {
+                continue;
+            }
+            if account.is_selfdestructed() {
+                self.accounts.remove(&address);
+                continue;
+            }
+            let ours = self.accounts.entry(address).or_insert(Account::EMPTY);
+            ours.balance = whole(account.info.balance);
+            ours.nonce = account.info.nonce;
+            if let Some(code) = &account.info.code
+                && ours.code.is_empty()
+            {
+                ours.code = code.original_bytes().0;
+            }
+            for (place, word) in &account.storage {
+                let (place, word) = (place.to_be_bytes(), word.present_value);
+                if word.is_zero() {
+                    ours.storage.remove(&place);
+                } else {
+                    ours.storage.insert(place, word.to_be_bytes());
+                }
+            }
+            self.drop_empty(&address);
+        }
+        true
+    }
+
+    /// What a call would return after the last block. Costs nothing and changes nothing.
+    pub fn view(&self, call: &Call, height: u64, time: u64) -> Option<(Receipt, Bytes)> {
+        (call.gas <= BLOCK_GAS).then_some(())?;
+        self.simulate(call, height, time, 0).map(|(receipt, output, _)| (receipt, output))
+    }
+
+    fn simulate(
+        &self,
+        call: &Call,
+        height: u64,
+        time: u64,
+        gas_price: u64,
+    ) -> Option<(Receipt, Bytes, EvmState)> {
+        let caller = address(&call.from);
+        let block = BlockEnv {
+            number: U256::from(height),
+            timestamp: U256::from(time / 1000),
+            beneficiary: FEES.into(),
+            gas_limit: BLOCK_GAS,
+            basefee: 0,
+            ..BlockEnv::default()
+        };
+        let tx = TxEnv {
+            caller: caller.into(),
+            gas_limit: call.gas,
+            gas_price: gas_price.into(),
+            kind: call.to.map_or(TxKind::Create, |to| TxKind::Call(to.into())),
+            value: U256::from(call.value),
+            data: call.data.clone().into(),
+            // Programs have ids instead, which run only once.
+            nonce: self.accounts.get(&caller).map_or(0, |account| account.nonce),
+            chain_id: Some(CHAIN_ID),
+            ..TxEnv::default()
+        };
+        let context = Context::mainnet().with_db(Reader(self)).with_block(block);
+        let context = context.modify_cfg_chained(|cfg| {
+            cfg.set_spec_and_mainnet_gas_params(RULES);
+            cfg.chain_id = CHAIN_ID;
+        });
+        let done = context.build_mainnet().transact(tx).ok()?;
+        let gas = done.result.tx_gas_used();
+        let (ran, output, created) = match done.result {
+            ExecutionResult::Success { output, .. } => {
+                (true, output.data().0.clone(), output.address().map(|a| a.into_array()))
+            }
+            ExecutionResult::Revert { output, .. } => (false, output.0, None),
+            ExecutionResult::Halt { .. } => (false, Bytes::new(), None),
+        };
+        Some((Receipt { ran, gas, created }, output, done.state))
+    }
+
+    /// Whether the changes affect a locked slot.
+    fn breaks(&self, changes: &EvmState, locks: &BTreeSet<Slot>) -> bool {
+        let ether = |address: Address| {
+            let after = changes.get(&RevmAddress::from(address));
+            after.is_some_and(|after| after.info.balance != U256::from(self.balance(&address)))
+        };
+        let market = changes.get(&RevmAddress::from(MARKET));
+        locks.iter().any(|slot| match (self.stored(slot), slot) {
+            (Some(place), _) => market.is_some_and(|market| {
+                let word = market.storage.get(&U256::from_be_bytes(place));
+                word.is_some_and(|word| word.is_changed())
+            }),
+            (None, Slot::Native(user)) => ether(address(user)),
+            (None, _) => ether(FEES),
+        })
+    }
+}
+
+/// A total after one part of it changed. It only fits again once all parts have.
+fn swing(total: u64, old: u64, new: u64) -> u64 {
+    total.wrapping_sub(old).wrapping_add(new)
+}
+
+fn place_of_supply() -> [u8; 32] {
+    place(SUPPLY, [0; 20])
+}
+
+struct Reader<'a>(&'a Evm);
+
+impl Reader<'_> {
+    fn account(&self, address: RevmAddress) -> Option<&Account> {
+        self.0.accounts.get(&address.into_array())
+    }
+}
+
+impl Database for Reader<'_> {
+    type Error = Infallible;
+
+    fn basic(&mut self, address: RevmAddress) -> Result<Option<AccountInfo>, Infallible> {
+        Ok(self.account(address).map(|account| {
+            let code = Bytecode::new_raw(account.code.clone().into());
+            let info = AccountInfo::from_bytecode(code);
+            info.with_balance(U256::from(account.balance)).with_nonce(account.nonce)
+        }))
+    }
+
+    fn code_by_hash(&mut self, _: B256) -> Result<Bytecode, Infallible> {
+        unreachable!("accounts come with their code")
+    }
+
+    fn storage(&mut self, address: RevmAddress, place: U256) -> Result<U256, Infallible> {
+        let word = self.account(address).and_then(|a| a.storage.get(&place.to_be_bytes::<32>()));
+        Ok(word.map_or(U256::ZERO, |word| U256::from_be_bytes(*word)))
+    }
+
+    /// Contracts cannot see old blocks.
+    fn block_hash(&mut self, _: u64) -> Result<B256, Infallible> {
+        Ok(B256::ZERO)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        market::{Contracts, genesis},
+        state::{Refusal, State},
+        tx::{MAX_EXPIRY, Op, Request, Transfer, User as _},
+    };
+    use chimera_lane::keys::PrivateKey;
+    use commonware_codec::{Decode as _, DecodeExt as _, Encode as _};
+    use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
+
+    const GAS: u64 = 200_000;
+
+    fn key(seed: u64) -> PrivateKey {
+        PrivateKey::from_seed(seed)
+    }
+
+    fn user(seed: u64) -> UserId {
+        key(seed).id()
+    }
+
+    /// Chain B, where users 1 to 3 have 100,000 of each asset. User 9 is the oracle.
+    fn chain(evm: Option<u64>) -> State {
+        let purse = || (1..4).map(|seed| (user(seed), 100_000)).collect::<BTreeMap<_, _>>();
+        let contracts = Contracts {
+            bridged: purse(),
+            reserves: [1_000_000, 844_000],
+            cash: 50_000,
+            price: 1_100_000,
+            oracle: Some(user(9)),
+            evm,
+            ..Contracts::default()
+        };
+        let [_, b] = genesis(&[purse(), purse()], &[Contracts::default(), contracts]).unwrap();
+        b
+    }
+
+    fn evm(state: &State) -> &Evm {
+        state.evm.as_ref().unwrap()
+    }
+
+    fn input(function: &str, words: &[U256]) -> Bytes {
+        let selector = &keccak256(function.as_bytes())[..4];
+        let words = words.iter().flat_map(|word| word.to_be_bytes::<32>());
+        selector.iter().copied().chain(words).collect::<Vec<_>>().into()
+    }
+
+    fn number(x: u64) -> U256 {
+        U256::from(x)
+    }
+
+    fn account(user: &UserId) -> U256 {
+        U256::from_be_slice(&address(user))
+    }
+
+    fn view(state: &State, function: &str, words: &[U256]) -> Vec<u64> {
+        let data = input(function, words);
+        let call = Call { from: user(1), to: Some(MARKET), value: 0, gas: GAS, data };
+        let (receipt, output) = evm(state).view(&call, 1, 0).unwrap();
+        assert!(receipt.ran, "{function}");
+        output.chunks(32).map(|word| whole(U256::from_be_slice(word))).collect()
+    }
+
+    /// A program that sends one transaction.
+    fn send(from: u64, nonce: u64, to: Option<Address>, value: u64, data: Bytes) -> Request {
+        let op =
+            Op::Evm { chain: Asset::B, from: user(from), to, value, gas: GAS, data: Data(data) };
+        Request::sign(vec![op], nonce, MAX_EXPIRY, &[&key(from)])
+    }
+
+    fn ran(state: &State, request: &Request) -> bool {
+        evm(state).receipt(&request.id()).unwrap().ran
+    }
+
+    fn all_slots() -> Vec<Slot> {
+        let users = (1..6).map(user).flat_map(|user| {
+            [Slot::Native(user), Slot::Bridged(user), Slot::Collateral(user), Slot::Debt(user)]
+        });
+        let shared = [Slot::Reserve(Asset::A), Slot::Reserve(Asset::B)];
+        users.chain(shared).chain([Slot::Cash, Slot::Price, Slot::Abroad, Slot::Fees]).collect()
+    }
+
+    fn consistent(state: &State) {
+        let evm = evm(state);
+        let parts =
+            |slots: &mut dyn Iterator<Item = Slot>| slots.map(|s| state.get(&s)).sum::<u64>();
+        let users = || (1..6).map(user);
+        let ether = [Slot::Reserve(Asset::B), Slot::Abroad].into_iter();
+        let pledged = users().map(Slot::Collateral);
+        assert_eq!(evm.balance(&MARKET), parts(&mut ether.chain(pledged)));
+        let tokens = [Slot::Reserve(Asset::A), Slot::Cash].into_iter();
+        let supply = parts(&mut tokens.chain(users().map(Slot::Bridged)));
+        assert_eq!(view(state, "totalSupply()", &[]), [supply]);
+        assert_eq!(State::decode_cfg(state.encode(), &()).unwrap(), *state);
+    }
+
+    #[test]
+    fn the_contract_has_the_slots_where_we_look() {
+        let mut state = chain(Some(0));
+        for (number, slot) in (1000..).zip(all_slots()) {
+            state.set([(slot.clone(), number)]);
+            assert_eq!(state.get(&slot), number, "{slot:?}");
+        }
+        consistent(&state);
+        for user in (1..6).map(user) {
+            let (get, who) = (|slot| state.get(&slot), account(&user));
+            assert_eq!(evm(&state).balance(&address(&user)), get(Slot::Native(user)));
+            assert_eq!(view(&state, "balanceOf(address)", &[who]), [get(Slot::Bridged(user))]);
+            let loan = [Slot::Collateral(user), Slot::Debt(user)].map(get);
+            assert_eq!(view(&state, "loan(address)", &[who]), loan);
+        }
+        let get = |slot| state.get(&slot);
+        let reserves = [Asset::B, Asset::A].map(|asset| get(Slot::Reserve(asset)));
+        assert_eq!(view(&state, "reserves()", &[]), reserves);
+        assert_eq!(view(&state, "price()", &[]), [get(Slot::Price)]);
+        assert_eq!(view(&state, "abroad()", &[]), [get(Slot::Abroad)]);
+        let contract = U256::from_be_slice(&MARKET);
+        let held = get(Slot::Cash) + get(Slot::Reserve(Asset::A));
+        assert_eq!(view(&state, "balanceOf(address)", &[contract]), [held]);
+        assert_eq!(evm(&state).balance(&FEES), get(Slot::Fees));
+        // Zeros leave nothing behind.
+        for slot in all_slots() {
+            state.set([(slot, 0)]);
+        }
+        let left = &evm(&state).accounts;
+        assert!(left.len() == 1 && left[&MARKET].storage.is_empty());
+    }
+
+    /// The partner cannot tell the difference, so there must not be one.
+    #[test]
+    fn programs_do_the_same_with_and_without_an_evm() {
+        let mut r = StdRng::seed_from_u64(1);
+        let (mut plain, mut evm) = (chain(None), chain(Some(0)));
+        let (mut ran, mut settled) = ([0; 2], 0);
+        for nonce in 0..1500 {
+            let chain = Asset::B;
+            let [account, other] = [(); 2].map(|()| user(r.random_range(1..5)));
+            let mut amount = || r.random_range(0..3000);
+            let [amount, second, price] = [amount(), amount(), amount() * 1000];
+            let asset = [Asset::A, Asset::B][r.random_range(0..2)];
+            let op = match r.random_range(0..8) {
+                0 => Op::Move { chain, asset, from: account, to: other, amount },
+                1 => Op::Require { chain, asset, account, at_least: amount },
+                2 => Op::Swap { chain, account, pays: asset, amount, at_least: second / 4 },
+                3 => Op::Borrow { chain, account, amount, collateral: second },
+                4 => Op::Repay { chain, account, amount, collateral: second },
+                5 => {
+                    Op::Liquidate { chain, borrower: other, account, repay: amount, seize: second }
+                }
+                6 => Op::SetPrice { chain, oracle: user(9), price },
+                _ => Op::Flash { chain, account, amount },
+            };
+            let keys: Vec<_> = (1..10).map(key).collect();
+            let request =
+                Request::sign(vec![op], nonce, MAX_EXPIRY, &keys.iter().collect::<Vec<_>>());
+            // As if a merged block had done it, or by itself.
+            if r.random_ratio(1, 2)
+                && let Ok(view) = plain.preview(chain, &request)
+            {
+                assert_eq!(evm.preview(chain, &request).as_ref(), Ok(&view));
+                let writes: Vec<_> = view.into_iter().map(|((_, slot), x)| (slot, x)).collect();
+                plain.set(writes.clone());
+                evm.set(writes);
+                settled += 1;
+            } else {
+                let did = plain.call(chain, &request);
+                assert_eq!(evm.call(chain, &request), did);
+                ran[usize::from(did)] += 1;
+            }
+            for slot in all_slots() {
+                assert_eq!(plain.get(&slot), evm.get(&slot), "{slot:?} after {:?}", request.ops);
+            }
+            for asset in [Asset::A, Asset::B] {
+                assert_eq!(plain.holdings(chain, asset), evm.holdings(chain, asset));
+            }
+            if nonce % 50 == 0 {
+                consistent(&evm);
+            }
+        }
+        assert!(ran.iter().all(|n| *n > 100) && settled > 100, "{ran:?} {settled}");
+    }
+
+    #[test]
+    fn the_contract_swaps_at_the_same_price() {
+        let mut state = chain(Some(0));
+        let mut same = state.clone();
+        for (nonce, amount) in [1, 7, 1000, 33_333].into_iter().enumerate() {
+            let nonce = nonce as u64;
+            for pays in [Asset::B, Asset::A] {
+                let account = user(1);
+                let op = Op::Swap { chain: Asset::B, account, pays, amount, at_least: 0 };
+                let nonce = 2 * nonce + pays as u64;
+                assert!(
+                    same.call(Asset::B, &Request::sign(vec![op], nonce, MAX_EXPIRY, &[&key(1)]))
+                );
+                let (value, data) = match pays {
+                    Asset::B => (amount, input("sellEther(uint256)", &[number(0)])),
+                    Asset::A => {
+                        (0, input("sellToken(uint256,uint256)", &[number(amount), number(0)]))
+                    }
+                };
+                let request = send(1, nonce, Some(MARKET), value, data);
+                assert!(state.call(Asset::B, &request) && ran(&state, &request));
+                for slot in all_slots() {
+                    assert_eq!(state.get(&slot), same.get(&slot), "{slot:?}");
+                }
+                consistent(&state);
+            }
+        }
+        // It keeps to the limit, and cannot sell what the user does not have.
+        let greedy = input("sellEther(uint256)", &[number(1000)]);
+        let missing = input("sellToken(uint256,uint256)", &[number(500_000), number(0)]);
+        for (nonce, value, data) in [(100, 1000, greedy), (101, 0, missing)] {
+            let request = send(1, nonce, Some(MARKET), value, data);
+            assert!(state.call(Asset::B, &request) && !ran(&state, &request));
+        }
+        for slot in all_slots() {
+            assert_eq!(state.get(&slot), same.get(&slot), "a failure changes nothing");
+        }
+    }
+
+    #[test]
+    fn nothing_changes_what_a_merge_has_locked() {
+        let state = chain(Some(0));
+        let transfer = |to: u64, amount| {
+            input("transfer(address,uint256)", &[account(&user(to)), number(amount)])
+        };
+        let sell = || input("sellEther(uint256)", &[number(0)]);
+        // Forwards its input and ether to the market. So the sender is not who changes the slot.
+        let mut code = vec![0x36, 0x5f, 0x5f, 0x37, 0x5f, 0x5f, 0x36, 0x5f, 0x34, 0x73];
+        code.extend(MARKET);
+        code.extend([0x5a, 0xf1, 0x00]);
+        let mut create = vec![0x60, code.len() as u8, 0x80, 0x60, 0x09, 0x5f, 0x39, 0x5f, 0xf3];
+        create.extend(code);
+        let mut state = state;
+        let request = send(3, 0, None, 0, create.into());
+        assert!(state.call(Asset::B, &request) && ran(&state, &request));
+        let forwarder = evm(&state).receipt(&request.id()).unwrap().created.unwrap();
+        assert!(evm(&state).code(&forwarder).is_some());
+
+        let pool = || Slot::Reserve(Asset::B);
+        let cases = [
+            (pool(), send(1, 1, Some(MARKET), 100, sell()), true),
+            (pool(), send(1, 2, Some(forwarder), 100, sell()), true),
+            (pool(), send(1, 3, Some(MARKET), 0, transfer(2, 5)), false),
+            (Slot::Bridged(user(2)), send(1, 4, Some(MARKET), 0, transfer(2, 5)), true),
+            (Slot::Bridged(user(3)), send(1, 5, Some(MARKET), 0, transfer(2, 5)), false),
+            (Slot::Native(user(2)), send(1, 6, Some(address(&user(2))), 5, Bytes::new()), true),
+            (Slot::Native(user(1)), send(1, 7, Some(address(&user(2))), 5, Bytes::new()), true),
+            (Slot::Native(user(3)), send(1, 8, Some(address(&user(2))), 5, Bytes::new()), false),
+            // It moves nothing in the end.
+            (Slot::Bridged(user(2)), send(1, 9, Some(MARKET), 0, transfer(2, 0)), false),
+        ];
+        for (i, (slot, request, waits)) in cases.into_iter().enumerate() {
+            let mut locked = state.clone();
+            locked.locks.insert(slot);
+            let before = locked.clone();
+            assert_eq!(locked.call(Asset::B, &request), !waits, "case {i}");
+            if waits {
+                assert_eq!(locked, before, "case {i}");
+                locked.locks.clear();
+                assert!(locked.call(Asset::B, &request), "case {i} can run later");
+            }
+            assert!(ran(&locked, &request), "case {i}");
+            consistent(&locked);
+        }
+    }
+
+    #[test]
+    fn gas_costs_ether_even_if_it_was_for_nothing() {
+        let mut state = chain(Some(0));
+        state.evm.as_mut().unwrap().gas_price = 1;
+        state.set([(Slot::Native(user(1)), GAS + 5)]);
+        let total = state.holdings(Asset::B, Asset::B);
+        let bad = send(1, 1, Some(MARKET), 0, Bytes::from_static(&[1, 2, 3, 4]));
+        assert!(state.call(Asset::B, &bad) && !ran(&state, &bad));
+        let gas = evm(&state).receipt(&bad.id()).unwrap().gas;
+        assert!(gas > 21_000 && gas < GAS);
+        assert_eq!(state.get(&Slot::Native(user(1))), GAS + 5 - gas);
+        assert_eq!(state.get(&Slot::Fees), gas);
+        assert_eq!(state.holdings(Asset::B, Asset::B), total);
+        assert_eq!(state.preview(Asset::B, &bad), Err(Refusal::Repeated));
+        let again = send(1, 2, Some(MARKET), 0, Bytes::new());
+        assert_eq!(state.preview(Asset::B, &again), Err(Refusal::Failed), "cannot pay");
+        assert!(!state.call(Asset::B, &again));
+        // The receipt goes when the program is forgotten.
+        assert!(state.begin(Asset::B, MAX_EXPIRY + crate::state::KEEP_SPENT));
+        assert!(evm(&state).receipt(&bad.id()).is_some());
+        assert!(state.begin(Asset::B, MAX_EXPIRY + crate::state::KEEP_SPENT + 1));
+        assert!(evm(&state).receipt(&bad.id()).is_none());
+    }
+
+    #[test]
+    fn blocks_have_room_for_so_much_gas() {
+        let mut state = chain(Some(0));
+        let fit = BLOCK_GAS / GAS;
+        let request = |nonce| send(1, nonce, Some(address(&user(2))), 1, Bytes::new());
+        for nonce in 0..fit {
+            assert!(state.call(Asset::B, &request(nonce)));
+        }
+        assert_eq!(state.preview(Asset::B, &request(fit)), Err(Refusal::Full));
+        assert!(!state.call(Asset::B, &request(fit)));
+        assert!(state.begin(Asset::B, 1));
+        assert!(state.call(Asset::B, &request(fit)));
+        assert_eq!(state.get(&Slot::Native(user(2))), 100_000 + fit + 1);
+    }
+
+    #[test]
+    fn transactions_only_run_alone_and_where_there_is_an_evm() {
+        let call = |nonce| send(1, nonce, Some(address(&user(2))), 1, Bytes::new());
+        assert_eq!(chain(None).preview(Asset::B, &call(0)), Err(Refusal::Failed));
+        assert!(!chain(None).call(Asset::B, &call(0)));
+        let one = call(0).ops.remove(0);
+        let twice = Request::sign(vec![one.clone(); 2], 0, MAX_EXPIRY, &[&key(1)]);
+        assert_eq!(chain(Some(0)).preview(Asset::B, &twice), Err(Refusal::Failed));
+        let on_a =
+            Op::Move { chain: Asset::A, asset: Asset::A, from: user(1), to: user(2), amount: 1 };
+        let both = Request::sign(vec![one, on_a], 0, MAX_EXPIRY, &[&key(1)]);
+        assert!(!both.merges() && !both.verify());
+        assert!(chain(Some(0)).join(Asset::B, vec![both]).is_none());
+        // Someone else's transaction.
+        let mut stolen = call(0);
+        stolen.signatures = Request::sign(call(0).ops, 1, MAX_EXPIRY, &[&key(1)]).signatures;
+        assert!(!chain(Some(0)).call(Asset::B, &stolen));
+        assert_eq!(Request::decode(call(0).encode()).unwrap(), call(0));
+    }
+
+    /// Two ids with one address. Else a merge that locks both would write the account twice.
+    #[test]
+    fn users_with_the_same_address_are_kept_apart() {
+        let real = user(1);
+        let mut bytes = real.encode().to_vec();
+        bytes[0] ^= 1;
+        let twin = UserId::decode(Bytes::from(bytes)).unwrap();
+        assert!(twin != real && address(&twin) == address(&real));
+        for evm in [None, Some(0)] {
+            let mut state = chain(evm);
+            assert_eq!(state.get(&Slot::Native(twin)), 0);
+            let pay = Transfer::sign(&key(2), Asset::B, &twin, 5, 0);
+            assert_eq!(state.transfer(Asset::B, &pay), evm.is_none());
+            assert_eq!(state.get(&Slot::Native(real)), 100_000);
+            // Whether it may lock the twin's account. It does not get as far as the signatures.
+            let ops = [Asset::A, Asset::B].map(|chain| Op::Move {
+                chain,
+                asset: chain,
+                from: real,
+                to: twin,
+                amount: 5,
+            });
+            let (nonce, expires) = (0, MAX_EXPIRY);
+            let request =
+                Request { ops: ops.into(), nonce, fee: None, expires, signatures: Vec::new() };
+            assert_eq!(state.ready(Asset::B, &request), evm.is_none());
+        }
+        let accounts = [BTreeMap::new(), [(real, 1), (twin, 1)].into()];
+        let with = |evm| [Contracts::default(), Contracts { evm, ..Contracts::default() }];
+        assert!(genesis(&accounts, &with(None)).is_some());
+        assert!(genesis(&accounts, &with(Some(0))).is_none());
+    }
+}

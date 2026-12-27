@@ -72,10 +72,30 @@ enum Command {
         /// "swap A@B 100 for 84 maker", "flash A 80 maker", "borrow A 80 for 100 dave",
         /// "repay A 80 for 100 dave", "liquidate A 80 for 100 dave maker", "price A 0.84 oracle",
         /// "withdraw A 20 treasurer"
+        ///
+        /// On a chain with an EVM, "evm B market 10 100000 bf72d917 dave" sends 10 B from Dave to a contract,
+        /// with at most 100000 gas and this input. That has to be the only step. Instead of "market", it takes a
+        /// user, an address, or "new" to create a contract.
         #[arg(required = true)]
         ops: Vec<String>,
         #[command(flatten)]
         fee: client::FeeArgs,
+    },
+    /// Show what a transaction would return on a chain with an EVM, without sending it.
+    View {
+        /// Network directory.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Like in `merge`: "evm B market 0 100000 75172a8b dave".
+        step: String,
+    },
+    /// Show a user's address in an EVM.
+    Address {
+        /// Network directory.
+        #[arg(long)]
+        dir: PathBuf,
+        /// The user, or "market".
+        user: String,
     },
     /// Start a network of processes, merge, kill validators, and recover.
     Demo {
@@ -94,6 +114,9 @@ enum Command {
         /// First port to use.
         #[arg(long, default_value_t = 9400)]
         port: u16,
+        /// Chain B keeps its state in an EVM, and the pool is a contract there.
+        #[arg(long)]
+        evm: bool,
     },
 }
 
@@ -119,7 +142,20 @@ fn main() -> Result<()> {
             println!("{}", client.outcome(&request, std::time::Duration::from_secs(120))?);
             Ok(())
         }
+        Command::View { dir, step } => {
+            let result = client::Client::open(&dir)?.view(&step)?;
+            let verdict = if result.ran { "returns" } else { "fails with" };
+            println!("It {verdict} {:?} and uses {} gas.", result.output, result.gas);
+            Ok(())
+        }
+        Command::Address { dir, user } => {
+            println!(
+                "{}",
+                commonware_formatting::hex(&client::Client::open(&dir)?.address(&user)?)
+            );
+            Ok(())
+        }
         Command::Demo { dir, port } => demo::demo(dir, port),
-        Command::Liquidation { dir, port } => demo::liquidation(dir, port),
+        Command::Liquidation { dir, port, evm } => demo::liquidation(dir, port, evm),
     }
 }

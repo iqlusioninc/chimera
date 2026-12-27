@@ -1,6 +1,7 @@
 //! Accounts of a base chain and how blocks change them.
 use crate::{
     demand::Demand,
+    evm::Evm,
     market::Slot,
     merger::History,
     sync,
@@ -20,8 +21,10 @@ pub const KEEP_SPENT: u64 = 60_000;
 /// Accounts after some block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
-    /// Users' balances and what contracts hold. Zero if missing.
+    /// Users' balances and what contracts hold, unless the chain has an EVM. Zero if missing.
     pub balances: BTreeMap<Slot, u64>,
+    /// Where they are otherwise.
+    pub evm: Option<Evm>,
     /// What the open join has locked.
     pub locks: BTreeSet<Slot>,
     /// Merged blocks up to this lane height have been applied.
@@ -70,6 +73,8 @@ pub enum Refusal {
     Expired,
     /// It expires more than [`MAX_EXPIRY`](crate::tx::MAX_EXPIRY) after now.
     Early,
+    /// The block has no room for the gas that it may need.
+    Full,
     /// A step fails, or it is not for this chain.
     Failed,
 }
@@ -78,6 +83,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             balances: BTreeMap::new(),
+            evm: None,
             locks: BTreeSet::new(),
             lane_height: 0,
             height: 0,
@@ -102,6 +108,7 @@ impl Default for State {
 impl Write for State {
     fn write(&self, buf: &mut impl BufMut) {
         self.balances.write(buf);
+        self.evm.write(buf);
         self.locks.write(buf);
         self.lane_height.write(buf);
         self.height.write(buf);
@@ -125,6 +132,7 @@ impl Write for State {
 impl EncodeSize for State {
     fn encode_size(&self) -> usize {
         self.balances.encode_size()
+            + self.evm.encode_size()
             + self.locks.encode_size()
             + self.lane_height.encode_size()
             + self.height.encode_size()
@@ -151,6 +159,7 @@ impl Read for State {
         let any = RangeCfg::from(..);
         Ok(Self {
             balances: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
+            evm: Option::read(buf)?,
             locks: BTreeSet::read_cfg(buf, &(any, ()))?,
             lane_height: u64::read(buf)?,
             height: u64::read(buf)?,
@@ -187,12 +196,56 @@ impl State {
 
     /// The number in a slot.
     pub fn get(&self, slot: &Slot) -> u64 {
-        self.balances.get(slot).copied().unwrap_or(0)
+        match &self.evm {
+            Some(evm) => evm.get(slot),
+            None => self.balances.get(slot).copied().unwrap_or(0),
+        }
+    }
+
+    /// Changes the numbers in these slots, whose users have to fit.
+    pub(crate) fn set(&mut self, slots: impl IntoIterator<Item = (Slot, u64)>) {
+        match &mut self.evm {
+            Some(evm) => slots.into_iter().for_each(|(slot, number)| evm.set(&slot, number)),
+            None => self.balances.extend(slots),
+        }
+    }
+
+    /// Whether the chain can tell all users of these slots apart, see [`evm`](crate::evm).
+    pub(crate) fn fits<'a>(&self, slots: impl Iterator<Item = &'a Slot>) -> bool {
+        self.evm.as_ref().is_none_or(|evm| evm.fits(slots.filter_map(Slot::user)))
+    }
+
+    /// Keeps these users apart from others from now on, if they fit.
+    pub(crate) fn claim(&mut self, users: impl Iterator<Item = UserId>) {
+        if let Some(evm) = &mut self.evm {
+            evm.claim(users);
+        }
+    }
+
+    fn claim_all(&mut self, asset: Asset, request: &Request) {
+        let users: Vec<_> = request.slots(asset).filter_map(|slot| slot.user().copied()).collect();
+        self.claim(request.owners().into_iter().chain(users));
+    }
+
+    /// Whether the chain can tell everyone apart whom the program is about.
+    fn known_apart(&self, asset: Asset, request: &Request) -> bool {
+        let owners: Vec<_> = request.owners().into_iter().map(Slot::Native).collect();
+        self.evm.is_none()
+            || self.fits(owners.iter().chain(&request.slots(asset).collect::<Vec<_>>()))
+    }
+
+    /// Everyone who had something here.
+    pub fn users(&self) -> BTreeSet<&UserId> {
+        let evm = self.evm.iter().flat_map(Evm::users);
+        self.balances.keys().filter_map(Slot::user).chain(evm).collect()
     }
 
     /// Units of an asset on this chain, wherever they are. For its own asset, this leaves out what
     /// is on the partner chain, see [`Slot::Abroad`].
     pub fn holdings(&self, chain: Asset, asset: Asset) -> u128 {
+        if let Some(evm) = &self.evm {
+            return evm.holdings(asset);
+        }
         let counts = |slot: &Slot| match slot {
             Slot::Native(_) | Slot::Collateral(_) | Slot::Fees => asset == chain,
             Slot::Bridged(_) | Slot::Cash => asset != chain,
@@ -239,7 +292,12 @@ impl State {
     /// Whether a payment can be next, except for its signature and what the payee has.
     pub(crate) fn expects(&self, asset: Asset, t: &Transfer) -> bool {
         let locked = [&t.from, &t.to].iter().any(|user| self.locks.contains(&Slot::Native(**user)));
-        t.asset == asset && t.nonce == self.nonce(&t.from) && !locked && self.affords(t)
+        let slots = [t.from, t.to].map(Slot::Native);
+        t.asset == asset
+            && t.nonce == self.nonce(&t.from)
+            && !locked
+            && self.affords(t)
+            && self.fits(slots.iter())
     }
 
     /// Applies a payment, or changes nothing if it is invalid.
@@ -255,12 +313,12 @@ impl State {
         if !t.verify_with(&self.keys) {
             return false;
         }
+        self.claim([t.from, t.to].into_iter());
         self.nonces.insert(t.from, t.nonce + 1);
         self.keys.learn_payer(t);
-        self.balances.insert(Slot::Native(t.from), left);
-        self.balances.insert(Slot::Native(t.to), to);
+        self.set([(Slot::Native(t.from), left), (Slot::Native(t.to), to)]);
         if charge > 0 {
-            self.balances.insert(Slot::Fees, fees);
+            self.set([(Slot::Fees, fees)]);
         }
         true
     }
@@ -330,6 +388,20 @@ impl State {
         if used.any(|slot| self.locks.contains(slot)) {
             return Err(Refusal::Locked);
         }
+        if !self.known_apart(asset, request) {
+            return Err(Refusal::Failed);
+        }
+        if let Some(call) = request.evm() {
+            // Whether it works, and what it touches, only shows when it runs.
+            let evm = self.evm.as_ref().ok_or(Refusal::Failed)?;
+            if !evm.affords(&call) {
+                return Err(Refusal::Failed);
+            }
+            if !evm.has_room(&call) {
+                return Err(Refusal::Full);
+            }
+            return Ok(paid.into_iter().map(|(slot, value)| ((asset, slot), value)).collect());
+        }
         let mut view: View =
             footprint.into_iter().map(|key| (key.clone(), self.get(&key.1))).collect();
         view.extend(paid.into_iter().map(|(slot, value)| ((asset, slot), value)));
@@ -342,9 +414,17 @@ impl State {
         if !request.verify_local(asset, &self.keys) {
             return false;
         }
+        let before: Vec<_> = view.keys().map(|(_, slot)| (slot.clone(), self.get(slot))).collect();
+        self.set(view.into_iter().map(|((_, slot), value)| (slot, value)));
+        if let (Some(call), Some(evm)) = (request.evm(), &mut self.evm)
+            && !evm.run(request.id(), &call, &self.locks, (self.height, self.time))
+        {
+            self.set(before);
+            return false;
+        }
+        self.claim_all(asset, request);
         self.keys.learn_owners(request);
         self.spent.insert(request.id(), request.expires);
-        self.balances.extend(view.into_iter().map(|((_, slot), value)| (slot, value)));
         true
     }
 
@@ -372,19 +452,26 @@ impl State {
         let id = request.id();
         !self.done(&id)
             && self.timely(request)
-            && (self.tries.contains_key(&id) || self.pay(asset, request, least).is_some())
+            && (self.tries.contains_key(&id)
+                || self.known_apart(asset, request) && self.pay(asset, request, least).is_some())
     }
 
     /// Charges a program for the next join. If the other chain left it out before, it has paid.
     pub(crate) fn admit(&mut self, asset: Asset, request: &Request) -> Option<Program> {
         let id = request.id();
-        if self.done(&id) || !self.timely(request) || !request.verify_with(&self.keys) {
+        if self.done(&id)
+            || !self.timely(request)
+            || !self.known_apart(asset, request)
+            || !request.verify_with(&self.keys)
+        {
             return None;
         }
         let tries = match self.tries.get(&id) {
             Some((tries, _)) => tries + 1,
             None => {
-                self.balances.extend(self.pay(asset, request, self.accepted_bid())?);
+                let paid = self.pay(asset, request, self.accepted_bid())?;
+                self.set(paid);
+                self.claim_all(asset, request);
                 self.keys.learn_owners(request);
                 1
             }
@@ -433,11 +520,9 @@ impl State {
                 *closed += u64::from(closes);
             }
             if resolution.closes[asset as usize] {
-                for slot in std::mem::take(&mut self.locks) {
-                    if let Some(value) = resolution.writes.get(&(asset, slot.clone())) {
-                        self.balances.insert(slot, *value);
-                    }
-                }
+                let locks = std::mem::take(&mut self.locks).into_iter();
+                let value = |slot: &Slot| resolution.writes.get(&(asset, slot.clone())).copied();
+                self.set(locks.filter_map(|slot| value(&slot).map(|value| (slot, value))));
             }
         }
         self.lane_height = to;
@@ -457,6 +542,9 @@ impl State {
             self.tries.retain(|_, (_, expires)| *expires >= time);
         }
         self.spent.retain(|_, expires| *expires >= time.saturating_sub(KEEP_SPENT));
+        if let Some(evm) = &mut self.evm {
+            evm.begin(|program| self.spent.contains_key(program));
+        }
         true
     }
 

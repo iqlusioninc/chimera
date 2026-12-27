@@ -17,6 +17,11 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets
       - run: cargo doc --locked --workspace --no-deps
+      - run: |
+          curl -sSfL -o "$RUNNER_TEMP/solc" https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.9.0+commit.e1c1dafd
+          echo "6e88607e4b42b2bf5094d2e4722c2b0f00da68221887f2a65ceaec6e68e1e08c  $RUNNER_TEMP/solc" | sha256sum -c
+          chmod +x "$RUNNER_TEMP/solc"
+          SOLC="$RUNNER_TEMP/solc" crates/merge/contracts/build.sh check
   test:
     runs-on: ubuntu-latest
     steps:

@@ -3,6 +3,7 @@
 //!
 //! Everything is a [`Slot`] with one number in it. A merge locks slots, whatever they stand for.
 use crate::{
+    evm::Evm,
     state::State,
     tx::{Asset, Op, UserId, View},
 };
@@ -153,10 +154,12 @@ pub struct Contracts {
     /// What a payer owes on top for every user whose key the chain has not seen, because it keeps the
     /// key forever. That is the payer of a payment, or everyone who signs a program.
     pub key_fee: u64,
+    /// Keeps everything in an EVM that asks for this much per unit of gas, see [`evm`](crate::evm).
+    pub evm: Option<u64>,
 }
 
 /// The state of both chains before their first block, or `None` if there is more than `u64::MAX`
-/// of an asset.
+/// of an asset, or if two users have the same address in an EVM.
 pub fn genesis(
     accounts: &[BTreeMap<UserId, u64>; 2],
     contracts: &[Contracts; 2],
@@ -172,9 +175,14 @@ pub fn genesis(
         let here = [abroad, own.reserves[chain as usize]];
         sum(accounts[chain as usize].values().copied().chain(here))?;
         let bridged = own.bridged.iter().map(|(user, x)| (Slot::Bridged(*user), *x));
-        let mut state = State::new(accounts[chain as usize].clone());
-        state.balances.extend(bridged);
-        state.balances.extend(
+        let mut state = State::new(BTreeMap::new());
+        state.evm = own.evm.map(|gas_price| Evm::new(chain, gas_price));
+        let native = accounts[chain as usize].iter().map(|(user, x)| (Slot::Native(*user), *x));
+        let users: Vec<_> = native.chain(bridged).collect();
+        state.fits(users.iter().map(|(slot, _)| slot)).then_some(())?;
+        state.claim(users.iter().filter_map(|(slot, _)| slot.user().copied()));
+        state.set(users);
+        state.set(
             [
                 (Slot::Reserve(Asset::A), own.reserves[0]),
                 (Slot::Reserve(Asset::B), own.reserves[1]),
@@ -312,6 +320,8 @@ impl Run {
                 self.take(*chain, Slot::Fees, *amount)?;
                 self.put(*chain, Slot::Native(*treasurer), *amount)
             }
+            // Only works by itself, see `State::call`.
+            Op::Evm { .. } => None,
         }
     }
 

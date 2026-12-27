@@ -10,8 +10,9 @@ use axum::{
 use chimera_lane::Chain;
 use chimera_lane::keys::{Name, PublicKey, name};
 use chimera_merge::{
+    evm::Receipt,
     market::Slot,
-    tx::{Asset, Request, Transfer, UserId},
+    tx::{Asset, Op, Request, Transfer, UserId},
     validator::{CHANNELS, MAX_MESSAGE_SIZE, Validator},
 };
 use commonware_codec::Encode as _;
@@ -90,6 +91,26 @@ pub struct Market {
     pub fees: u64,
 }
 
+/// What a transaction of an EVM did, or would do.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvmResult {
+    /// Whether it succeeded.
+    pub ran: bool,
+    /// Gas that it used.
+    pub gas: u64,
+    /// The contract that it created, in hex.
+    pub created: Option<String>,
+    /// What it returned, in hex. Validators do not keep this for transactions in blocks.
+    pub output: String,
+}
+
+impl EvmResult {
+    fn new(receipt: &Receipt, output: &[u8]) -> Self {
+        let created = receipt.created.map(|address| hex(&address));
+        Self { ran: receipt.ran, gas: receipt.gas, created, output: hex(output) }
+    }
+}
+
 /// One account.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -130,7 +151,7 @@ fn status(validator: &Validator) -> Status {
             abroad: state.get(&Slot::Abroad),
             fees: state.get(&Slot::Fees),
         };
-        let users: BTreeSet<_> = state.balances.keys().filter_map(Slot::user).collect();
+        let users = state.users();
         let history = validator.merger.history(chain);
         // Report only merges whose effect is already in the accounts.
         let applied = history.resolutions.range(..=state.lane_height);
@@ -193,6 +214,42 @@ async fn merge(State(validator): State<Arc<Validator>>, body: String) -> Reply {
         ),
         Err(_) => (StatusCode::BAD_REQUEST, "malformed"),
     }
+}
+
+/// A chain of this validator that has an EVM.
+fn evm(validator: &Validator, chain: &str) -> Result<chimera_merge::state::State, StatusCode> {
+    let index = config::index(chain).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let state = validator.bases[index].as_ref().map(|base| base.finalized());
+    state.filter(|state| state.evm.is_some()).ok_or(StatusCode::NOT_FOUND)
+}
+
+/// What a program's transaction did, once it is in a finalized block.
+async fn receipt(
+    State(validator): State<Arc<Validator>>,
+    UrlPath((chain, program)): UrlPath<(String, String)>,
+) -> Result<Json<Option<EvmResult>>, StatusCode> {
+    let program = parse(&program).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let state = evm(&validator, &chain)?;
+    let receipt = state.evm.as_ref().and_then(|evm| evm.receipt(&program));
+    Ok(Json(receipt.map(|receipt| EvmResult::new(receipt, &[]))))
+}
+
+/// What a transaction would do after the last finalized block. It is an [`Op::Evm`] in hex.
+async fn view(
+    State(validator): State<Arc<Validator>>,
+    UrlPath(chain): UrlPath<String>,
+    body: String,
+) -> Result<Json<EvmResult>, StatusCode> {
+    let op: Op = parse(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let call = Request { ops: vec![op], nonce: 0, fee: None, expires: 0, signatures: vec![] }.evm();
+    let state = evm(&validator, &chain)?;
+    let run = || {
+        let (receipt, output) = state.evm.as_ref()?.view(&call?, state.height, state.time)?;
+        Some(EvmResult::new(&receipt, &output))
+    };
+    // It can take as long as a whole block.
+    let result = tokio::task::block_in_place(run);
+    result.map(Json).ok_or(StatusCode::BAD_REQUEST)
 }
 
 /// Whether a request ran or failed, in a finalized block of any of this validator's
@@ -296,6 +353,8 @@ pub fn run(dir: &Path, index: usize, listen: Option<SocketAddr>) -> Result<()> {
             .route("/transfer", post(transfer))
             .route("/merge", post(merge))
             .route("/done/{request}", get(done))
+            .route("/evm/{chain}/receipt/{program}", get(receipt))
+            .route("/evm/{chain}/view", post(view))
             .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
             .with_state(Arc::new(validator));
         let listener = tokio::net::TcpListener::bind(member.api)

@@ -4,6 +4,7 @@
 //! makes them durable before voting for them, executes them, and turns finalized joins into
 //! claims for the lane.
 use crate::{
+    evm::BLOCK_GAS,
     merger::{MAX_PAYLOAD, Merger},
     state::{Refusal, State},
     sync::{Ask, Manifest, Snapshot, Sync},
@@ -662,13 +663,19 @@ impl Ledger {
             // Between two joins, programs for this chain alone go first. So no merge can keep an
             // oracle from changing its price for long.
             let mut calls = Vec::new();
+            // Transactions that turn out to need something locked take time, but nobody pays for it.
+            let mut tries = 2 * BLOCK_GAS;
             for (_, request) in requests.iter().filter(|(_, r)| r.local().is_some()) {
+                let gas = request.evm().map_or(0, |call| call.gas);
                 if calls.len() < MAX_ITEMS
+                    && gas <= tries
                     && state.preview(asset, request).is_ok()
                     && fits(request.encode_size(), MAX_BODY - reserved)
-                    && state.call(asset, request)
                 {
-                    calls.push((*request).clone());
+                    tries -= gas;
+                    if state.call(asset, request) {
+                        calls.push((*request).clone());
+                    }
                 }
             }
             let mut programs = Vec::new();
@@ -941,7 +948,9 @@ fn pending(state: &State, asset: Asset, request: &Request, now: u64) -> bool {
     }
     match request.local() {
         Some(_) => match state.preview(asset, request) {
-            Err(refusal) => matches!(refusal, Refusal::Locked | Refusal::Early),
+            Err(refusal) => {
+                matches!(refusal, Refusal::Locked | Refusal::Early | Refusal::Full)
+            }
             Ok(_) => true,
         },
         None => request.early(state.time) || state.may_wait(asset, request),
