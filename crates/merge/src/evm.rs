@@ -477,7 +477,7 @@ mod tests {
     use crate::{
         market::{Contracts, genesis},
         state::{Refusal, State},
-        tx::{MAX_EXPIRY, Op, Request, Transfer, User as _},
+        tx::{Fee, MAX_EXPIRY, Op, Request, Transfer, User as _},
     };
     use chimera_lane::keys::PrivateKey;
     use commonware_codec::{Decode as _, DecodeExt as _, Encode as _};
@@ -766,6 +766,34 @@ mod tests {
         assert!(evm(&state).receipt(&bad.id()).is_some());
         assert!(state.begin(Asset::B, MAX_EXPIRY + crate::state::KEEP_SPENT + 1));
         assert!(evm(&state).receipt(&bad.id()).is_none());
+    }
+
+    #[test]
+    fn a_transaction_that_has_to_wait_pays_nothing() {
+        let mut state = chain(Some(0));
+        let fee = Some(Fee { payer: user(1), bid_a: 0, bid_b: 2 });
+        let ops = send(1, 1, Some(address(&user(2))), 1, Bytes::new()).ops;
+        let request = Request::sign_paid(ops, 1, fee, MAX_EXPIRY, &[&key(1)]);
+        state.locks.insert(Slot::Native(user(2)));
+        let before = state.clone();
+        assert!(state.preview(Asset::B, &request).is_ok(), "only shows when it runs");
+        assert!(!state.call(Asset::B, &request));
+        assert_eq!(state, before);
+        state.locks.clear();
+        assert!(state.call(Asset::B, &request) && ran(&state, &request));
+        assert!(state.get(&Slot::Fees) > before.get(&Slot::Fees));
+    }
+
+    #[test]
+    fn what_a_transaction_clears_leaves_nothing_behind() {
+        let mut state = chain(Some(0));
+        let before = evm(&state).accounts[&MARKET].storage.clone();
+        for (nonce, amount) in [(1, 5), (2, 0)] {
+            let data = input("approve(address,uint256)", &[account(&user(2)), number(amount)]);
+            let approve = send(1, nonce, Some(MARKET), 0, data);
+            assert!(state.call(Asset::B, &approve) && ran(&state, &approve));
+            assert_eq!(evm(&state).accounts[&MARKET].storage == before, amount == 0);
+        }
     }
 
     #[test]
