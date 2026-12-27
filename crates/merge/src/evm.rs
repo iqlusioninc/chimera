@@ -563,9 +563,12 @@ mod tests {
         let ether = [Slot::Reserve(Asset::B), Slot::Abroad].into_iter();
         let pledged = users().map(Slot::Collateral);
         assert_eq!(evm.balance(&MARKET), parts(&mut ether.chain(pledged)));
-        let tokens = [Slot::Reserve(Asset::A), Slot::Cash].into_iter();
-        let supply = parts(&mut tokens.chain(users().map(Slot::Bridged)));
-        assert_eq!(view(state, "totalSupply()", &[]), [supply]);
+        let tokens = [Slot::Reserve(Asset::A), Slot::Cash];
+        // Contracts can have some, too.
+        let accounts = evm.accounts.keys().copied().chain(users().map(|user| address(&user)));
+        let holders: BTreeSet<Address> = accounts.collect();
+        let held = holders.into_iter().map(|holder| evm.word(&place(1, holder))).sum::<u64>();
+        assert_eq!(view(state, "totalSupply()", &[]), [parts(&mut tokens.into_iter()) + held]);
         assert_eq!(State::decode_cfg(state.encode(), &()).unwrap(), *state);
     }
 
@@ -683,7 +686,7 @@ mod tests {
             }
         }
         // It keeps to the limit, and cannot sell what the user does not have.
-        let greedy = input("sellEther(uint256)", &[number(1000)]);
+        let greedy = input("sellEther(uint256)", &[number(2000)]);
         let missing = input("sellToken(uint256,uint256)", &[number(500_000), number(0)]);
         for (nonce, value, data) in [(100, 1000, greedy), (101, 0, missing)] {
             let request = send(1, nonce, Some(MARKET), value, data);
@@ -790,7 +793,7 @@ mod tests {
         assert_eq!(chain(Some(0)).preview(Asset::B, &twice), Err(Refusal::Failed));
         let on_a =
             Op::Move { chain: Asset::A, asset: Asset::A, from: user(1), to: user(2), amount: 1 };
-        let both = Request::sign(vec![one, on_a], 0, MAX_EXPIRY, &[&key(1)]);
+        let both = Request::sign(vec![one, on_a], 0, MAX_EXPIRY, &[&key(1), &key(2)]);
         assert!(!both.merges() && !both.verify());
         assert!(chain(Some(0)).join(Asset::B, vec![both]).is_none());
         // Someone else's transaction.
