@@ -393,7 +393,7 @@ mod tests {
         });
         let Some(view) = execute(ops, view.collect()) else { return false };
         for ((chain, slot), value) in view {
-            states[chain as usize].balances.insert(slot, value);
+            states[chain as usize].set([(slot, value)]);
         }
         true
     }
@@ -539,7 +539,8 @@ mod tests {
         let mut worked = [0; 10];
         for seed in 0..200 {
             let mut r = StdRng::seed_from_u64(seed);
-            let contracts = [(); 2].map(|()| Contracts {
+            // With and without an EVM on each chain.
+            let contracts = [seed & 1, seed & 2].map(|evm| Contracts {
                 bridged: (1..4).map(|i| (user(i), r.random_range(0..200))).collect(),
                 reserves: [r.random_range(0..500), r.random_range(0..500)],
                 cash: r.random_range(0..500),
@@ -549,13 +550,13 @@ mod tests {
                 min_bid: 0,
                 min_fee: 0,
                 key_fee: 0,
+                evm: (evm > 0).then_some(0),
             });
             let accounts =
                 [(); 2].map(|()| (1..4).map(|i| (user(i), r.random_range(0..200))).collect());
             let mut states = genesis(&accounts, &contracts).unwrap();
             for state in &mut states {
-                state.balances.insert(Slot::Fees, 500);
-                state.balances.insert(Slot::Native(user(8)), 0);
+                state.set([(Slot::Fees, 500), (Slot::Native(user(8)), 0)]);
             }
             let before = supply(&states);
             for _ in 0..100 {

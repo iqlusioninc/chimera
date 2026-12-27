@@ -15,7 +15,7 @@ use crate::{
     tx::{Asset, UserId, record},
 };
 use bytes::{BufMut, Bytes};
-use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write};
+use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, Write};
 use commonware_cryptography::sha256::Digest;
 use revm::{
     Context, Database, ExecuteEvm as _, MainBuilder as _, MainContext as _,
@@ -101,8 +101,11 @@ record!(
 record!(
     /// An account of the EVM. Users' accounts have no code.
     Account {
+        /// Its ether.
         balance: u64 = (),
+        /// How many transactions it sent, or contracts it created.
         nonce: u64 = (),
+        /// Its runtime code.
         code: Bytes = RangeCfg::from(..),
         /// Never contains zeros, because the EVM cannot tell them from missing ones.
         storage: BTreeMap<[u8; 32], [u8; 32]> = (RangeCfg::from(..), ((), ())),
@@ -478,6 +481,7 @@ mod tests {
     };
     use chimera_lane::keys::PrivateKey;
     use commonware_codec::{Decode as _, DecodeExt as _, Encode as _};
+    use commonware_cryptography::Signer as _;
     use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
 
     const GAS: u64 = 200_000;
