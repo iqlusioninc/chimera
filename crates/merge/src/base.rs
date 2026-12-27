@@ -4,6 +4,7 @@
 //! makes them durable before voting for them, executes them, and turns finalized joins into
 //! claims for the lane.
 use crate::{
+    eth::{Past, Pool, Transaction},
     evm::BLOCK_GAS,
     merger::{MAX_PAYLOAD, Merger},
     state::{Refusal, State},
@@ -107,6 +108,7 @@ enum Packet {
     /// Asks for a chunk of the state with this commitment.
     WantChunk(Digest, u64),
     Chunk(Digest, u64, Bytes),
+    Ethereum(Transaction),
 }
 
 impl Write for Packet {
@@ -147,6 +149,10 @@ impl Write for Packet {
                 index.write(buf);
                 chunk.write(buf);
             }
+            Self::Ethereum(tx) => {
+                8u8.write(buf);
+                tx.write(buf);
+            }
         }
     }
 }
@@ -164,6 +170,7 @@ impl EncodeSize for Packet {
             Self::Chunk(state, index, chunk) => {
                 state.encode_size() + index.encode_size() + chunk.encode_size()
             }
+            Self::Ethereum(tx) => tx.encode_size(),
         }
     }
 }
@@ -184,6 +191,7 @@ impl Read for Packet {
                 let (state, index) = (Digest::read(buf)?, u64::read(buf)?);
                 Ok(Self::Chunk(state, index, Bytes::read_cfg(buf, &limit)?))
             }
+            8 => Ok(Self::Ethereum(Transaction::read(buf)?)),
             tag => Err(Error::InvalidEnum(tag)),
         }
     }
@@ -257,12 +265,21 @@ impl Read for Record {
 
 #[allow(clippy::large_enum_variant)] // Short-lived.
 enum Message {
-    Propose { parent: Digest, response: oneshot::Sender<Digest> },
-    Verify { parent: Digest, block: Digest, response: oneshot::Sender<bool> },
+    Propose {
+        parent: Digest,
+        response: oneshot::Sender<Digest>,
+    },
+    Verify {
+        parent: Digest,
+        block: Digest,
+        response: oneshot::Sender<bool>,
+    },
     Broadcast(Digest),
     Finalized(Finalization<Scheme, Digest>),
     Transfer(Transfer),
     Request(Request),
+    /// Is in the pool already.
+    Ethereum(Transaction),
 }
 
 impl Policy for Message {
@@ -277,13 +294,15 @@ impl Policy for Message {
 #[derive(Clone)]
 pub struct Base {
     sender: mailbox::Sender<Message>,
-    finalized: Arc<Mutex<State>>,
+    finalized: Arc<Mutex<Arc<State>>>,
     synced: Arc<AtomicU64>,
+    pool: Arc<Mutex<Pool>>,
+    past: Arc<Mutex<Past>>,
 }
 
 impl Base {
     /// Accounts after the last finalized block that this validator has executed.
-    pub fn finalized(&self) -> State {
+    pub fn finalized(&self) -> Arc<State> {
         self.finalized.lock().expect("no panics while held").clone()
     }
 
@@ -301,6 +320,32 @@ impl Base {
     /// validators.
     pub fn request(&self, request: Request) {
         let _ = self.sender.enqueue(Message::Request(request));
+    }
+
+    /// Queues a transaction that a wallet signed, and passes it on to the chain's validators. Says why if it
+    /// cannot run. That can take as long as running it.
+    pub fn ethereum(&self, tx: Transaction) -> Result<Digest, &'static str> {
+        let state = self.finalized();
+        self.pool.lock().expect("no panics while held").add(&state, tx.clone())?;
+        let (hash, nonce) = (tx.hash, tx.nonce);
+        let from = tx.sender().expect("the pool checked it");
+        let evm = state.evm.as_ref().expect("the pool checked it");
+        if !evm.can_run(&tx.call(from), state.height, state.time) {
+            self.pool.lock().expect("no panics while held").remove(from, nonce, &hash);
+            return Err("intrinsic gas too low, or not allowed");
+        }
+        let _ = self.sender.enqueue(Message::Ethereum(tx));
+        Ok(hash)
+    }
+
+    /// Reads the wallets' transactions that wait.
+    pub fn with_pool<T>(&self, read: impl FnOnce(&Pool) -> T) -> T {
+        read(&self.pool.lock().expect("no panics while held"))
+    }
+
+    /// Reads the recent blocks of a chain with an EVM.
+    pub fn with_past<T>(&self, read: impl FnOnce(&Past) -> T) -> T {
+        read(&self.past.lock().expect("no panics while held"))
     }
 }
 
@@ -421,6 +466,10 @@ struct Ledger {
     /// one with the same nonce.
     transfers: BTreeMap<(UserId, u64, Digest), Transfer>,
     requests: BTreeMap<Digest, Request>,
+    /// Wallets' transactions, shared with [`Base`].
+    pool: Arc<Mutex<Pool>>,
+    /// Recent blocks, shared with [`Base`].
+    past: Arc<Mutex<Past>>,
     /// Claims for this chain's finalized joins, by request, until they are settled.
     claims: BTreeMap<u64, Claim>,
     /// Entries to append to the log.
@@ -457,6 +506,8 @@ impl Ledger {
             snapshots: BTreeMap::new(),
             transfers: BTreeMap::new(),
             requests: BTreeMap::new(),
+            pool: Arc::default(),
+            past: Arc::default(),
             claims: BTreeMap::new(),
             records: Vec::new(),
             positions: HashMap::new(),
@@ -589,6 +640,8 @@ impl Ledger {
         let mut state = self.state(parent)?.clone();
         let (asset, transfers, requests) = (self.asset, &self.transfers, self.ranked());
         let time = self.merger.now().max(state.time);
+        let waiting = self.pool.lock().expect("no panics while held").clone();
+        let mut useless = Vec::new();
         let block = self.merger.with_partner(self.chain, |history, partner, lead| {
             let lane_height = history.height;
             if !state.settle(asset, history, lane_height) {
@@ -679,6 +732,36 @@ impl Ledger {
                     }
                 }
             }
+            // The best price first, but each wallet's transactions in order. Programs come first, because
+            // a wallet's transactions may be free.
+            let mut ethereum = Vec::new();
+            if let Some(evm) = &state.evm {
+                let asks = evm.rules.gas_price;
+                let next = |from, nonce| {
+                    let tx = waiting.get(from, nonce)?;
+                    Some((tx.price(asks)?, Reverse((from, nonce))))
+                };
+                let wallets = waiting.wallets().into_iter();
+                let mut heads: BinaryHeap<_> =
+                    wallets.filter_map(|from| next(from, evm.nonce(&from))).collect();
+                while ethereum.len() < MAX_ITEMS
+                    && let Some((_, Reverse((from, nonce)))) = heads.pop()
+                {
+                    let tx = waiting.get(from, nonce).expect("it was there");
+                    if tx.gas > tries || !fits(tx.encode_size(), MAX_BODY - reserved) {
+                        continue;
+                    }
+                    tries -= tx.gas;
+                    match state.ethereum(tx) {
+                        Ok(()) => {
+                            ethereum.push(Transaction::clone(tx));
+                            heads.extend(next(from, nonce + 1));
+                        }
+                        Err(Refusal::Failed) => useless.push((from, nonce, tx.hash)),
+                        Err(_) => {}
+                    }
+                }
+            }
             let mut programs = Vec::new();
             if idle {
                 // The programs run and pay in the order of their bids, whatever order they are picked
@@ -707,8 +790,24 @@ impl Ledger {
             let join = (!programs.is_empty()).then(|| state.lock(asset, programs));
             let (chain, height) = (asset, state.height);
             let state = state.commitment(self.checkpoint);
-            Ok(Block { chain, parent, height, time, lane_height, transfers, calls, join, state })
+            Ok(Block {
+                chain,
+                parent,
+                height,
+                time,
+                lane_height,
+                transfers,
+                calls,
+                ethereum,
+                join,
+                state,
+            })
         })?;
+        if !useless.is_empty() {
+            // Such as those with too little gas for their input. They would be tried again for free.
+            let mut pool = self.pool.lock().expect("no panics while held");
+            useless.iter().for_each(|(from, nonce, hash)| pool.remove(*from, *nonce, hash));
+        }
         let digest = block.digest();
         self.arrived(block, true);
         Ok(digest)
@@ -792,6 +891,20 @@ impl Ledger {
         }
         let tip = self.finalized;
         let state = self.state(tip)?.clone();
+        if state.evm.is_some() {
+            let mut new = Vec::new();
+            let mut cursor = tip;
+            while cursor != self.executed
+                && let (Some(block), Some(state)) =
+                    (self.blocks.get(&cursor), self.states.get(&cursor))
+            {
+                new.push((block, state));
+                cursor = block.parent;
+            }
+            let mut past = self.past.lock().expect("no panics while held");
+            new.into_iter().rev().for_each(|(block, state)| past.add(block, state));
+            self.pool.lock().expect("no panics while held").update(&state);
+        }
         self.executed = tip;
         for (height, (headers, finalization)) in std::mem::take(&mut self.proofs) {
             let digest = headers[0].digest();
@@ -872,6 +985,7 @@ impl Ledger {
         self.requests.retain(|_, request| pending(&state, self.asset, request, now));
         self.transfers
             .retain(|(from, nonce, _), t| *nonce >= state.nonce(from) && state.affords(t));
+        self.pool.lock().expect("no panics while held").update(&state);
         self.proofs.clear();
         self.keep(state.height, snapshot.clone());
         self.save(digest, &state, snapshot);
@@ -965,19 +1079,36 @@ pub struct Actor<E> {
     merger: Merger,
     lane: Lane,
     mailbox: mailbox::Receiver<Message>,
-    finalized: Arc<Mutex<State>>,
+    /// Shares what it knows with others.
+    base: Shared,
+}
+
+struct Shared {
+    finalized: Arc<Mutex<Arc<State>>>,
     synced: Arc<AtomicU64>,
+    pool: Arc<Mutex<Pool>>,
+    past: Arc<Mutex<Past>>,
 }
 
 impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
     /// Creates an actor and the handle that feeds it.
     pub fn new(context: E, config: Config, merger: Merger, lane: Lane) -> (Self, Base) {
         let (sender, mailbox) = mailbox::new(context.child("mailbox"), config.mailbox_size);
-        let state = config.genesis.clone();
-        let finalized = Arc::new(Mutex::new(state));
-        let synced = Arc::new(AtomicU64::new(0));
-        let base = Base { sender, finalized: finalized.clone(), synced: synced.clone() };
-        (Self { context, config, merger, lane, mailbox, finalized, synced }, base)
+        let state = Arc::new(config.genesis.clone());
+        let base = Base {
+            sender,
+            finalized: Arc::new(Mutex::new(state)),
+            synced: Arc::default(),
+            pool: Arc::default(),
+            past: Arc::default(),
+        };
+        let shared = Shared {
+            finalized: base.finalized.clone(),
+            synced: base.synced.clone(),
+            pool: base.pool.clone(),
+            past: base.past.clone(),
+        };
+        (Self { context, config, merger, lane, mailbox, base: shared }, base)
     }
 
     /// Replays the log and starts serving consensus.
@@ -985,10 +1116,10 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
         self,
         network: (impl Sender<Name = Name>, impl Receiver<Name = Name>),
     ) -> Handle<()> {
-        let Self { context, config, merger, lane, mailbox, finalized, synced } = self;
+        let Self { context, config, merger, lane, mailbox, base } = self;
         context.spawn(move |context| async move {
             let log = context.child("log");
-            let actor = Self { context: log, config, merger, lane, mailbox, finalized, synced };
+            let actor = Self { context: log, config, merger, lane, mailbox, base };
             if let Err(error) = actor.run(context, network).await {
                 error!(%error, "chain stopped");
             }
@@ -1020,6 +1151,8 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
             self.merger,
             self.config.checkpoint,
         );
+        ledger.pool = self.base.pool.clone();
+        ledger.past = self.base.past.clone();
         {
             let mut position = journal.bounds().start;
             let stream = journal.replay(journal.bounds(), BUFFER, ReadOptions::default()).await?;
@@ -1077,8 +1210,8 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
             });
             match ledger.execute() {
                 Ok(Some(state)) => {
-                    self.synced.store(ledger.synced, Ordering::Relaxed);
-                    *self.finalized.lock().expect("no panics while held") = state;
+                    self.base.synced.store(ledger.synced, Ordering::Relaxed);
+                    *self.base.finalized.lock().expect("no panics while held") = Arc::new(state);
                 }
                 Ok(None) => {}
                 Err(unknown) => note(unknown),
@@ -1175,8 +1308,11 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                         regossip = context.current() + REGOSSIP;
                         let transfers = ledger.transfers.values().take(64).cloned();
                         let requests = ledger.ranked().into_iter().take(64).map(|(_, r)| r.clone());
+                        let pool = ledger.pool.lock().expect("no panics while held").clone();
+                        let ethereum = pool.iter().take(64).map(|(_, tx)| tx.clone());
                         for packet in transfers.map(Packet::Transfer)
                             .chain(requests.map(Packet::Request))
+                            .chain(ethereum.map(Packet::Ethereum))
                         {
                             let _ = sender.send(Recipients::All, packet.encode(), false);
                         }
@@ -1216,6 +1352,10 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                                 let _ = sender.send(Recipients::All, packet, false);
                             }
                         }
+                        Message::Ethereum(tx) => {
+                            let packet = Packet::Ethereum(tx).encode();
+                            let _ = sender.send(Recipients::All, packet, false);
+                        }
                     }
                 },
                 packet = receiver.recv() => {
@@ -1243,6 +1383,12 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                         }
                         Ok(Packet::Request(request)) => {
                             ledger.add_request(request);
+                        }
+                        Ok(Packet::Ethereum(tx)) => {
+                            if let Some(state) = ledger.states.get(&ledger.executed) {
+                                let mut pool = ledger.pool.lock().expect("no panics while held");
+                                let _ = pool.add(state, tx);
+                            }
                         }
                         Ok(Packet::WantState(height)) => {
                             if let Some((newest, snapshot)) = ledger.snapshots.last_key_value()
@@ -1304,7 +1450,8 @@ impl Ledger {
 mod tests {
     use super::*;
     use crate::demand::{BUSY, Demand, PERIOD};
-    use crate::market::Slot;
+    use crate::eth::tests::{Terms, contracts, wallet};
+    use crate::market::{self, Slot};
     use crate::merger::{
         Host,
         tests::{certify, claim, request, schemes},
@@ -1753,6 +1900,74 @@ mod tests {
             let picked = joined(&next(&mut ledger));
             assert!(picked.contains(&ids[often]) && !picked.contains(&ids[1 - often]));
         }
+    }
+
+    /// Chain A with an EVM where gas costs 1, and wallets 1 and 2 have a million each.
+    fn with_wallets() -> Ledger {
+        let mut ledger = self::ledger();
+        let purse = [1, 2].map(|seed| (UserId::wallet(wallet(seed).1), 1_000_000));
+        let accounts = [purse.into(), BTreeMap::new()];
+        let [start, _] = market::genesis(&accounts, &[contracts(1), Default::default()]).unwrap();
+        ledger.states = HashMap::from([(genesis(Chain::A), start)]);
+        ledger
+    }
+
+    fn add(ledger: &Ledger, tx: Transaction) -> Result<(), &'static str> {
+        ledger.pool.lock().unwrap().add(&ledger.states[&ledger.executed], tx)
+    }
+
+    #[test]
+    fn wallets_run_in_order_and_by_price() {
+        let mut ledger = with_wallets();
+        let ((key, one), (other, two)) = (wallet(1), wallet(2));
+        let pay = |nonce, tip| Terms { tip, max_fee: 9, ..Terms::pay(nonce, [9; 20], 1) };
+        let first = [pay(0, 0), pay(1, 7), pay(3, 7)].map(|terms| terms.sign(&key));
+        let second = [pay(0, 3), pay(1, 2)].map(|terms| terms.sign(&other));
+        for tx in first.iter().chain(&second).rev() {
+            assert_eq!(add(&ledger, tx.clone()), Ok(()));
+        }
+        extend(&mut ledger, 1);
+        let block = ledger.blocks[&ledger.finalized].clone();
+        let expected = [&second[0], &second[1], &first[0], &first[1]];
+        assert!(block.ethereum.iter().eq(expected), "and one waits for nonce 2");
+        let pool = ledger.pool.lock().unwrap().clone();
+        assert_eq!(pool.iter().map(|(_, tx)| tx.hash).collect::<Vec<_>>(), [first[2].hash]);
+
+        // What wallets ask about later.
+        let past = ledger.past.lock().unwrap();
+        let (found, index) = past.transaction(&first[1].hash).unwrap();
+        assert_eq!((found.height, found.digest, index), (1, ledger.finalized, 3));
+        let senders = found.transactions.iter().map(|(_, done)| done.from);
+        assert_eq!(senders.collect::<Vec<_>>(), [two, two, one, one]);
+        drop(past);
+
+        // Nobody can run them twice or skip one.
+        for ethereum in [vec![first[0].clone()], vec![first[2].clone()]] {
+            let mut bad = next(&mut ledger);
+            bad.ethereum = ethereum;
+            let digest = bad.digest();
+            ledger.arrived(bad, true);
+            assert_eq!(ledger.check(ledger.finalized, digest), Ok(false));
+        }
+    }
+
+    #[test]
+    fn useless_transactions_are_dropped_and_blocked_ones_wait() {
+        let mut ledger = with_wallets();
+        let ((key, one), (other, _)) = (wallet(1), wallet(2));
+        let useless = Terms { gas: 20_000, ..Terms::pay(0, [9; 20], 1) }.sign(&key);
+        let blocked = Terms::pay(0, [8; 20], 1).sign(&other);
+        assert_eq!(add(&ledger, useless.clone()), Ok(()), "only shows when it runs");
+        assert_eq!(add(&ledger, blocked.clone()), Ok(()));
+        let lock = Slot::Native(UserId::wallet([8; 20]));
+        let start = ledger.states.get_mut(&ledger.executed).unwrap();
+        start.locks.insert(lock);
+        assert!(next(&mut ledger).ethereum.is_empty());
+        let pool = ledger.pool.lock().unwrap().clone();
+        assert!(pool.get(one, 0).is_none());
+        assert_eq!(pool.iter().count(), 1);
+        ledger.states.get_mut(&ledger.executed).unwrap().locks.clear();
+        assert_eq!(next(&mut ledger).ethereum, [blocked]);
     }
 
     /// Its partner starts it again as long as this chain accepts the bid. If this chain asked for more,

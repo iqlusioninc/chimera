@@ -195,7 +195,33 @@ lock and exchange. An adapter ([`evm.rs`](crates/merge/src/evm.rs)) says where a
   then only one chain would have applied the merge.
 - **Addresses** are the last 20 bytes of a user's id. If two users have the same, only the first one to use
   it can take part.
-- **Gas** costs `evm` in `network.json` for each unit, on top of the bid. A block has room for 10 million.
+- **Gas** costs `gas_price` under `evm` in `network.json` for each unit, on top of the bid. A block has room for
+  10 million.
+
+### Ordinary wallets
+
+A chain can also take transactions from Ethereum wallets, and answers their JSON-RPC calls:
+
+```sh
+chimera-node init --dir net --evm B --wallet 0x<your address>   # also prints the URL and the chain id
+```
+
+Start the validators, then add a network to the wallet with that URL, such as `http://127.0.0.1:9403/rpc/B`, and
+that chain id. The wallet starts with 10^18 units, which it shows as 1. CI uses such a chain with ethers and viem:
+payments, contracts, events, waiting and replaced transactions.
+
+- **Only if the chain allows it.** Wallets sign with ECDSA, which a quantum computer could forge. So `wallets` is
+  off unless `--wallet` or `network.json` turns it on. A forger could spend what wallets have, but not what
+  belongs to users with post-quantum keys, nor change blocks.
+- **Wallets and users can pay each other** and use the same contracts: `chimera-node transfer --dir net B 5 dave 0x…`.
+  A wallet cannot sign merged programs, so it cannot take part in a merge.
+- **One unit is a wei.** A chain has at most 2^64 of them, so 18 times what wallets show as 1.
+- **Fees:** a wallet pays `gas_price` and any tip, but no bid. Higher tips go first when a block is full, after all
+  programs. If gas is free, anyone can fill blocks for nothing.
+- **Every block is final,** so there is nothing to wait for after the receipt.
+- **Validators only have the accounts after the last block,** and remember up to 50,000 blocks with their
+  events. A restart or a state sync can forget them. Questions about older events fail instead of returning nothing.
+  Calls that name one of the last 256 blocks get the answer for the last one.
 
 ## Guarantees
 
@@ -263,6 +289,8 @@ Any base consensus works if it produces finality certificates that the partner c
 - **EVM:** the same random programs on a chain with and one without an EVM, the contract's view of every number,
   swaps through the contract and by programs, transactions that touch locked numbers directly or through other
   contracts, the liquidation with an EVM on either chain or both, and a pool that both kinds of users share.
+- **Wallets:** a known transaction, every changed bit of others, replays on the same and other chains, order by price
+  and nonce, locked accounts, a full pool, and a real network used through ethers and viem.
 - **Processes:** the demos above, including a withdrawal of the fees, with real sockets, disks and `SIGKILL`.
 
 Removing the freshness rule, the cross-chain check, a quorum member or either log sync each makes a
@@ -303,8 +331,9 @@ Signatures and connections are meant to withstand quantum computers:
 | Encryption of connections | ChaCha20-Poly1305 |
 | Digests | SHA-256, and SHA3-256 in the handshake |
 
-There is no classical algorithm next to them, so a break of ML-DSA or ML-KEM breaks Chimera. The HTTP
-API is not encrypted at all.
+The exception are transactions of [Ethereum wallets](#ordinary-wallets), on chains that allow them. Apart from
+that, there is no classical algorithm next to them, so a break of ML-DSA or ML-KEM breaks Chimera. The HTTP API is
+not encrypted at all.
 
 A public key has 1952 bytes and a signature 3309, compared with 32 and 64 for Ed25519. So keys are
 stored once and otherwise named by their hash:
@@ -438,8 +467,11 @@ after 0.3 s instead of 1.8 s.
 - Merged programs cannot call contracts of an EVM, only what the adapter knows. Another pool or token needs
   its own entries there, and rules that both chains run. If the adapter misreads the contract, that chain
   can lose what the contract has.
-- An EVM has no Ethereum JSON-RPC, and wallets cannot sign for it, because users have post-quantum keys. Merges
-  write to the token without `Transfer` events, and validators keep no logs. The whole EVM is in memory.
+- Ethereum wallets cannot take part in merges, and their signatures are not safe from quantum computers. Merges
+  write to the token without `Transfer` events. JSON-RPC has no filters, subscriptions or traces, no accounts of older
+  blocks, and no Merkle proofs. Blob and account-code transactions are refused. The whole EVM is in memory.
+- Wallets' transactions have no expiry date. One that waits for an earlier nonce stays until it is replaced, a better one
+  needs its place, or the validator restarts.
 - A transaction that needs something locked costs nothing until it runs. A leader stops trying them after 20
   million gas for each block.
 - The proofs cover merged programs and locks, but not the EVM. Random tests compare chains with and without one.

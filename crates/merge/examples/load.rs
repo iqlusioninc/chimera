@@ -127,6 +127,7 @@ fn claim(namespace: &[u8], seq: u64, requests: &[Request], users: u64) -> Claim 
         lane_height: 0,
         transfers: vec![],
         calls: vec![],
+        ethereum: vec![],
         join: Some(join),
         state: None,
     };

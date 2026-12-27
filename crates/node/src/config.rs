@@ -4,8 +4,9 @@ use anyhow::{Context as _, Result, bail, ensure};
 use chimera_lane::keys::{PrivateKey, PublicKey};
 use chimera_lane::{Chain, Graph};
 use chimera_merge::{
+    evm::Rules,
     market::{Contracts, genesis},
-    tx::{Asset, User as _},
+    tx::{Asset, User as _, UserId},
     validator::Setup,
 };
 use clap::Args;
@@ -42,6 +43,11 @@ pub struct Shape {
     /// example users have too little. Set `evm` in network.json to charge for it.
     #[arg(long, value_delimiter = ',')]
     pub evm: Vec<AssetArg>,
+    /// Address of an Ethereum wallet, such as "0x12…". Chains with an EVM then accept what wallets sign,
+    /// give this one 10^18 units, which it shows as 1, and charge 1 for each unit of gas. Such signatures
+    /// are not safe from quantum computers, unlike all others here. Can be repeated.
+    #[arg(long, value_name = "ADDRESS", requires = "evm")]
+    pub wallet: Vec<String>,
 }
 
 /// A validator, as everyone sees it.
@@ -81,8 +87,34 @@ pub struct Market {
     /// What a payer owes on top for each user whose public key the chain has not seen, in the chain's
     /// own asset. The chain keeps the key forever.
     pub key_fee: u64,
-    /// Price of a unit of gas in the chain's own asset. Only chains that have this have an EVM.
-    pub evm: Option<u64>,
+    /// Only chains that have this have an EVM.
+    pub evm: Option<EvmRules>,
+}
+
+/// How a chain runs its EVM.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvmRules {
+    /// Price of a unit of gas in the chain's own asset.
+    pub gas_price: u64,
+    /// Tells the chain from all others. Has to be new for each chain and network, or else others can
+    /// repeat a wallet's transactions there.
+    pub chain_id: u64,
+    /// Whether the chain accepts transactions that Ethereum wallets signed. Those signatures are not safe
+    /// from quantum computers.
+    #[serde(default)]
+    pub wallets: bool,
+}
+
+/// Reads a user's id, or the address of an Ethereum wallet.
+pub fn user(text: &str) -> Result<UserId> {
+    match text.strip_prefix("0x") {
+        Some(address) => {
+            let address = from_hex(address).and_then(|bytes| bytes.try_into().ok());
+            Ok(UserId::wallet(address.context("an address has 0x and 40 hex digits")?))
+        }
+        None => parse(text),
+    }
 }
 
 /// Contents of `network.json`. Must be the same for every validator.
@@ -90,7 +122,8 @@ pub struct Market {
 pub struct Network {
     /// Validators of both chains.
     pub validators: Vec<Member>,
-    /// Initial balances by chain and user id, which is a hash of the user's public key.
+    /// Initial balances by chain and user id, which is a hash of the user's public key, or by the address
+    /// of an Ethereum wallet.
     pub accounts: BTreeMap<String, BTreeMap<String, u64>>,
     /// Swap pools and lending markets by chain.
     #[serde(default)]
@@ -127,6 +160,18 @@ impl Network {
         serde_json::from_slice(&text).with_context(|| format!("invalid {}", path.display()))
     }
 
+    /// Says how to reach the chains with a wallet.
+    pub fn print_wallets(&self) {
+        for (chain, market) in &self.markets {
+            let Some(rules) = market.evm.as_ref().filter(|rules| rules.wallets) else { continue };
+            let Some(member) = self.validators.iter().find(|v| v.chains.contains(chain)) else {
+                continue;
+            };
+            let (api, id) = (member.api, rules.chain_id);
+            println!("Chain {chain} for wallets: http://{api}/rpc/{chain} with chain id {id}");
+        }
+    }
+
     /// Converts the file into protocol settings.
     pub fn setup(&self) -> Result<Setup> {
         let validators: Vec<PublicKey> =
@@ -143,12 +188,12 @@ impl Network {
         let mut accounts = [BTreeMap::new(), BTreeMap::new()];
         for (chain, balances) in &self.accounts {
             for (key, amount) in balances {
-                accounts[index(chain)?].insert(parse(key)?, *amount);
+                accounts[index(chain)?].insert(user(key)?, *amount);
             }
         }
         let mut contracts = [Contracts::default(), Contracts::default()];
         for (chain, market) in &self.markets {
-            let bridged = market.bridged.iter().map(|(key, amount)| Ok((parse(key)?, *amount)));
+            let bridged = market.bridged.iter().map(|(key, amount)| Ok((user(key)?, *amount)));
             contracts[index(chain)?] = Contracts {
                 bridged: bridged.collect::<Result<_>>()?,
                 reserves: market.reserves,
@@ -159,13 +204,20 @@ impl Network {
                 min_bid: market.min_bid,
                 min_fee: market.min_fee,
                 key_fee: market.key_fee,
-                evm: market.evm,
+                evm: market.evm.as_ref().map(|rules| Rules {
+                    gas_price: rules.gas_price,
+                    chain_id: rules.chain_id,
+                    wallets: rules.wallets,
+                }),
             };
         }
         ensure!(
             genesis(&accounts, &contracts).is_some(),
             "too much of an asset, or two users with one address"
         );
+        if let [Some(a), Some(b)] = contracts.each_ref().map(|c| c.evm) {
+            ensure!(a.chain_id != b.chain_id, "both chains have the same chain_id");
+        }
         ensure!(self.block_time_ms <= 500, "block_time_ms must be at most 500");
         ensure!(self.merge_timeout_ms > 0, "merge_timeout_ms must be positive");
         ensure!(self.checkpoint_blocks > 0, "checkpoint_blocks must be positive");
@@ -260,7 +312,20 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
     let common = Market { treasurer, min_bid: 1, min_fee: 1, key_fee: 10, ..Market::default() };
     let lending = Market { cash: 100_000, price: 1_100_000, oracle, ..common.clone() };
     let pool = Market { reserves: [10_000_000, 8_440_000], ..common };
-    let evm = |asset| shape.evm.iter().any(|a| a.0 == asset).then_some(0);
+    for wallet in &shape.wallet {
+        user(wallet)?;
+        for chain in &shape.evm {
+            let chain = ["A", "B"][chain.0 as usize];
+            accounts.entry(chain).or_default().insert(wallet.clone(), 1_000_000_000_000_000_000);
+        }
+    }
+    let wallets = !shape.wallet.is_empty();
+    let id = 1_000_000_000 + u64::from(rand::random::<u32>()) * 2;
+    let evm = |asset| {
+        let has = shape.evm.iter().any(|a| a.0 == asset);
+        let gas_price = u64::from(wallets);
+        has.then_some(EvmRules { gas_price, chain_id: id + asset as u64, wallets })
+    };
     let lending = Market { evm: evm(Asset::A), ..lending };
     let pool = Market { evm: evm(Asset::B), ..pool };
     let network = Network {

@@ -519,6 +519,7 @@ pub(crate) mod tests {
             lane_height: 0,
             transfers: vec![],
             calls: vec![],
+            ethereum: vec![],
             join: Some(state.join(chain, vec![request.clone()]).unwrap()),
             state: None,
         }

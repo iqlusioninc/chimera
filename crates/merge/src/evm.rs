@@ -11,7 +11,9 @@
 //! be applied whatever happens. In between, users send ordinary transactions to any contract. A
 //! transaction that would change a locked slot does not get into a block, whichever contract does it.
 use crate::{
+    eth::AccessList,
     market::Slot,
+    state::Refusal,
     tx::{Asset, UserId, record},
 };
 use bytes::{BufMut, Bytes};
@@ -20,7 +22,11 @@ use commonware_cryptography::sha256::Digest;
 use revm::{
     Context, Database, ExecuteEvm as _, MainBuilder as _, MainContext as _,
     bytecode::Bytecode,
-    context::{BlockEnv, TxEnv, result::ExecutionResult},
+    context::{
+        BlockEnv, TxEnv,
+        result::ExecutionResult,
+        transaction::{AccessList as RevmAccessList, AccessListItem},
+    },
     primitives::{Address as RevmAddress, B256, TxKind, U256, hardfork::SpecId, keccak256},
     state::{AccountInfo, EvmState},
 };
@@ -39,9 +45,7 @@ pub const FEES: Address = *b"chimera-merge-fees--";
 /// Most gas that the transactions of a block can ask for.
 pub const BLOCK_GAS: u64 = 10_000_000;
 /// Most bytes that a transaction can carry. Enough to create the largest contracts.
-const MAX_DATA: usize = 64 * 1024;
-/// What contracts see as the chain's id.
-const CHAIN_ID: u64 = 0x6368_696d;
+pub(crate) const MAX_DATA: usize = 64 * 1024;
 /// The rules never change, or validators would disagree about old blocks.
 const RULES: SpecId = SpecId::PRAGUE;
 
@@ -84,7 +88,23 @@ pub struct Call {
     pub gas: u64,
     /// Input, or the code that creates the contract.
     pub data: Bytes,
+    /// What it announces to use.
+    pub access: AccessList,
 }
+
+record!(
+    /// How a chain runs its EVM. Never changes.
+    #[derive(Copy)]
+    Rules {
+        /// What a unit of gas costs, in the chain's own asset.
+        gas_price: u64 = (),
+        /// Tells the chain from all others, so that nobody can repeat a wallet's transactions elsewhere.
+        chain_id: u64 = (),
+        /// Whether the chain takes transactions from Ethereum wallets, see [`eth`](crate::eth). Their
+        /// signatures are not safe from quantum computers.
+        wallets: bool = (),
+    }
+);
 
 record!(
     /// What a transaction did.
@@ -95,6 +115,36 @@ record!(
         gas: u64 = (),
         /// The contract that it created.
         created: Option<Address> = (),
+    }
+);
+
+record!(
+    /// An event that a contract reported.
+    Log {
+        /// The contract.
+        address: Address = (),
+        /// What to find it by.
+        topics: Vec<[u8; 32]> = (RangeCfg::from(..=4), ()),
+        /// The rest.
+        data: Bytes = RangeCfg::from(..),
+    }
+);
+
+record!(
+    /// A transaction in the last block.
+    Done {
+        /// Id of the program, or hash of the wallet's transaction.
+        id: Digest = (),
+        /// Who sent it.
+        from: Address = (),
+        /// How many the sender's account had sent before.
+        nonce: u64 = (),
+        /// What it paid for a unit of gas.
+        price: u64 = (),
+        /// What it did.
+        receipt: Receipt = (),
+        /// What contracts reported.
+        logs: Vec<Log> = (RangeCfg::from(..), ()),
     }
 );
 
@@ -121,8 +171,8 @@ record!(
     Evm {
         /// The chain. Its own asset is the ether.
         home: Asset = (),
-        /// What a unit of gas costs. Never changes.
-        gas_price: u64 = (),
+        /// How it runs.
+        rules: Rules = (),
         /// Gas that the transactions of this block asked for.
         gas: u64 = (),
         /// Without empty ones.
@@ -132,6 +182,8 @@ record!(
         users: BTreeMap<Address, UserId> = (RangeCfg::from(..), ((), ())),
         /// What the transactions of recent programs did, by the program's id.
         receipts: BTreeMap<Digest, Receipt> = (RangeCfg::from(..), ((), ())),
+        /// The transactions of this block.
+        results: Vec<Done> = (RangeCfg::from(..), ()),
     }
 );
 
@@ -156,17 +208,18 @@ fn whole(number: U256) -> u64 {
 
 impl Evm {
     /// A chain where nobody has anything.
-    pub(crate) fn new(home: Asset, gas_price: u64) -> Self {
+    pub(crate) fn new(home: Asset, rules: Rules) -> Self {
         let code = commonware_formatting::from_hex(CODE.trim()).expect("built from the contract");
         let market = Account { nonce: 1, code: code.into(), ..Account::EMPTY };
         let accounts = BTreeMap::from([(MARKET, market)]);
         Self {
             home,
-            gas_price,
+            rules,
             gas: 0,
             accounts,
             users: BTreeMap::new(),
             receipts: BTreeMap::new(),
+            results: Vec::new(),
         }
     }
 
@@ -185,8 +238,20 @@ impl Evm {
         Some(place(kind, user))
     }
 
-    fn balance(&self, address: &Address) -> u64 {
+    /// An account's ether.
+    pub fn balance(&self, address: &Address) -> u64 {
         self.accounts.get(address).map_or(0, |account| account.balance)
+    }
+
+    /// How many transactions an account sent, or contracts it created.
+    pub fn nonce(&self, address: &Address) -> u64 {
+        self.accounts.get(address).map_or(0, |account| account.nonce)
+    }
+
+    /// A word of a contract's storage.
+    pub fn storage(&self, address: &Address, place: &[u8; 32]) -> [u8; 32] {
+        let word = self.accounts.get(address).and_then(|account| account.storage.get(place));
+        word.copied().unwrap_or_default()
     }
 
     fn word(&self, place: &[u8; 32]) -> u64 {
@@ -216,12 +281,15 @@ impl Evm {
         }
     }
 
-    /// Whether these users have addresses of their own.
+    /// Whether these users have addresses of their own. Those of the market and the fees are not theirs.
     pub(crate) fn fits<'a>(&self, users: impl Iterator<Item = &'a UserId>) -> bool {
         let mut new = BTreeMap::new();
         users.into_iter().all(|user| {
             let address = address(user);
-            *self.users.get(&address).unwrap_or_else(|| new.entry(address).or_insert(user)) == *user
+            address != MARKET
+                && address != FEES
+                && *self.users.get(&address).unwrap_or_else(|| new.entry(address).or_insert(user))
+                    == *user
         })
     }
 
@@ -290,6 +358,7 @@ impl Evm {
     /// Starts the next block. Forgets receipts of programs that are not `recent`.
     pub(crate) fn begin(&mut self, recent: impl Fn(&Digest) -> bool) {
         self.gas = 0;
+        self.results.clear();
         self.receipts.retain(|id, _| recent(id));
     }
 
@@ -298,36 +367,47 @@ impl Evm {
         self.receipts.get(program)
     }
 
+    /// Keeps the receipt of the last transaction for the program that asked for it.
+    pub(crate) fn keep_receipt(&mut self) {
+        if let Some(done) = self.results.last() {
+            self.receipts.insert(done.id, done.receipt.clone());
+        }
+    }
+
     /// Whether this block has room for the transaction.
     pub(crate) fn has_room(&self, call: &Call) -> bool {
         self.gas.checked_add(call.gas).is_some_and(|gas| gas <= BLOCK_GAS)
     }
 
-    /// Whether the sender can pay for the transaction, and some block has room for it.
-    pub(crate) fn affords(&self, call: &Call) -> bool {
-        let cost = call.gas.checked_mul(self.gas_price).and_then(|c| c.checked_add(call.value));
+    /// Whether the sender can pay this price for the transaction's gas, and some block has room for it.
+    pub(crate) fn affords(&self, call: &Call, price: u64) -> bool {
+        let cost = call.gas.checked_mul(price).and_then(|c| c.checked_add(call.value));
         call.gas <= BLOCK_GAS && cost.is_some_and(|cost| cost <= self.get(&Slot::Native(call.from)))
     }
 
-    /// Runs a program's transaction in a block with this height and time in milliseconds, or changes nothing. That is
+    /// Runs a transaction in a block with this height and time in milliseconds, or changes nothing. That is
     /// if the sender cannot pay, the block is full, or it would change a slot that is locked.
     pub(crate) fn run(
         &mut self,
-        program: Digest,
+        id: Digest,
         call: &Call,
+        price: u64,
         locks: &BTreeSet<Slot>,
         (height, time): (u64, u64),
-    ) -> bool {
-        if !self.fits([call.from].iter()) || !self.affords(call) || !self.has_room(call) {
-            return false;
+    ) -> Result<(), Refusal> {
+        if !self.fits([call.from].iter()) || !self.affords(call, price) {
+            return Err(Refusal::Failed);
         }
-        let Some((receipt, _, changes)) = self.simulate(call, height, time, self.gas_price) else {
-            return false;
-        };
+        if !self.has_room(call) {
+            return Err(Refusal::Full);
+        }
+        let Ran { receipt, logs, changes, .. } =
+            self.simulate(call, height, time, price).ok_or(Refusal::Failed)?;
         if self.breaks(&changes, locks) {
-            return false;
+            return Err(Refusal::Locked);
         }
-        self.receipts.insert(program, receipt);
+        let from = address(&call.from);
+        self.results.push(Done { id, from, nonce: self.nonce(&from), price, receipt, logs });
         self.gas += call.gas;
         for (address, account) in changes {
             let address = address.into_array();
@@ -356,22 +436,22 @@ impl Evm {
             }
             self.drop_empty(&address);
         }
-        true
+        Ok(())
+    }
+
+    /// Whether some block could run the transaction, if its sender can pay for it, whatever comes of it.
+    /// Otherwise it has too little gas for its input, for example.
+    pub(crate) fn can_run(&self, call: &Call, height: u64, time: u64) -> bool {
+        call.gas <= BLOCK_GAS && self.simulate(call, height, time, 0).is_some()
     }
 
     /// What a call would return after the last block. Costs nothing and changes nothing.
     pub fn view(&self, call: &Call, height: u64, time: u64) -> Option<(Receipt, Bytes)> {
         (call.gas <= BLOCK_GAS).then_some(())?;
-        self.simulate(call, height, time, 0).map(|(receipt, output, _)| (receipt, output))
+        self.simulate(call, height, time, 0).map(|ran| (ran.receipt, ran.output))
     }
 
-    fn simulate(
-        &self,
-        call: &Call,
-        height: u64,
-        time: u64,
-        gas_price: u64,
-    ) -> Option<(Receipt, Bytes, EvmState)> {
+    fn simulate(&self, call: &Call, height: u64, time: u64, gas_price: u64) -> Option<Ran> {
         let caller = address(&call.from);
         let block = BlockEnv {
             number: U256::from(height),
@@ -381,25 +461,38 @@ impl Evm {
             basefee: 0,
             ..BlockEnv::default()
         };
+        let access = call.access.iter().map(|(address, places)| AccessListItem {
+            address: (*address).into(),
+            storage_keys: places.iter().map(|place| B256::from(*place)).collect(),
+        });
         let tx = TxEnv {
+            // Only those that announce something differ, by what their gas costs.
+            tx_type: u8::from(!call.access.is_empty()),
+            access_list: RevmAccessList(access.collect()),
             caller: caller.into(),
             gas_limit: call.gas,
             gas_price: gas_price.into(),
             kind: call.to.map_or(TxKind::Create, |to| TxKind::Call(to.into())),
             value: U256::from(call.value),
             data: call.data.clone().into(),
-            // Programs have ids instead, which run only once.
-            nonce: self.accounts.get(&caller).map_or(0, |account| account.nonce),
-            chain_id: Some(CHAIN_ID),
+            // Programs have ids instead, which run only once. For wallets, the caller checks it.
+            nonce: self.nonce(&caller),
+            chain_id: Some(self.rules.chain_id),
             ..TxEnv::default()
         };
         let context = Context::mainnet().with_db(Reader(self)).with_block(block);
         let context = context.modify_cfg_chained(|cfg| {
             cfg.set_spec_and_mainnet_gas_params(RULES);
-            cfg.chain_id = CHAIN_ID;
+            cfg.chain_id = self.rules.chain_id;
         });
         let done = context.build_mainnet().transact(tx).ok()?;
         let gas = done.result.tx_gas_used();
+        let logs = done.result.logs().iter().map(|log| Log {
+            address: log.address.into_array(),
+            topics: log.topics().iter().map(|topic| topic.0).collect(),
+            data: log.data.data.0.clone(),
+        });
+        let logs = if done.result.is_success() { logs.collect() } else { Vec::new() };
         let (ran, output, created) = match done.result {
             ExecutionResult::Success { output, .. } => {
                 (true, output.data().0.clone(), output.address().map(|a| a.into_array()))
@@ -407,7 +500,8 @@ impl Evm {
             ExecutionResult::Revert { output, .. } => (false, output.0, None),
             ExecutionResult::Halt { .. } => (false, Bytes::new(), None),
         };
-        Some((Receipt { ran, gas, created }, output, done.state))
+        let receipt = Receipt { ran, gas, created };
+        Some(Ran { receipt, output, logs, changes: done.state })
     }
 
     /// Whether the changes affect a locked slot.
@@ -435,6 +529,14 @@ fn swing(total: u64, old: u64, new: u64) -> u64 {
 
 fn place_of_supply() -> [u8; 32] {
     place(SUPPLY, [0; 20])
+}
+
+/// The effect of a transaction that is not applied yet.
+struct Ran {
+    receipt: Receipt,
+    output: Bytes,
+    logs: Vec<Log>,
+    changes: EvmState,
 }
 
 struct Reader<'a>(&'a Evm);
@@ -496,6 +598,7 @@ mod tests {
 
     /// Chain B, where users 1 to 3 have 100,000 of each asset. User 9 is the oracle.
     fn chain(evm: Option<u64>) -> State {
+        let evm = evm.map(|gas_price| Rules { gas_price, chain_id: 1, wallets: false });
         let purse = || (1..4).map(|seed| (user(seed), 100_000)).collect::<BTreeMap<_, _>>();
         let contracts = Contracts {
             bridged: purse(),
@@ -530,7 +633,8 @@ mod tests {
 
     fn view(state: &State, function: &str, words: &[U256]) -> Vec<u64> {
         let data = input(function, words);
-        let call = Call { from: user(1), to: Some(MARKET), value: 0, gas: GAS, data };
+        let call =
+            Call { from: user(1), to: Some(MARKET), value: 0, gas: GAS, data, access: vec![] };
         let (receipt, output) = evm(state).view(&call, 1, 0).unwrap();
         assert!(receipt.ran, "{function}");
         output.chunks(32).map(|word| whole(U256::from_be_slice(word))).collect()
@@ -747,7 +851,7 @@ mod tests {
     #[test]
     fn gas_costs_ether_even_if_it_was_for_nothing() {
         let mut state = chain(Some(0));
-        state.evm.as_mut().unwrap().gas_price = 1;
+        state.evm.as_mut().unwrap().rules.gas_price = 1;
         state.set([(Slot::Native(user(1)), GAS + 5)]);
         let total = state.holdings(Asset::B, Asset::B);
         let bad = send(1, 1, Some(MARKET), 0, Bytes::from_static(&[1, 2, 3, 4]));
@@ -861,6 +965,7 @@ mod tests {
         let accounts = [BTreeMap::new(), [(real, 1), (twin, 1)].into()];
         let with = |evm| [Contracts::default(), Contracts { evm, ..Contracts::default() }];
         assert!(genesis(&accounts, &with(None)).is_some());
-        assert!(genesis(&accounts, &with(Some(0))).is_none());
+        let rules = Rules { gas_price: 0, chain_id: 1, wallets: false };
+        assert!(genesis(&accounts, &with(Some(rules))).is_none());
     }
 }

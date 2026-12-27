@@ -202,7 +202,8 @@ impl World {
         let running = self.validators.iter().flatten();
         running
             .filter_map(|v| {
-                Some((v.bases[chain.index()].as_ref()?.finalized(), v.merger.history(chain)))
+                let state = v.bases[chain.index()].as_ref()?.finalized();
+                Some((State::clone(&state), v.merger.history(chain)))
             })
             .collect()
     }

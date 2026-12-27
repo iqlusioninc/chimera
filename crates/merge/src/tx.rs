@@ -1,5 +1,6 @@
 //! Merge requests, base chain blocks, and what goes into a merged block.
 use crate::{
+    eth::Transaction,
     evm::{Address, Call, Data},
     market::{self, Slot},
 };
@@ -118,6 +119,14 @@ impl UserId {
     /// The user with this key.
     pub fn new(key: &PublicKey) -> Self {
         Self(Sha256::hash(&[b"chimera-user", key.as_ref()]))
+    }
+
+    /// The owner of an Ethereum wallet, who has no key of that kind and so cannot sign programs. An id
+    /// that looks like this does not belong to any key that someone could find.
+    pub fn wallet(address: Address) -> Self {
+        let mut id = [0; 32];
+        id[12..].copy_from_slice(&address);
+        Self(Digest::from(id))
     }
 }
 
@@ -597,6 +606,8 @@ record!(
         transfers: Vec<Transfer> = (RangeCfg::from(..=MAX_ITEMS), ()),
         /// Programs that only concern this chain. They run right away.
         calls: Vec<Request> = (RangeCfg::from(..=MAX_ITEMS), ()),
+        /// Transactions that wallets signed. They run after the programs.
+        ethereum: Vec<Transaction> = (RangeCfg::from(..=MAX_ITEMS), ()),
         /// A new commitment to a merge.
         join: Option<Join> = (),
         /// Commits to all accounts after this block, in every so many blocks.
@@ -871,9 +882,14 @@ impl Request {
     /// The transaction for an EVM, if that is all the program does.
     pub fn evm(&self) -> Option<Call> {
         match self.ops.as_slice() {
-            [Op::Evm { from, to, value, gas, data, .. }] => {
-                Some(Call { from: *from, to: *to, value: *value, gas: *gas, data: data.0.clone() })
-            }
+            [Op::Evm { from, to, value, gas, data, .. }] => Some(Call {
+                from: *from,
+                to: *to,
+                value: *value,
+                gas: *gas,
+                data: data.0.clone(),
+                access: Vec::new(),
+            }),
             _ => None,
         }
     }
@@ -950,7 +966,9 @@ impl Header {
 impl Block {
     /// The block without its transactions.
     pub fn header(&self) -> Header {
-        let body = (self.transfers.clone(), self.calls.clone(), self.join.clone()).encode();
+        let ethereum = self.ethereum.clone();
+        let body =
+            (self.transfers.clone(), self.calls.clone(), ethereum, self.join.clone()).encode();
         Header {
             chain: self.chain,
             parent: self.parent,

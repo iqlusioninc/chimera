@@ -313,6 +313,7 @@ mod tests {
             lane_height: 0,
             transfers: vec![],
             calls: vec![],
+            ethereum: vec![],
             join: None,
             state: Some(commitment(&state)),
         };
@@ -398,6 +399,7 @@ mod tests {
             join: None,
             transfers: vec![],
             calls: vec![],
+            ethereum: vec![],
             chain: Asset::A,
             parent: good.manifest.headers[0].digest(),
             height: 21,

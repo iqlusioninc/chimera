@@ -3,7 +3,7 @@
 //!
 //! Everything is a [`Slot`] with one number in it. A merge locks slots, whatever they stand for.
 use crate::{
-    evm::Evm,
+    evm::{Evm, Rules},
     state::State,
     tx::{Asset, Op, UserId, View},
 };
@@ -154,8 +154,8 @@ pub struct Contracts {
     /// What a payer owes on top for every user whose key the chain has not seen, because it keeps the
     /// key forever. That is the payer of a payment, or everyone who signs a program.
     pub key_fee: u64,
-    /// Keeps everything in an EVM that asks for this much per unit of gas, see [`evm`](crate::evm).
-    pub evm: Option<u64>,
+    /// Keeps everything in an EVM with these rules, see [`evm`](crate::evm).
+    pub evm: Option<Rules>,
 }
 
 /// The state of both chains before their first block, or `None` if there is more than `u64::MAX`
@@ -176,7 +176,7 @@ pub fn genesis(
         sum(accounts[chain as usize].values().copied().chain(here))?;
         let bridged = own.bridged.iter().map(|(user, x)| (Slot::Bridged(*user), *x));
         let mut state = State::new(BTreeMap::new());
-        state.evm = own.evm.map(|gas_price| Evm::new(chain, gas_price));
+        state.evm = own.evm.map(|rules| Evm::new(chain, rules));
         let native = accounts[chain as usize].iter().map(|(user, x)| (Slot::Native(*user), *x));
         let users: Vec<_> = native.chain(bridged).collect();
         state.fits(users.iter().map(|(slot, _)| slot)).then_some(())?;
@@ -357,6 +357,7 @@ mod tests {
     use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
 
     const CHAINS: [Asset; 2] = [Asset::A, Asset::B];
+    const FREE: Rules = Rules { gas_price: 0, chain_id: 1, wallets: false };
 
     fn key(seed: u64) -> PrivateKey {
         PrivateKey::from_seed(seed)
@@ -550,7 +551,7 @@ mod tests {
                 min_bid: 0,
                 min_fee: 0,
                 key_fee: 0,
-                evm: (evm > 0).then_some(0),
+                evm: (evm > 0).then_some(FREE),
             });
             let accounts =
                 [(); 2].map(|()| (1..4).map(|i| (user(i), r.random_range(0..200))).collect());

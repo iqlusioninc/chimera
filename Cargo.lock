@@ -1147,6 +1147,7 @@ dependencies = [
 name = "chimera-merge"
 version = "0.1.0"
 dependencies = [
+ "alloy-rlp",
  "bytes",
  "chimera-lane",
  "commonware-actor",
@@ -1161,6 +1162,7 @@ dependencies = [
  "commonware-storage",
  "commonware-utils",
  "futures",
+ "k256",
  "rand 0.10.5",
  "revm",
  "tracing",
@@ -1187,6 +1189,7 @@ dependencies = [
  "commonware-utils",
  "futures",
  "rand 0.10.5",
+ "revm",
  "serde",
  "serde_json",
  "tokio",

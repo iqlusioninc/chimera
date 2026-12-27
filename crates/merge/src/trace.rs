@@ -52,6 +52,7 @@ impl Certificate {
             lane_height: 0,
             transfers: vec![],
             calls: vec![],
+            ethereum: vec![],
             join: None,
             state: None,
         };
@@ -69,6 +70,7 @@ impl Certificate {
             lane_height: 0,
             transfers: vec![],
             calls: vec![],
+            ethereum: vec![],
             join: Some(join.clone()),
             state: None,
         };
@@ -416,6 +418,7 @@ impl<'a> World<'a> {
             lane_height,
             transfers,
             calls: vec![],
+            ethereum: vec![],
             join,
             state: None,
         };

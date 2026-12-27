@@ -6,6 +6,7 @@ use std::path::PathBuf;
 mod client;
 mod config;
 mod demo;
+mod rpc;
 mod run;
 
 #[derive(Parser)]
@@ -54,7 +55,7 @@ enum Command {
         amount: u64,
         /// Paying user.
         from: String,
-        /// Receiving user.
+        /// Receiving user, or the address of an Ethereum wallet.
         to: String,
         /// Fee for the chain, without what it charges for a new key. By default, the least it accepts. When blocks are full, higher fees go
         /// first.
@@ -125,6 +126,7 @@ fn main() -> Result<()> {
         Command::Init { dir, shape } => {
             config::init(&dir, &shape)?;
             println!("Created {}", dir.display());
+            config::Network::load(&dir)?.print_wallets();
             println!(
                 "Start each validator with: chimera-node run --dir {} --index N",
                 dir.display()

@@ -2,7 +2,7 @@
 use chimera_lane::Chain;
 use chimera_lane::keys::PrivateKey;
 use chimera_merge::{
-    evm::{Data, MARKET},
+    evm::{Data, MARKET, Rules},
     market::{Contracts, Slot},
     merger::History,
     sim::World,
@@ -44,6 +44,8 @@ async fn world(context: &Context) -> World {
 
 /// Chains with a price for gas keep all that in an EVM.
 async fn world_with(context: &Context, evm: [Option<u64>; 2]) -> World {
+    let evm =
+        evm.map(|price| price.map(|gas_price| Rules { gas_price, chain_id: 1, wallets: false }));
     let lending = Contracts {
         cash: 100_000,
         price: 1_100_000,

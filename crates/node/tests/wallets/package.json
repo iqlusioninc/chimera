@@ -1,0 +1,9 @@
+{
+  "name": "chimera-wallet-test",
+  "private": true,
+  "description": "Uses a Chimera chain with the libraries behind most wallets",
+  "dependencies": {
+    "ethers": "6.18.0",
+    "viem": "2.58.15"
+  }
+}

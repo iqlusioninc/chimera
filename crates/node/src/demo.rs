@@ -88,7 +88,7 @@ fn play(dir: Option<PathBuf>, port: u16, evm: Vec<AssetArg>, scenario: Scenario)
     let dir = dir.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("chimera-demo-{}", std::process::id()))
     });
-    config::init(&dir, &Shape { only_a: 1, shared: 6, only_b: 1, port, evm })?;
+    config::init(&dir, &Shape { only_a: 1, shared: 6, only_b: 1, port, evm, wallet: vec![] })?;
     println!("Network files and logs: {}", dir.display());
     let mut processes = Processes { dir: dir.clone(), children: (0..8).map(|_| None).collect() };
     scenario(&dir, &mut processes).inspect_err(|_| {
