@@ -1,5 +1,8 @@
 //! Merge requests, base chain blocks, and what goes into a merged block.
-use crate::market::{self, Slot};
+use crate::{
+    evm::{Address, Call, Data},
+    market::{self, Slot},
+};
 use bytes::{BufMut, Bytes};
 use chimera_lane::Chain;
 use chimera_lane::keys::{Name, PrivateKey, PublicKey, Signature, Variant};
@@ -115,6 +118,12 @@ impl UserId {
     /// The user with this key.
     pub fn new(key: &PublicKey) -> Self {
         Self(Sha256::hash(&[b"chimera-user", key.as_ref()]))
+    }
+}
+
+impl AsRef<[u8]> for UserId {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref()
     }
 }
 
@@ -423,6 +432,22 @@ ops! {
         /// Amount of the chain's own asset.
         amount: u64,
     }
+    /// Sends a transaction to the EVM of a chain that has one. Has to be the only step of a program, and not
+    /// possible in a merged block, since nobody knows beforehand what it touches.
+    Evm = 10u8 {
+        /// The chain.
+        chain: Asset,
+        /// Who sends it and pays for its gas.
+        from: UserId,
+        /// The account to call, or `None` to create a contract.
+        to: Option<Address>,
+        /// Amount of the chain's own asset to send along.
+        value: u64,
+        /// Most gas that it can use.
+        gas: u64,
+        /// Input, or the code that creates the contract.
+        data: Data,
+    }
 }
 
 impl Op {
@@ -478,6 +503,8 @@ impl Op {
             Self::Withdraw { chain, treasurer, .. } => {
                 of(chain, vec![Slot::Native(*treasurer), Slot::Fees])
             }
+            // And whatever it finds. That is checked after it ran.
+            Self::Evm { chain, from, .. } => of(chain, vec![Slot::Native(*from)]),
         }
     }
 }
@@ -836,7 +863,19 @@ impl Request {
 
     /// Whether the program is one for a merged block, whoever signed it.
     pub fn merges(&self) -> bool {
-        self.local().is_none() && self.officials().next().is_none()
+        self.local().is_none()
+            && self.officials().next().is_none()
+            && !self.ops.iter().any(|op| matches!(op, Op::Evm { .. }))
+    }
+
+    /// The transaction for an EVM, if that is all the program does.
+    pub fn evm(&self) -> Option<Call> {
+        match self.ops.as_slice() {
+            [Op::Evm { from, to, value, gas, data, .. }] => {
+                Some(Call { from: *from, to: *to, value: *value, gas: *gas, data: data.0.clone() })
+            }
+            _ => None,
+        }
     }
 
     /// The oracles and treasurers that the program names. Only their own chain knows if they are.

@@ -1,6 +1,6 @@
 //! Starts validator processes, merges, kills some of them, and checks the results.
 use crate::{
-    client::{Client, FeeArgs, wait},
+    client::{AssetArg, Client, FeeArgs, wait},
     config::{self, Shape, validator_dir},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -73,19 +73,22 @@ type Scenario = fn(&Path, &mut Processes) -> Result<()>;
 
 /// Merges, kills validators, and recovers.
 pub fn demo(dir: Option<PathBuf>, port: u16) -> Result<()> {
-    play(dir, port, scenario)
+    play(dir, port, vec![], scenario)
 }
 
 /// Liquidates a loan on chain A with the swap pool on chain B.
-pub fn liquidation(dir: Option<PathBuf>, port: u16) -> Result<()> {
-    play(dir, port, liquidate)
+pub fn liquidation(dir: Option<PathBuf>, port: u16, evm: bool) -> Result<()> {
+    if evm {
+        return play(dir, port, vec![AssetArg(Asset::B)], liquidate_and_swap);
+    }
+    play(dir, port, vec![], liquidate)
 }
 
-fn play(dir: Option<PathBuf>, port: u16, scenario: Scenario) -> Result<()> {
+fn play(dir: Option<PathBuf>, port: u16, evm: Vec<AssetArg>, scenario: Scenario) -> Result<()> {
     let dir = dir.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("chimera-demo-{}", std::process::id()))
     });
-    config::init(&dir, &Shape { only_a: 1, shared: 6, only_b: 1, port })?;
+    config::init(&dir, &Shape { only_a: 1, shared: 6, only_b: 1, port, evm })?;
     println!("Network files and logs: {}", dir.display());
     let mut processes = Processes { dir: dir.clone(), children: (0..8).map(|_| None).collect() };
     scenario(&dir, &mut processes).inspect_err(|_| {
@@ -250,6 +253,25 @@ fn liquidate(dir: &Path, processes: &mut Processes) -> Result<()> {
         "the loan is repaid. The searcher gained 406 B, and paid 24 A and 20 B for two attempts and its key. Stopping the validators",
     );
     Ok(())
+}
+
+/// Then trades with the same pool by an ordinary transaction.
+fn liquidate_and_swap(dir: &Path, processes: &mut Processes) -> Result<()> {
+    liquidate(dir, processes)?;
+    let client = Client::open(dir)?;
+    let supply = supplies(&client)?;
+    let number = |hex: &str| u64::from_str_radix(&hex[48..64], 16).context("not a number");
+    let reserves = client.view("evm B market 0 100000 75172a8b searcher")?.output;
+    ensure!(number(&reserves)? == 8_440_000 - 8406, "the contract saw the merge: {reserves}");
+    println!("The contract on chain B has 8431594 B. The searcher sells it 50 more:");
+    let sale = format!("evm B market 50 100000 bf72d917{:064x} searcher", 59);
+    println!("           {sale}");
+    let result = client.outcome(&client.merge(&[sale], &FeeArgs::least("searcher"))?, LIMIT)?;
+    println!("{result}");
+    ensure!(result.contains("took effect"), "the sale must work");
+    ensure!(client.account(Asset::B, "searcher")?.bridged == 59, "for 59 A");
+    ensure!(supplies(&client)? == supply, "assets were created or destroyed");
+    processes.check()
 }
 
 /// How much of assets A and B exists. Fails if the chains disagree about what crossed over.

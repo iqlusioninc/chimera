@@ -1,17 +1,18 @@
 //! Signs transactions and talks to validators over their HTTP API.
 use crate::{
     config::{self, Network},
-    run::{Account, ChainStatus, Market, Status},
+    run::{Account, ChainStatus, EvmResult, Market, Status},
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use chimera_lane::keys::PrivateKey;
 use chimera_merge::{
+    evm::{Address, Data, MARKET, address},
     market::PRICE_SCALE,
     state::KEEP_SPENT,
     tx::{Asset, Fee, MAX_EXPIRY, Op, Request, Transfer, User as _, UserId},
 };
 use commonware_codec::Encode;
-use commonware_formatting::hex;
+use commonware_formatting::{from_hex, hex};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -142,7 +143,7 @@ impl Client {
         let body = hex(&body.encode());
         let mut last = None;
         let mut accepted = false;
-        for member in self.network.validators.iter().filter(|v| v.chains.contains(name(chain))) {
+        for member in self.members(chain) {
             match self.agent.post(format!("http://{}{path}", member.api)).send(&body) {
                 Ok(_) => accepted = true,
                 Err(error) => last = Some(error),
@@ -245,8 +246,56 @@ impl Client {
                 let treasurer = self.public(user)?;
                 Op::Withdraw { chain: asset(chain)?, treasurer, amount: amount.parse()? }
             }
+            ["evm", chain, to, value, gas, data, user] => Op::Evm {
+                chain: asset(chain)?,
+                from: self.public(user)?,
+                to: if to == "new" { None } else { Some(self.address(to)?) },
+                value: value.parse()?,
+                gas: gas.parse()?,
+                data: Data(from_hex(data).context("the input is not hex")?.into()),
+            },
             _ => bail!("cannot parse step {text:?}"),
         })
+    }
+
+    /// The address in an EVM of a user, of the "market" contract, or in hex.
+    pub fn address(&self, text: &str) -> Result<Address> {
+        if text == "market" {
+            return Ok(MARKET);
+        }
+        if let Ok(user) = self.public(text) {
+            return Ok(address(&user));
+        }
+        let bytes = from_hex(text).with_context(|| format!("no user or address {text:?}"))?;
+        bytes.try_into().ok().context("an address has 20 bytes")
+    }
+
+    /// What a transaction would do now, as one validator says. Takes a step like [`Self::merge`].
+    pub fn view(&self, step: &str) -> Result<EvmResult> {
+        let op = self.op(step)?;
+        let Op::Evm { chain, .. } = &op else { bail!("not a transaction for an EVM: {step:?}") };
+        let (path, body) = (format!("/evm/{}/view", name(*chain)), hex(&op.encode()));
+        let mut last = None;
+        for member in self.members(*chain) {
+            match self.agent.post(format!("http://{}{path}", member.api)).send(&body) {
+                Ok(mut reply) => return Ok(reply.body_mut().read_json()?),
+                Err(error) => last = Some(error),
+            }
+        }
+        bail!("no validator of chain {} answered: {last:?}", name(*chain))
+    }
+
+    /// What the transaction in a program did, if a validator knows.
+    pub fn receipt(&self, chain: Asset, program: &Request) -> Option<EvmResult> {
+        let path = format!("/evm/{}/receipt/{}", name(chain), hex(&program.id()));
+        self.members(chain).find_map(|member| {
+            let mut reply = self.agent.get(format!("http://{}{path}", member.api)).call().ok()?;
+            reply.body_mut().read_json::<Option<EvmResult>>().ok()?
+        })
+    }
+
+    fn members(&self, chain: Asset) -> impl Iterator<Item = &config::Member> {
+        self.network.validators.iter().filter(move |v| v.chains.contains(name(chain)))
     }
 
     /// Requests a merged block from both chains, or asks one chain to run a program that does not
@@ -281,7 +330,10 @@ impl Client {
             self.post(chain, "/merge", &request)?;
             return Ok(request);
         }
-        ensure!(request.merges(), "only a single chain's program can set a price or withdraw fees");
+        ensure!(
+            request.merges(),
+            "only a single chain's program can set a price, withdraw fees or use an EVM"
+        );
         // Either chain may be down. The merge then waits for it.
         let results = [Asset::A, Asset::B].map(|chain| self.post(chain, "/merge", &request));
         if results.iter().all(Result::is_err) {
@@ -309,6 +361,17 @@ impl Client {
                     members.iter().filter_map(|i| self.done(*i, &id).ok()).collect();
                 !answers.is_empty() && answers.iter().all(|done| *done)
             });
+            if ran.is_ok() && request.evm().is_some() {
+                let receipt = self.receipt(chain, request).context("the receipt is missing")?;
+                let created = receipt.created.map(|a| format!(" It created {a}."));
+                return Ok(format!(
+                    "The transaction {} on chain {} and used {} gas.{}",
+                    if receipt.ran { "took effect" } else { "failed" },
+                    name(chain),
+                    receipt.gas,
+                    created.unwrap_or_default()
+                ));
+            }
             return Ok(match ran {
                 Ok(()) => format!("The program took effect on chain {}.", name(chain)),
                 Err(_) => {

@@ -30,6 +30,7 @@ cargo run -p chimera-node -- liquidation
 ```
 
 This one liquidates a loan on chain A with a swap pool on chain B, see [below](#a-liquidation-across-chains).
+With `--evm`, chain B [runs an EVM](#a-chain-with-an-evm).
 
 `cargo run -p chimera-merge` plays a similar scenario on a simulated network and clock.
 
@@ -163,6 +164,39 @@ alone: chain A would never get its loan back, and nobody on chain B would have a
 - **Assets on the other chain:** each chain counts how much of its asset is away, and never takes back
   more. Whoever holds an asset on the other chain trusts that chain with it.
 
+## A chain with an EVM
+
+The two chains do not have to run the same kind of state machine. Either one, or both, can keep its state in
+an EVM ([revm](https://github.com/bluealloy/revm)), and the other one does not notice:
+
+```sh
+cargo run -p chimera-node -- liquidation --evm    # the pool on chain B is a Solidity contract
+chimera-node init --dir net --evm B
+chimera-node view --dir net "evm B market 0 100000 75172a8b dave"
+chimera-node merge --dir net --payer dave "evm B market 10 100000 bf72d917<minimum as 64 digits> dave"
+```
+
+Both chains have to compute the same result of a merged block, and neither has the other's state or code. So
+a merged program never calls a contract. It uses the steps that `merge --help` lists, on numbers that both chains
+lock and exchange. An adapter ([`evm.rs`](crates/merge/src/evm.rs)) says where an EVM has each of them:
+
+| What programs use | Where it is in the EVM |
+| --- | --- |
+| Balance of the chain's own asset | Ether of the user's account |
+| Balance of the partner's asset | A token in the contract [`Market.sol`](crates/merge/contracts/Market.sol) |
+| Swap pool, lending market, assets on the partner chain | Storage of the same contract, which also has the ether behind them |
+| Fees | Ether of an account that only the treasurer can use |
+
+- **In between,** users send ordinary transactions, create contracts, and trade with the same pool. They sign
+  them like any program. The contract pays the same price for a swap as a merged program.
+- **Locks:** a transaction that would change something locked does not get into a block, even if it does so
+  through another contract. It waits until the merge is over or it expires. Others go on.
+- **Settling:** the result of a merge is written to the contract's storage directly. A call could fail, and
+  then only one chain would have applied the merge.
+- **Addresses** are the last 20 bytes of a user's id. If two users have the same, only the first one to use
+  it can take part.
+- **Gas** costs `evm` in `network.json` for each unit, on top of the bid. A block has room for 10 million.
+
 ## Guarantees
 
 For chains of `nA` and `nB` validators, each tolerates `f = (n - 1) / 3` faults of its own.
@@ -226,7 +260,10 @@ Any base consensus works if it produces finality certificates that the partner c
 - **Contracts:** random programs that must conserve both assets, a partner that lies about what it holds,
   and the liquidation above with a healthy loan, two competing programs, a dead partner, and power loss at
   twelve points.
-- **Processes:** both demos above, including a withdrawal of the fees, with real sockets, disks and `SIGKILL`.
+- **EVM:** the same random programs on a chain with and one without an EVM, the contract's view of every number,
+  swaps through the contract and by programs, transactions that touch locked numbers directly or through other
+  contracts, the liquidation with an EVM on either chain or both, and a pool that both kinds of users share.
+- **Processes:** the demos above, including a withdrawal of the fees, with real sockets, disks and `SIGKILL`.
 
 Removing the freshness rule, the cross-chain check, a quorum member or either log sync each makes a
 test fail.
@@ -398,6 +435,14 @@ after 0.3 s instead of 1.8 s.
   own, but pays for them.
 - A program that bids less than the partner's `min_bid` can pay the first chain for nothing. So can one that
   bids just enough, if both chains join at once while a minimum changes.
+- Merged programs cannot call contracts of an EVM, only what the adapter knows. Another pool or token needs
+  its own entries there, and rules that both chains run. If the adapter misreads the contract, that chain
+  can lose what the contract has.
+- An EVM has no Ethereum JSON-RPC, and wallets cannot sign for it, because users have post-quantum keys. Merges
+  write to the token without `Transfer` events, and validators keep no logs. The whole EVM is in memory.
+- A transaction that needs something locked costs nothing until it runs. A leader stops trying them after 20
+  million gas for each block.
+- The proofs cover merged programs and locks, but not the EVM. Random tests compare chains with and without one.
 - One key per chain can withdraw all its fees, and it cannot be replaced. Nothing pays validators
   automatically.
 - A program pays even if it fails because one chain refuses it, or because three merges were aborted. That

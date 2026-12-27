@@ -1,10 +1,11 @@
 //! Network files: one public description, and a private key per validator and user.
+use crate::client::AssetArg;
 use anyhow::{Context as _, Result, bail, ensure};
 use chimera_lane::keys::{PrivateKey, PublicKey};
 use chimera_lane::{Chain, Graph};
 use chimera_merge::{
     market::{Contracts, genesis},
-    tx::User as _,
+    tx::{Asset, User as _},
     validator::Setup,
 };
 use clap::Args;
@@ -37,6 +38,10 @@ pub struct Shape {
     /// First port. Each validator uses one for peers and one for its API.
     #[arg(long, default_value_t = 9400)]
     pub port: u16,
+    /// Chains that keep their state in an EVM, such as "B" or "A,B". Gas is free there, because the
+    /// example users have too little. Set `evm` in network.json to charge for it.
+    #[arg(long, value_delimiter = ',')]
+    pub evm: Vec<AssetArg>,
 }
 
 /// A validator, as everyone sees it.
@@ -76,6 +81,8 @@ pub struct Market {
     /// What a payer owes on top for each user whose public key the chain has not seen, in the chain's
     /// own asset. The chain keeps the key forever.
     pub key_fee: u64,
+    /// Price of a unit of gas in the chain's own asset. Only chains that have this have an EVM.
+    pub evm: Option<u64>,
 }
 
 /// Contents of `network.json`. Must be the same for every validator.
@@ -104,7 +111,7 @@ pub fn parse<T: DecodeExt<()>>(text: &str) -> Result<T> {
     T::decode(bytes::Bytes::from(bytes)).map_err(|error| anyhow::anyhow!("malformed: {error}"))
 }
 
-fn index(chain: &str) -> Result<usize> {
+pub fn index(chain: &str) -> Result<usize> {
     match chain {
         "A" => Ok(Chain::A.index()),
         "B" => Ok(Chain::B.index()),
@@ -152,9 +159,13 @@ impl Network {
                 min_bid: market.min_bid,
                 min_fee: market.min_fee,
                 key_fee: market.key_fee,
+                evm: market.evm,
             };
         }
-        ensure!(genesis(&accounts, &contracts).is_some(), "too much of an asset");
+        ensure!(
+            genesis(&accounts, &contracts).is_some(),
+            "too much of an asset, or two users with one address"
+        );
         ensure!(self.block_time_ms <= 500, "block_time_ms must be at most 500");
         ensure!(self.merge_timeout_ms > 0, "merge_timeout_ms must be positive");
         ensure!(self.checkpoint_blocks > 0, "checkpoint_blocks must be positive");
@@ -249,6 +260,9 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
     let common = Market { treasurer, min_bid: 1, min_fee: 1, key_fee: 10, ..Market::default() };
     let lending = Market { cash: 100_000, price: 1_100_000, oracle, ..common.clone() };
     let pool = Market { reserves: [10_000_000, 8_440_000], ..common };
+    let evm = |asset| shape.evm.iter().any(|a| a.0 == asset).then_some(0);
+    let lending = Market { evm: evm(Asset::A), ..lending };
+    let pool = Market { evm: evm(Asset::B), ..pool };
     let network = Network {
         validators,
         accounts: accounts.into_iter().map(|(chain, list)| (chain.into(), list)).collect(),
