@@ -1153,6 +1153,7 @@ dependencies = [
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-formatting",
  "commonware-macros",
  "commonware-p2p",
  "commonware-parallel",
