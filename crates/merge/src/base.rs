@@ -606,17 +606,18 @@ impl Ledger {
                 partner.iter().flat_map(|join| &join.programs).map(|p| &p.request).collect();
             // Do not start what the partner cannot answer.
             let lead = lead || partner.is_some();
-            let mut ours: Vec<_> =
-                missed.values().filter(|_| lead).map(|missed| &*missed.request).collect();
+            let retries = missed.values().filter(|missed| lead && history.retry(missed, time));
+            let mut ours: Vec<_> = retries.map(|missed| &*missed.request).collect();
             theirs.sort_by_cached_key(urgency);
             ours.sort_by_cached_key(urgency);
-            let known = requests.iter().filter(|(rank, _)| !missed.contains_key(&rank.2));
-            ours.extend(known.map(|(_, request)| *request).filter(|r| lead && r.local().is_none()));
             // The partner may answer in the next period, so only start what bids enough for this one.
             // And only what the partner accepts, or else it costs the program one of its tries.
-            ours.retain(|request| {
-                state.asks_for(asset, request) && history.enough(asset.other(), request, time)
-            });
+            let known = requests.iter().filter(|(rank, _)| !missed.contains_key(&rank.2));
+            ours.extend(known.map(|(_, request)| *request).filter(|request| {
+                lead && request.local().is_none()
+                    && state.asks_for(asset, request)
+                    && history.enough(asset.other(), request, time)
+            }));
             // Keep room for them.
             let (mut reserved, mut count) = (0, 0);
             for request in if theirs.is_empty() { &ours } else { &theirs } {
@@ -1675,6 +1676,7 @@ mod tests {
         }
         // A join counts by the size of its programs, and decides about the next period.
         let join = state.join(Asset::A, vec![program(4)]).unwrap();
+        assert_eq!((join.asks, join.period), (4, 0), "not the fixed minimum");
         let size = join.programs[0].request.room() as u64;
         assert_eq!((state.demand.joins, state.demand.bytes), (2, 1 + size));
         state.demand.bytes = 2 * BUSY + 1;
@@ -1750,6 +1752,41 @@ mod tests {
             }
             let picked = joined(&next(&mut ledger));
             assert!(picked.contains(&ids[often]) && !picked.contains(&ids[1 - often]));
+        }
+    }
+
+    /// Its partner starts it again as long as this chain accepts the bid. If this chain asked for more,
+    /// as it does for new programs, then they could go on to pick different programs.
+    #[test]
+    fn a_missed_program_goes_on_while_the_minimum_rises() {
+        let keys = [50, 51].map(PrivateKey::from_seed);
+        let fee = Some(Fee { payer: keys[0].id(), bid_a: 2, bid_b: 0 });
+        let program = Request::sign_paid(request(1).ops, 1, fee, MAX_EXPIRY, &keys.each_ref());
+        for (missed, asks, picks) in [(false, 2, false), (true, 2, true), (true, 3, false)] {
+            let mut ledger = ledger();
+            let host = Host {
+                now: Box::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(100 * PERIOD)),
+                connect: Box::new(|_| {}),
+                patience: Duration::ZERO,
+            };
+            let verifiers = [Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0));
+            let parent = Sha256::hash(&[b"lane"]);
+            ledger.merger = Merger::new(host, verifiers, parent);
+            for state in ledger.states.values_mut() {
+                state.joined = 1;
+                state.demand = Demand { bid: 3, before: 2, period: 100, joins: 0, bytes: 0 };
+            }
+            assert!(ledger.add_request(program.clone()));
+            let theirs = if missed { &program } else { &request(2) };
+            let (a, b) = (claim(Asset::A, &request(0)), claim(Asset::B, theirs));
+            let (chain, key) = (Chain::A, Key { height: 1, parent });
+            let payload = Merge::Execute { a, b }.encode();
+            let digest = block_digest(&key, &payload);
+            let decided = Decided { chain, key, digest, payload, partner_bound: true };
+            ledger.merger.decided(decided);
+            ledger.merger.note_asks(Asset::A, asks, 100);
+            let picked = joined(&next(&mut ledger));
+            assert_eq!(picked.contains(&program.id()), picks, "missed: {missed}, asks {asks}");
         }
     }
 
