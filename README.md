@@ -214,7 +214,7 @@ payments, contracts, events, waiting and replaced transactions.
   off unless `--wallet` or `network.json` turns it on. A forger could spend what wallets have, but not what
   belongs to users with post-quantum keys, nor change blocks.
 - **Wallets and users can pay each other** and use the same contracts: `chimera-node transfer --dir net B 5 dave 0x…`.
-  A wallet cannot sign merged programs, so it cannot take part in a merge.
+  A wallet takes part in merges by a [transaction](#merges-by-contracts-and-wallets) instead of a signature.
 - **One unit is a wei.** A chain has at most 2^64 of them, so 18 times what wallets show as 1.
 - **Fees:** a wallet pays `gas_price` and any tip, but no bid. Higher tips go first when a block is full, after all
   programs. If gas is free, anyone can fill blocks for nothing.
@@ -224,6 +224,43 @@ payments, contracts, events, waiting and replaced transactions.
 - **Validators only have the accounts after the last block,** and remember up to 50,000 blocks with their
   events. A restart or a state sync can forget them. Questions about older events fail instead of returning nothing.
   Calls that name one of the last 256 blocks get the answer for the last one.
+
+### Merges by contracts and wallets
+
+Contracts cannot sign, and wallets sign only transactions. Both can agree to a merged program by calling
+`request` of the system contract ([`System.sol`](crates/merge/contracts/System.sol)) instead:
+
+```solidity
+bytes32 id = Chimera.SYSTEM.request{value: Chimera.SYSTEM.fee(gas)}(program, gas);
+
+function onSettled(bytes32 id, bool ran) external { ... }   // comes later from the system contract
+```
+
+[`Chimera.sol`](crates/merge/contracts/Chimera.sol) writes programs, and
+[`Buyer.sol`](crates/merge/contracts/Buyer.sol) is a contract on chain B that buys with the pool on chain A. It has
+nothing on chain A, and needs nobody's help if chain A asks for no bid.
+
+- **It counts for the caller's accounts on this chain,** and for paying the bid here. The same address on the other
+  chain may belong to someone else, so it has to agree there. The program lists everyone who agrees this way,
+  and all others have to sign.
+- **The other chain takes this chain's word for it.** Each chain checks who agreed about its own accounts, and a program only
+  runs if both joined. A captured chain can only lie about accounts on itself, as it already can about their
+  balances.
+- **The transit account** lets those trade who have nothing on the other chain. It belongs to nobody, and a
+  program that does not leave it as it was fails. `ALL` takes everything that the program put there, because what
+  a swap pays only shows when it runs.
+- **Callers always hear of the result:** `onSettled` runs in the block that applies the merge, or once the program
+  expired. The caller pays for that when it asks. Wallets can look for the event `Settled`. `isLocked` tells
+  contracts what an open merge has locked.
+- **Once everyone agreed, the merge starts by itself.** If others have to sign, whoever collects their signatures
+  sends it. That can also be somebody who only pays, such as on a chain where the caller has nothing:
+
+```sh
+chimera-node program --dir net --payer dave \
+  "cross B 1000 to A 0x… transit" "swap B@A 1000 for 1 transit" "cross A ALL to B transit 0x…"
+# prints what the wallet passes to `request`, and the id. After that:
+chimera-node sign --dir net 0x…
+```
 
 ## Guarantees
 
@@ -293,6 +330,9 @@ Any base consensus works if it produces finality certificates that the partner c
   contracts, the liquidation with an EVM on either chain or both, and a pool that both kinds of users share.
 - **Wallets:** a known transaction, every changed bit of others, replays on the same and other chains, order by price
   and nonce, locked accounts, a full pool, and a real network used through ethers and viem.
+- **Merges by contracts and wallets:** agreeing for others, on the wrong chain or to other terms, forged results,
+  programs that are refused, expire or never get an answer, callbacks that burn all their gas, and the example contract
+  on a real network.
 - **Processes:** the demos above, including a withdrawal of the fees, with real sockets, disks and `SIGKILL`.
 
 Removing the freshness rule, the cross-chain check, a quorum member or either log sync each makes a
@@ -316,7 +356,8 @@ validator restarts, of leader rounds and of merges:
 - Every program pays at least the minimum bid for all that it locks, before anyone knows its result.
 - Only accounts whose owners signed are locked, and closing a join always unlocks them.
 
-The merge proofs cover payments of a chain's own asset, not the contracts, assets on the other chain, or
+The merge proofs assume that all owners sign, so they do not cover those who agree on chain, or the transit account.
+They cover payments of a chain's own asset, not the contracts, assets on the other chain, or
 programs that run on one chain. Those are only tested.
 
 CI also replays random runs of the Rust code through the models and fails on any difference. The
@@ -469,7 +510,14 @@ after 0.3 s instead of 1.8 s.
 - Merged programs cannot call contracts of an EVM, only what the adapter knows. Another pool or token needs
   its own entries there, and rules that both chains run. If the adapter misreads the contract, that chain
   can lose what the contract has.
-- Ethereum wallets cannot take part in merges, and their signatures are not safe from quantum computers. Merges
+- Contracts can ask for merges, but a merged program still cannot call contracts. It has the same steps as others.
+- A chain that charges for joins needs a payer who has something there. Contracts and wallets of the partner have
+  to find one. Nobody can take back that they agreed before the program expires.
+- If a program needs contracts or wallets of both chains, one chain can start it before those of the other agreed.
+  The payer then pays for nothing.
+- Programs that contracts ask for wait in memory. If all validators restart before a chain joins one, someone has to
+  send it again.
+- The signatures of Ethereum wallets are not safe from quantum computers. Merges
   write to the token without `Transfer` events. JSON-RPC has no filters, subscriptions or traces, no accounts of older
   blocks, and no Merkle proofs. Blob and account-code transactions are refused. The whole EVM is in memory.
 - Wallets' transactions have no expiry date. One that waits for an earlier nonce stays until it is replaced, a better one

@@ -5,7 +5,7 @@
 //! belongs to the wallet's own address. Wallets take no part in merged programs, since those need the
 //! signature of a [`User`](crate::tx::User), but anyone can pay them.
 use crate::{
-    evm::{Address, BLOCK_GAS, Call, Done, MAX_DATA},
+    evm::{Address, BLOCK_GAS, Call, Done, MAX_DATA, told},
     state::State,
     tx::{Block, UserId},
 };
@@ -365,6 +365,8 @@ pub enum Origin {
     Program(Call),
     /// A wallet signed it.
     Wallet(Transaction),
+    /// The chain itself, to tell someone who agreed to a program how that ended.
+    Chain(Call),
 }
 
 /// A finalized block as wallets see it.
@@ -403,8 +405,11 @@ impl Past {
         let wallets = block.ethereum.iter().map(|tx| (tx.hash, Origin::Wallet(tx.clone())));
         let mut origins: HashMap<_, _> = programs.chain(wallets).collect();
         let done = evm.results.iter();
-        let transactions: Vec<_> =
-            done.filter_map(|done| Some((origins.remove(&done.id)?, done.clone()))).collect();
+        let transactions = done.filter_map(|done| {
+            let origin = origins.remove(&done.id).or_else(|| told(done).map(Origin::Chain))?;
+            Some((origin, done.clone()))
+        });
+        let transactions: Vec<_> = transactions.collect();
         let (height, digest) = (block.height, block.digest());
         for (i, (_, done)) in transactions.iter().enumerate() {
             self.places.insert(done.id, (height, i));
@@ -459,7 +464,7 @@ impl PastBlock {
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        evm::{FEES, MARKET, Rules},
+        evm::{FEES, MARKET, RELAY, Rules, SYSTEM},
         market::{Contracts, Slot, genesis},
         state::Refusal,
         tx::{Asset, Transfer, User as _},
@@ -742,7 +747,7 @@ pub(crate) mod tests {
         let to = UserId::wallet(wallet(3).1);
         assert!(state.transfer(Asset::B, &Transfer::sign(&user, Asset::B, &to, 40, 0)));
         assert_eq!(state.balance(&to), 40);
-        for address in [FEES, MARKET] {
+        for address in [FEES, MARKET, SYSTEM, RELAY] {
             let to = UserId::wallet(address);
             let before = state.clone();
             assert!(!state.transfer(Asset::B, &Transfer::sign(&user, Asset::B, &to, 40, 1)));

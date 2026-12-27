@@ -11,6 +11,13 @@ export NET
 KEY=0x$(printf '11%.0s' {1..32})
 export KEY
 "$BIN" init --dir "$NET" --port "$PORT" --evm B --wallet 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A
+# Chain A gets a pool, too, and contracts on chain B can merge without anybody who pays on chain A.
+node -e '
+  const file = process.env.NET + "/network.json", fs = require("fs");
+  const network = JSON.parse(fs.readFileSync(file));
+  Object.assign(network.markets.A, { min_bid: 0, reserves: [1000000, 844000] });
+  fs.writeFileSync(file, JSON.stringify(network, null, 2));
+'
 pids=()
 trap 'kill "${pids[@]}"; wait || true; rm -rf "$(dirname "$NET")"' EXIT
 for i in {0..7}; do

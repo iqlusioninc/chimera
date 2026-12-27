@@ -73,7 +73,29 @@ const NET = process.env.NET; const t0 = Date.now(); const say = (...x) => consol
   for (let b = BigInt(head) - 20n; b <= BigInt(head); b++) await pub.getBlock({ blockNumber: b, includeTransactions: true });
   await assert.rejects(pub.simulateContract({ account: acc, address: d.target, abi: c.abi, functionName: 'add', args: [100n] }), e => { say('viem revert:', e.cause?.reason); return e.cause?.reason === 'too many'; });
   say('viem', await pub.estimateFeesPerGas(), await pub.getFeeHistory({ blockCount: 3, rewardPercentiles: [50] }));
-  // merge while a wallet trades: a program on both chains
+  // A wallet takes part in a merge, and a user pays for it on chain A.
+  const at = (name) => ethers.hexlify(ethers.toUtf8Bytes(name));
+  const s = new ethers.Contract(at('chimera-merge-system'), ['function fee(uint256) view returns (uint256)', 'function request(bytes program, uint256 gas) payable returns (bytes32)', 'function waits(bytes32,address) view returns (bool)', 'function isLocked(uint256,address) view returns (bool)', 'event Requested(bytes32 indexed id, address indexed user, uint256 gas, bytes program)', 'event Settled(bytes32 indexed id, address indexed user, bool ran, bool told)'], w);
+  const [program, id] = cli('program', '--dir', NET, '--payer', 'dave', `cross B 1000 to A ${w.address} transit`, 'swap B@A 1000 for 1 transit', `cross A ALL to B transit ${w.address}`).split('\n');
+  const token = await m.balanceOf(w.address);
+  assert.throws(() => cli('sign', '--dir', NET, program), /accepted/, 'the wallet did not agree yet');
+  r = await (await s.request(program, 0, { value: await s.fee(0) })).wait();
+  assert.equal(s.interface.parseLog(r.logs[0]).args.id, id); assert.equal(await s.waits(id, w.address), true);
+  say(cli('sign', '--dir', NET, program));
+  const settled = async (id) => { for (let i = 0; i < 100; i++) { const [x] = await s.queryFilter(s.filters.Settled(id), r.blockNumber); if (x) return x; await new Promise(r => setTimeout(r, 200)); } throw new Error('not settled'); };
+  let end = await settled(id); assert.equal(end.args.ran, true); assert.equal(await s.waits(id, w.address), false);
+  assert.ok(await m.balanceOf(w.address) > token); say('a wallet traded on chain A', await m.balanceOf(w.address) - token);
+  const told = await p.getTransaction(end.transactionHash); assert.equal(ethers.dataLength(told.data), 100); assert.ok((await p.getTransactionReceipt(told.hash)).logs.length === 1);
+  // A contract does all that by itself.
+  const bf = new ethers.ContractFactory(['function buy(uint64,uint64,uint64) payable returns (bytes32)', 'function waiting() view returns (bytes32)', 'event Bought(address indexed buyer, uint256 amount)', 'event Refunded(address indexed buyer, uint256 amount)'], '0x' + fs.readFileSync('../../../merge/contracts/Buyer.hex').toString().trim(), w);
+  const shop = await bf.deploy(); await shop.waitForDeployment();
+  for (const [least, event] of [[1n, 'Bought'], [10n ** 9n, 'Refunded']]) {
+    const bid = 5n; r = await (await shop.buy(1000n, least, bid, { value: 1000n + 3n * bid + await s.fee(200000) })).wait();
+    end = await settled(await s.interface.parseLog(r.logs[0]).args.id); assert.equal(end.args.ran, event === 'Bought'); assert.equal(end.args.told, true);
+    const [e] = await shop.queryFilter(shop.filters[event](w.address), r.blockNumber); assert.ok(e.args.amount > 0n); assert.equal(e.blockNumber, end.blockNumber);
+    say('contract:', event, e.args.amount);
+  }
+  // a program of two users on both chains
   say(cli('merge', '--dir', NET, '--payer', 'dave', 'swap B 10 for 1 dave', 'move A 1 dave dave'));
   process.exit(0);
 })().catch(e => { console.error('FAILED', e); process.exit(1); });

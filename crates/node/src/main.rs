@@ -1,5 +1,5 @@
 //! Runs Chimera validators as separate processes, and talks to them.
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -77,10 +77,36 @@ enum Command {
         /// On a chain with an EVM, "evm B market 10 100000 bf72d917 dave" sends 10 B from Dave to a contract,
         /// with at most 100000 gas and this input. That has to be the only step. Instead of "market", it takes a
         /// user, an address, or "new" to create a contract.
+        ///
+        /// "transit" is an account of nobody, for assets on their way between two steps. A program has to leave it as it
+        /// was. "ALL" as an amount takes everything that the program put there.
         #[arg(required = true)]
         ops: Vec<String>,
         #[command(flatten)]
         fee: client::FeeArgs,
+    },
+    /// Write a program for a merged block that a wallet or contract takes part in, but do not send it.
+    ///
+    /// Prints what they have to pass to `request` of the system contract, and the program's id. If others have to
+    /// agree, too, sign it afterwards.
+    Program {
+        /// Network directory.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Steps in order, see `merge --help`. Name wallets and contracts by their address with "0x", such as in
+        /// "cross B 100 to A 0x... transit".
+        #[arg(required = true)]
+        ops: Vec<String>,
+        #[command(flatten)]
+        fee: client::FeeArgs,
+    },
+    /// Sign what `program` printed for all users in the directory, once everyone else agreed on chain.
+    Sign {
+        /// Network directory.
+        #[arg(long)]
+        dir: PathBuf,
+        /// The program in hex.
+        program: String,
     },
     /// Show what a transaction would return on a chain with an EVM, without sending it.
     View {
@@ -141,6 +167,24 @@ fn main() -> Result<()> {
         Command::Merge { dir, ops, fee } => {
             let client = client::Client::open(&dir)?;
             let request = client.merge(&ops, &fee)?;
+            println!("{}", client.outcome(&request, std::time::Duration::from_secs(120))?);
+            Ok(())
+        }
+        Command::Program { dir, ops, fee } => {
+            let request = client::Client::open(&dir)?.program(&ops, &fee)?;
+            anyhow::ensure!(
+                request.merges(),
+                "only programs that touch both chains can be asked for"
+            );
+            println!("0x{}", commonware_formatting::hex(&request.program()));
+            println!("0x{}", commonware_formatting::hex(&request.id()));
+            Ok(())
+        }
+        Command::Sign { dir, program } => {
+            let program = commonware_formatting::from_hex(program.trim_start_matches("0x"));
+            let request = program.and_then(|x| chimera_merge::tx::Request::parse_program(&x));
+            let client = client::Client::open(&dir)?;
+            let request = client.submit(request.context("not a program")?)?;
             println!("{}", client.outcome(&request, std::time::Duration::from_secs(120))?);
             Ok(())
         }

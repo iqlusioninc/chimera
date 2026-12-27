@@ -5,7 +5,7 @@
 use crate::{
     evm::{Evm, Rules},
     state::State,
-    tx::{Asset, Op, UserId, View},
+    tx::{Asset, Op, TRANSIT, UserId, View},
 };
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, Read, ReadExt as _, Write};
@@ -19,6 +19,9 @@ pub const BORROW_PERCENT: u64 = 75;
 pub const LIQUIDATION_PERCENT: u64 = 80;
 /// Value of the collateral that a liquidator gets, in percent of the debt repaid.
 pub const REWARD_PERCENT: u64 = 105;
+/// As the amount of a step that pays, moves or swaps something of [`TRANSIT`]: all that the program put there
+/// so far. What a swap pays only shows when it runs.
+pub const ALL: u64 = u64::MAX;
 /// What a swap pool keeps of each payment, in thousandths.
 pub const SWAP_FEE: u64 = 3;
 
@@ -55,7 +58,7 @@ impl Slot {
     /// The user who has to agree to any change.
     pub fn owner(&self) -> Option<&UserId> {
         match self {
-            Self::Native(user) | Self::Bridged(user) => Some(user),
+            Self::Native(user) | Self::Bridged(user) => Some(user).filter(|user| **user != TRANSIT),
             _ => None,
         }
     }
@@ -230,6 +233,8 @@ struct Run {
     view: View,
     /// Flash loans: the chain, who got them, and how much.
     owed: Vec<(Asset, UserId, u64)>,
+    /// What [`TRANSIT`] had before, and has to have at the end.
+    passing: View,
 }
 
 impl Run {
@@ -243,6 +248,14 @@ impl Run {
         Some(())
     }
 
+    /// How much to take from there, see [`ALL`].
+    fn amount(&self, chain: Asset, slot: &Slot, amount: u64) -> Option<u64> {
+        match self.passing.get(&(chain, slot.clone())) {
+            Some(before) if amount == ALL => self.get(chain, slot.clone())?.checked_sub(*before),
+            _ => Some(amount),
+        }
+    }
+
     fn put(&mut self, chain: Asset, slot: Slot, amount: u64) -> Option<()> {
         let value = self.view.get_mut(&(chain, slot))?;
         *value = value.checked_add(amount)?;
@@ -252,8 +265,10 @@ impl Run {
     fn step(&mut self, op: &Op) -> Option<()> {
         match op {
             Op::Move { chain, asset, from, to, amount } => {
-                self.take(*chain, Slot::balance(*chain, *asset, from), *amount)?;
-                self.put(*chain, Slot::balance(*chain, *asset, to), *amount)
+                let from = Slot::balance(*chain, *asset, from);
+                let amount = self.amount(*chain, &from, *amount)?;
+                self.take(*chain, from, amount)?;
+                self.put(*chain, Slot::balance(*chain, *asset, to), amount)
             }
             Op::Require { chain, asset, account, at_least } => {
                 let balance = self.get(*chain, Slot::balance(*chain, *asset, account))?;
@@ -261,21 +276,25 @@ impl Run {
             }
             Op::Cross { asset, to, from, payee, amount } => {
                 let source = to.other();
-                self.take(source, Slot::balance(source, *asset, from), *amount)?;
+                let from = Slot::balance(source, *asset, from);
+                let amount = self.amount(source, &from, *amount)?;
+                self.take(source, from, amount)?;
                 if source == *asset {
-                    self.put(source, Slot::Abroad, *amount)?;
+                    self.put(source, Slot::Abroad, amount)?;
                 } else {
-                    self.take(*to, Slot::Abroad, *amount)?;
+                    self.take(*to, Slot::Abroad, amount)?;
                 }
-                self.put(*to, Slot::balance(*to, *asset, payee), *amount)
+                self.put(*to, Slot::balance(*to, *asset, payee), amount)
             }
             Op::Swap { chain, account, pays, amount, at_least } => {
                 let gets = pays.other();
                 let reserves = [*pays, gets].map(|asset| self.get(*chain, Slot::Reserve(asset)));
-                let output = swap_output(reserves[0]?, reserves[1]?, *amount)?;
+                let from = Slot::balance(*chain, *pays, account);
+                let amount = self.amount(*chain, &from, *amount)?;
+                let output = swap_output(reserves[0]?, reserves[1]?, amount)?;
                 (output >= *at_least).then_some(())?;
-                self.take(*chain, Slot::balance(*chain, *pays, account), *amount)?;
-                self.put(*chain, Slot::Reserve(*pays), *amount)?;
+                self.take(*chain, from, amount)?;
+                self.put(*chain, Slot::Reserve(*pays), amount)?;
                 self.take(*chain, Slot::Reserve(gets), output)?;
                 self.put(*chain, Slot::balance(*chain, gets, account), output)
             }
@@ -333,15 +352,17 @@ impl Run {
 }
 
 /// Runs a program over the slots it touches. Returns their new values, or `None` if a step fails
-/// or a flash loan cannot be returned at the end.
+/// or a flash loan cannot be returned at the end, or something is left with [`TRANSIT`] or missing there.
 pub fn execute(ops: &[Op], view: View) -> Option<View> {
-    let mut run = Run { view, owed: Vec::new() };
+    let transit = view.iter().filter(|((_, slot), _)| slot.user() == Some(&TRANSIT));
+    let passing = transit.map(|(key, number)| (key.clone(), *number)).collect();
+    let mut run = Run { view, owed: Vec::new(), passing };
     ops.iter().try_for_each(|op| run.step(op))?;
     for (chain, account, amount) in std::mem::take(&mut run.owed) {
         run.take(chain, Slot::Bridged(account), amount)?;
         run.put(chain, Slot::Cash, amount)?;
     }
-    Some(run.view)
+    run.passing.iter().all(|(key, number)| run.view.get(key) == Some(number)).then_some(run.view)
 }
 
 #[cfg(test)]
@@ -386,6 +407,7 @@ mod tests {
             nonce: 0,
             fee: None,
             expires: MAX_EXPIRY,
+            asked: Vec::new(),
             signatures: Vec::new(),
         };
         let view = request.footprint().into_iter().map(|key| {

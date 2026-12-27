@@ -525,6 +525,37 @@ pub(crate) mod tests {
         }
     }
 
+    /// Both chains join these programs, as far as they accept them, and the merge is decided.
+    pub(crate) fn merge(states: &mut [State; 2], history: &mut History, program: &Request) -> bool {
+        let claims = [Asset::A, Asset::B].map(|chain| {
+            let mut state = states[chain as usize].clone();
+            let join = state.join(chain, vec![program.clone()])?;
+            states[chain as usize] = state;
+            let seq = join.seq;
+            let block = Block { join: Some(join), ..block(chain, &request(0)) };
+            let finalization = certify(&block, &schemes(chain)[..3]);
+            Some(Claim { seq, block, headers: vec![], finalization })
+        });
+        let merge = match claims {
+            [Some(a), Some(b)] => Merge::Execute { a, b },
+            [Some(claim), None] | [None, Some(claim)] => Merge::Abort(claim),
+            [None, None] => return false,
+        };
+        assert!(verify_merge(&merge, &[Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0))));
+        let resolution = resolve(&merge);
+        history.height += 1;
+        history.tips.insert(history.height, Sha256::hash(&[&history.height.to_be_bytes()]));
+        for (closed, closes) in history.closed.iter_mut().zip(resolution.closes) {
+            *closed += u64::from(closes);
+        }
+        history.resolutions.insert(history.height, resolution);
+        true
+    }
+
+    pub(crate) fn history() -> History {
+        History::new(Sha256::hash(&[]))
+    }
+
     pub(crate) fn claim(chain: Asset, request: &Request) -> Claim {
         let block = block(chain, request);
         let finalization = certify(&block, &schemes(chain)[..3]);

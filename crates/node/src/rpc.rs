@@ -420,7 +420,9 @@ impl Chain<'_> {
         let (origin, done) = &block.transactions[index];
         let mut tx = match origin {
             Origin::Wallet(tx) => signed(tx, &done.from, done.price),
-            Origin::Program(call) => program(call, done, self.evm.rules.chain_id),
+            Origin::Program(call) | Origin::Chain(call) => {
+                program(call, done, self.evm.rules.chain_id)
+            }
         };
         tx["blockHash"] = bytes(&block.digest).into();
         tx["blockNumber"] = quantity(block.height);
@@ -629,7 +631,7 @@ fn receipt(block: &PastBlock, index: usize) -> Value {
     let before = block.transactions[..=index].iter().map(|(_, done)| done.receipt.gas);
     let (kind, to) = match origin {
         Origin::Wallet(tx) => (tx.kind, tx.to),
-        Origin::Program(call) => (0, call.to),
+        Origin::Program(call) | Origin::Chain(call) => (0, call.to),
     };
     let logs: Vec<_> = events(block).filter(|(i, ..)| *i == index).map(|x| x.2).collect();
     json!({
