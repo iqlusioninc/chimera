@@ -174,7 +174,8 @@ def resolve : Merged n → Resolution n
     let view := joinedView a b
     ⟨fun _ => true, results (shared a b) view ++ dropped a b ++ dropped b a,
       runAll (shared a b) view⟩
-  | .abort c j => ⟨fun c' => c == c', (ids j.programs).map (·, false), fun _ _ => none⟩
+  | .abort c j =>
+    ⟨fun c' => c == c', (ids (j.programs.filter (·.last))).map (·, false), fun _ _ => none⟩
 
 /-- `History`. `effects` has an entry for every merged block, which is `none` if the block has no
 effect. -/

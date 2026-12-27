@@ -152,21 +152,31 @@ fn only_locked_accounts_wait_for_a_dead_partner() {
         let locked = Slot::Native(pool);
         let during = |s: &State, _: &History| s.balance(&shop) == 2 && s.locks.contains(&locked);
         assert!(world.wait(Chain::A, LIMIT, during).await);
-        // A decides to abort with its own quorum.
+        // A decides to abort with its own quorum. The request stays in line, and locks nothing more
+        // however long this takes. Neither does a new one.
         assert!(world.wait(Chain::A, LIMIT, settled(1)).await);
         assert!(world.wait(Chain::A, LIMIT, |s, _| s.balance(&shop) == 3).await);
 
-        // B comes back, learns of the abort, and does not lock anything for it.
+        world.request(&arbitrage(110, 1));
+        for _ in 0..60 {
+            context.sleep(Duration::from_secs(5)).await;
+            let views = world.views(Chain::A);
+            assert!(views.iter().all(|(s, h)| s.locks.is_empty() && h.height == 1));
+            assert!(views.iter().all(|(_, h)| h.resolutions[&1].outcomes.is_empty()));
+        }
+
+        // B comes back, learns of the abort, and both run.
         for i in 5..8 {
             world.start(i).await;
         }
-        assert!(world.wait(Chain::B, LIMIT, settled(1)).await);
-        assert_eq!(world.views(Chain::A)[0].1, world.views(Chain::B)[0].1);
-        world.request(&arbitrage(110, 1));
+        let requests = [arbitrage(110, 0).id(), arbitrage(110, 1).id()];
+        let ran = |s: &State, h: &History| {
+            requests.iter().all(|id| h.outcome(id) == Some(true)) && s.locks.is_empty()
+        };
         for chain in Chain::ALL {
-            assert!(world.wait(chain, LIMIT, settled(2)).await);
-            assert!(world.views(chain)[0].1.resolutions[&2].outcomes.values().eq([&true]));
+            assert!(world.wait(chain, LIMIT, ran).await);
         }
+        assert_eq!(world.views(Chain::A)[0].1.closed, world.views(Chain::B)[0].1.closed);
         assert_supply(&world);
     });
 }
@@ -208,7 +218,7 @@ fn merges_can_leave_out_keys_that_both_chains_know() {
         };
         assert!(world.wait(Chain::A, LIMIT, all).await);
 
-        // Only chain A joins this, so it is aborted and changes nothing.
+        // Chain B refuses this each time, so chain A gives up on it and it changes nothing.
         let early = arbitrage_known(110, 0, true);
         world.request(&early);
         let aborted = |s: &State, h: &History| {

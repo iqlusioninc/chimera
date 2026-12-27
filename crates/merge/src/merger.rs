@@ -21,23 +21,24 @@ pub struct Resolution {
     /// Whether it closes the open join of chain A and of chain B.
     pub closes: [bool; 2],
     /// The requests it settles, and whether they took effect. Programs that only one chain joined
-    /// are missing, unless that chain gives up on them. They can run later.
+    /// are missing, also after an abort, unless that chain gives up on them. They can run later.
     pub outcomes: BTreeMap<Digest, bool>,
     /// New values of what the joins had locked. Empty after an abort.
     pub writes: View,
 }
 
-/// Merged blocks after which a missed program is forgotten, unless it was missed again.
+/// Executed merges after which a missed program is forgotten, unless it was missed again.
 const KEEP_MISSED: u64 = 8;
 
-/// A program that only one chain had joined, so it could not run.
+/// A program that only one chain had joined, so it could not run. The other one picked different
+/// programs or was down.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Missed {
     pub(crate) request: Arc<Request>,
     /// How often that happened.
     pub(crate) times: u32,
-    /// Lane height of the last time.
-    height: u64,
+    /// Executed merges since the last time.
+    age: u64,
 }
 
 /// Merged blocks as one chain decided them.
@@ -55,6 +56,8 @@ pub struct History {
     /// the same, even if a block has no room for all or nobody sent one of them to this chain. Only a
     /// preference, so a validator that starts from a saved state can do without.
     missed: BTreeMap<Digest, Missed>,
+    /// The chain that did not join the last merged block, which was aborted.
+    absent: Option<Asset>,
 }
 
 impl History {
@@ -68,21 +71,26 @@ impl History {
         &self.missed
     }
 
-    /// Notes which programs the merge at this height could not run, because one chain left them out.
-    fn miss(&mut self, height: u64, merge: &Merge, outcomes: &BTreeMap<Digest, bool>) {
+    /// Notes which programs the merge could not run, because one chain left them out or never joined.
+    fn miss(&mut self, merge: &Merge, outcomes: &BTreeMap<Digest, bool>) {
+        let (joins, passed) = match merge {
+            Merge::Execute { a, b } => (vec![a, b], 1),
+            // While a chain is absent, nobody could pick a program that it missed before.
+            Merge::Abort(claim) => (vec![claim], 0),
+        };
         self.missed.retain(|id, missed| {
-            !outcomes.contains_key(id) && height < missed.height + KEEP_MISSED
+            missed.age += passed;
+            !outcomes.contains_key(id) && missed.age < KEEP_MISSED
         });
-        let Merge::Execute { a, b } = merge else { return };
-        for program in [a, b].into_iter().filter_map(Claim::join).flat_map(|j| &j.programs) {
+        for program in joins.into_iter().filter_map(Claim::join).flat_map(|j| &j.programs) {
             let id = program.request.id();
             if !outcomes.contains_key(&id) {
                 let request = || Arc::new(program.request.clone());
                 let missed = self.missed.entry(id);
                 let missed =
-                    missed.or_insert_with(|| Missed { request: request(), times: 0, height });
+                    missed.or_insert_with(|| Missed { request: request(), times: 0, age: 0 });
                 missed.times += 1;
-                missed.height = height;
+                missed.age = 0;
             }
         }
     }
@@ -111,6 +119,8 @@ struct Inner {
     histories: [History; 2],
     /// Finalized joins that are not closed, and when they arrived.
     claims: BTreeMap<(Asset, u64), (Claim, SystemTime)>,
+    /// When each chain last finalized a block, if this validator runs it.
+    progress: [Option<SystemTime>; 2],
     connected: bool,
 }
 
@@ -127,10 +137,12 @@ impl Merger {
             resolutions: BTreeMap::new(),
             closed: [0; 2],
             missed: BTreeMap::new(),
+            absent: None,
         };
         let histories = [history.clone(), history];
-        let claims = BTreeMap::new();
-        Self(Arc::new(Mutex::new(Inner { host, verifiers, histories, claims, connected: false })))
+        let (claims, progress, connected) = (BTreeMap::new(), [None; 2], false);
+        let inner = Inner { host, verifiers, histories, claims, progress, connected };
+        Self(Arc::new(Mutex::new(inner)))
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -148,17 +160,33 @@ impl Merger {
     }
 
     /// Reads the merged blocks decided by `chain`, along with the partner's open join, if it has one
-    /// that this validator knows.
+    /// that this validator knows, and whether to make a join before the partner does.
     pub(crate) fn with_partner<T>(
         &self,
         chain: Chain,
-        read: impl FnOnce(&History, Option<&Join>) -> T,
+        read: impl FnOnce(&History, Option<&Join>, bool) -> T,
     ) -> T {
         let inner = self.lock();
         let history = &inner.histories[chain.index()];
         let partner = Asset::from(chain).other();
         let claim = inner.claims.get(&(partner, history.closed[partner as usize] + 1));
-        read(history, claim.and_then(|(claim, _)| claim.join()))
+        // A join that the partner never answers locks accounts for nothing, and costs its programs one
+        // of their tries. A validator of both chains sees whether the partner makes progress. Others
+        // only see that it did not answer, and wait until it joins first.
+        let lead = match inner.progress[partner as usize] {
+            Some(last) => {
+                let since = (inner.host.now)().duration_since(last).unwrap_or_default();
+                since <= inner.host.patience
+            }
+            None => history.absent != Some(partner),
+        };
+        read(history, claim.and_then(|(claim, _)| claim.join()), lead)
+    }
+
+    /// Notes that `chain` finalized a block just now.
+    pub(crate) fn progressed(&self, chain: Chain) {
+        let mut inner = self.lock();
+        inner.progress[chain.index()] = Some((inner.host.now)());
     }
 
     /// Forgets what the merged blocks below `height` did.
@@ -238,7 +266,8 @@ fn resolve(merge: &Merge) -> Resolution {
         Merge::Execute { a, b } => (a, b),
         Merge::Abort(claim) => {
             let programs = &claim.join().expect("verified").programs;
-            outcomes.extend(programs.iter().map(|p| (p.request.id(), false)));
+            let dropped = programs.iter().filter(|p| p.last);
+            outcomes.extend(dropped.map(|p| (p.request.id(), false)));
             let closes = [Asset::A, Asset::B].map(|chain| chain == claim.chain());
             return Resolution { closes, outcomes, writes: View::new() };
         }
@@ -335,7 +364,11 @@ impl Application for Merger {
             for (closed, closes) in history.closed.iter_mut().zip(resolution.closes) {
                 *closed += u64::from(closes);
             }
-            history.miss(height, &merge, &resolution.outcomes);
+            history.miss(&merge, &resolution.outcomes);
+            history.absent = match &merge {
+                Merge::Execute { .. } => None,
+                Merge::Abort(claim) => Some(claim.chain().other()),
+            };
             history.resolutions.insert(height, resolution);
         }
         inner.drop_closed();
@@ -350,6 +383,7 @@ impl Application for Merger {
         history.tips = BTreeMap::from([(history.height, next.parent)]);
         history.closed = closed.into();
         history.missed.clear();
+        history.absent = None;
         inner.drop_closed();
     }
 }
@@ -432,19 +466,28 @@ pub(crate) mod tests {
             resolutions: BTreeMap::new(),
             closed: [0; 2],
             missed: BTreeMap::new(),
+            absent: None,
         };
         let programs = [0, 1, 2].map(request);
-        let mut merge = |height, a: usize, b: usize| {
-            let a = claim(Asset::A, &programs[a]);
-            let merge = Merge::Execute { a, b: claim(Asset::B, &programs[b]) };
-            history.miss(height, &merge, &resolve(&merge).outcomes);
+        let mut note = |merge: Merge| {
+            history.miss(&merge, &resolve(&merge).outcomes);
             programs.each_ref().map(|p| history.missed().get(&p.id()).map_or(0, |m| m.times))
         };
-        assert_eq!(merge(1, 0, 1), [1, 1, 0]);
-        assert_eq!(merge(2, 2, 0), [2, 1, 1], "whichever chain it was");
-        assert_eq!(merge(3, 0, 0), [0, 1, 1], "it ran");
-        assert_eq!(merge(KEEP_MISSED, 0, 0), [0, 1, 1]);
-        assert_eq!(merge(KEEP_MISSED + 1, 0, 0), [0, 0, 1], "nobody wants it any more");
+        let execute = |a: usize, b: usize| Merge::Execute {
+            a: claim(Asset::A, &programs[a]),
+            b: claim(Asset::B, &programs[b]),
+        };
+        assert_eq!(note(execute(0, 1)), [1, 1, 0]);
+        assert_eq!(note(execute(2, 0)), [2, 1, 1], "whichever chain it was");
+        assert_eq!(note(execute(0, 0)), [0, 1, 1], "it ran");
+        for _ in 3..KEEP_MISSED {
+            assert_eq!(note(execute(0, 0)), [0, 1, 1]);
+        }
+        for times in 1..=2 * KEEP_MISSED as u32 {
+            let abort = Merge::Abort(claim(Asset::A, &programs[0]));
+            assert_eq!(note(abort), [times, 1, 1], "an outage forgets nothing");
+        }
+        assert_eq!(note(execute(0, 0)), [0, 0, 1], "nobody wants it any more");
     }
 
     /// Users 50 and 51 have 10 of each asset, and pay each other on both chains.

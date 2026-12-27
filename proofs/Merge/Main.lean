@@ -392,14 +392,21 @@ theorem Applies.effect {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat}
     subst hy
     exact ⟨a5, g.inv.held y a5, a6, by rw [← e]; exact a8, sp⟩
 
-/-- **Aborts change no balance.** They only release what the join locked. -/
+/-- **Aborts change no balance.** They only release what the join locked, and give up programs that were
+on their last try. -/
 theorem abort_only_unlocks {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat}
     {lane : List (Merged n)} {k : Nat} {before after : State n}
     (h : Applies c balance bid fee key lane k before after) {j : Join n}
     (hk : Settles lane k (.abort c j)) :
-    before.openJoin = some j ∧ after.openJoin = none ∧ after.balance = before.balance := by
+    before.openJoin = some j ∧ after.openJoin = none ∧ after.balance = before.balance ∧
+      ∀ o ∈ (resolve (.abort c j)).outcomes,
+        o.2 = false ∧ ∃ p ∈ j.programs, p.last = true ∧ p.request.id = o.1 := by
   obtain ⟨a, _, b, d, _⟩ := h.effect hk (j := j) (by simp [Merged.claim])
-  exact ⟨a, b, by rw [d]; funext i; simp [State.apply, resolve]⟩
+  refine ⟨a, b, by rw [d]; funext i; simp [State.apply, resolve], ?_⟩
+  intro o ho
+  simp only [resolve, ids, List.map_map, List.mem_map, List.mem_filter, Function.comp] at ho
+  obtain ⟨p, ⟨hp, hl⟩, rfl⟩ := ho
+  exact ⟨rfl, p, hp, hl, rfl⟩
 
 /-- Two chains that agree on every height they both decided settle requests alike. -/
 theorem same_effect {l l' : List (Merged n)}

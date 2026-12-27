@@ -304,7 +304,13 @@ fn a_dead_swap_chain_does_not_hold_the_loan() {
         for i in 5..8 {
             world.start(i).await;
         }
-        assert!(world.wait(Chain::B, LIMIT, settled(1)).await);
+        // Then the liquidation is tried again, but the new price has made the loan healthy.
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, settled(2)).await);
+            let failed = liquidation(0, 1).id();
+            assert_eq!(world.views(chain)[0].1.outcome(&failed), Some(false));
+        }
+        assert!(world.views(Chain::A).iter().all(|(s, _)| (debt(s), profit(s)) == (8000, 0)));
         assert_supply(&world);
     });
 }

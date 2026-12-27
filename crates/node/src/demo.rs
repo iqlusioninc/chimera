@@ -140,20 +140,20 @@ fn scenario(dir: &Path, processes: &mut Processes) -> Result<()> {
     wait(LIMIT, || client.account(Asset::A, "dave").is_ok_and(|a| a.nonce == 1))
         .context("a bystander was held up")?;
     say("chain A locked the merge's accounts, and other payments still go through");
-    let released = || {
-        client.views(Asset::A).iter().all(|v| v.merges.get(&hex(&request.id())) == Some(&false))
-            && client.account(Asset::A, "pool").is_ok_and(|a| !a.locked)
-    };
+    // Chain B cannot decide anything, so only an abort unlocks them.
+    let released = || client.account(Asset::A, "pool").is_ok_and(|a| !a.locked);
     wait(LIMIT, released).context("chain A did not abort")?;
-    say("chain A aborted the merge by itself and unlocked the accounts");
+    let settled = |v: &crate::run::ChainStatus| v.merges.contains_key(&hex(&request.id()));
+    ensure!(!client.views(Asset::A).iter().any(settled), "the merge must stay in line");
+    say("chain A aborted the merge by itself and unlocked the accounts. The merge stays in line");
 
     for i in 5..8 {
         processes.start(i)?;
     }
     say("restarted the three validators from their logs");
     let after = client.outcome(&request, LIMIT)?;
-    ensure!(after.contains("no effect"), "chain B must agree on the abort");
-    say("chain B caught up and agrees");
+    ensure!(after.contains("took effect"), "the merge must succeed now: {after}");
+    say("chain B caught up, and the merge took effect without another request or fee");
 
     for i in 0..8 {
         processes.kill(i);
@@ -168,7 +168,7 @@ fn scenario(dir: &Path, processes: &mut Processes) -> Result<()> {
     let result = client.outcome(&request, LIMIT)?;
     ensure!(result.contains("took effect"), "the merge must succeed: {result}");
     say(&result);
-    ensure!(client.account(Asset::B, "carol")?.balance == 10, "balances survived the crash");
+    ensure!(client.account(Asset::B, "carol")?.balance == 15, "balances survived the crash");
     show(&client, "at the end")?;
     for asset in [Asset::A, Asset::B] {
         let supply = if asset == Asset::A { 11_412 } else { 1212 };

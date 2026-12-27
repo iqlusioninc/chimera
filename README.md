@@ -77,7 +77,11 @@ control, so keep it on a private address.
 4. **Apply.** Each chain writes its half, unlocks, and disconnects.
 
 If one chain never joins, the merged block is an **abort** that unlocks the other. A chain needs
-only its own quorum to decide this.
+only its own quorum to decide this. The programs stay in line, and run once the partner is back.
+
+Until then the chain locks nothing more for it. Validators of both chains see whether the partner
+makes progress, and only then propose a join. The others wait after an abort until the partner joins first.
+It does, because it finds the waiting programs in the aborted block.
 
 ## Fees and batches
 
@@ -86,7 +90,7 @@ Locking is not free. Each chain charges for the locks on its side, in its own as
 - A program names a payer, who signs it too, and a bid for each chain. It pays the bid times the number of
   balances, reserves, loans and prices it uses there. Each chain has a minimum bid (`min_bid`).
 - A chain charges when it joins, before anyone knows whether the program will succeed. **It keeps the
-  fee if the program fails or the merge is aborted.** So useless requests cost as much as useful ones,
+  fee if the program fails.** So useless requests cost as much as useful ones,
   and a program whose payer has too little locks nothing.
 - Programs that need only one chain pay the same way.
 - Plain payments cost a fee that the payer signs, at least the chain's `min_fee`. When a block is full,
@@ -105,8 +109,8 @@ One lock serves many programs:
 - A chain has at most one open join, with every waiting program that fits. They run in order of their bids
   on chain A, then on chain B. If one fails, the others still run.
 - If one chain has already joined, the other joins the same programs.
-- A program that only one chain joined does not run. It stays in line without paying again, up to
-  three times. Then it fails. Both chains see it in the merged block, so both put it first next time,
+- A program that only one chain joined does not run, because the other picked different ones, refused it
+  or was down. It stays in line without paying again, up to three times. Then it fails. Both chains see it in the merged block, so both put it first next time,
   even if only one of them had received it.
 - If a join is due, waiting programs may use at least 3/4 of the block before payments and
   single-chain programs get their share. So no chain fills up with payments and leaves its partner
@@ -140,8 +144,9 @@ alone: chain A would never get its loan back, and nobody on chain B would have a
 - **What is locked:** the searcher's balances, that loan, and everything the market and the pool share,
   such as their reserves and the price. Other loans, and payments between users, go on.
 - **If it does not work out:** if the loan is healthy, someone else bid more, or the swap pays too
-  little, no step takes effect. If chain B does not answer, chain A aborts and unlocks the loan. The
-  searcher pays the fees either way.
+  little, no step takes effect. The searcher pays the fees either way.
+  If chain B does not answer, chain A aborts and unlocks the loan. The liquidation is tried again when
+  chain B is back.
 - **Assets on the other chain:** each chain counts how much of its asset is away, and never takes back
   more. Whoever holds an asset on the other chain trusts that chain with it.
 
@@ -378,14 +383,18 @@ after 0.3 s instead of 1.8 s.
   they have to be high enough.
 - One key per chain can withdraw all its fees, and it cannot be replaced. Nothing pays validators
   automatically.
-- A program pays even if it fails because the partner is down or a faulty leader aborts.
+- A program pays even if it fails because one chain refuses it, or because three merges were aborted. That
+  takes three separate outages, or faulty leaders. For one payment, a program that one chain always
+  refuses can lock its accounts on the other three times until the timeout.
+- Programs have no expiry date and cannot be withdrawn. One that waited for a partner may run much later.
+  `require` steps protect against prices that have changed.
 - The bid on chain A counts first on both chains, so a high bid on chain B alone does not help much.
 - Validators see a program before it runs and choose the order, so they can take a searcher's profit.
 - Loans carry no interest, and nobody covers a loss if collateral becomes worth less than the debt. One
   key sets the price. Pools and markets are fixed when a network starts, and nobody can add to them.
 - The amount that crosses back must be known when signing. If the swap pays more, the rest stays on the
   other chain.
-- The leader chooses when to abort, so a faulty leader can abort a merge that would have succeeded.
+- The leader chooses when to abort, so a faulty leader can delay a merge that would have succeeded.
 - Logs and memory grow while a partner is down. A faulty validator can also grow them by sending many
   valid messages.
 - Every validator keeps the whole state in memory and hashes all of it at each checkpoint, which takes

@@ -582,7 +582,7 @@ impl Ledger {
     fn build(&mut self, parent: Digest) -> Result<Digest, Unknown> {
         let mut state = self.state(parent)?.clone();
         let (asset, transfers, requests) = (self.asset, &self.transfers, self.ranked());
-        let block = self.merger.with_partner(self.chain, |history, partner| {
+        let block = self.merger.with_partner(self.chain, |history, partner, lead| {
             let lane_height = history.height;
             if !state.settle(asset, history, lane_height) {
                 return Err(Unknown::Lane);
@@ -596,11 +596,14 @@ impl Ledger {
             };
             let mut theirs: Vec<_> =
                 partner.iter().flat_map(|join| &join.programs).map(|p| &p.request).collect();
-            let mut ours: Vec<_> = missed.values().map(|missed| &*missed.request).collect();
+            // Do not start what the partner cannot answer.
+            let lead = lead || partner.is_some();
+            let mut ours: Vec<_> =
+                missed.values().filter(|_| lead).map(|missed| &*missed.request).collect();
             theirs.sort_by_cached_key(urgency);
             ours.sort_by_cached_key(urgency);
             let known = requests.iter().filter(|(rank, _)| !missed.contains_key(&rank.2));
-            ours.extend(known.map(|(_, request)| *request).filter(|r| r.local().is_none()));
+            ours.extend(known.map(|(_, request)| *request).filter(|r| lead && r.local().is_none()));
             // Keep room for them.
             let (mut reserved, mut count) = (0, 0);
             for request in if theirs.is_empty() { &ours } else { &theirs } {
@@ -726,6 +729,7 @@ impl Ledger {
             return Ok(Vec::new());
         }
         self.finalized = tip;
+        self.merger.progressed(self.chain);
         self.records.push(Record::Finalized(finalization.clone()));
         path.reverse();
         let mut claims = Vec::new();
@@ -1380,7 +1384,9 @@ mod tests {
         // A merged block that aborts a request.
         let request = request(0);
         let abort = |key: Key| {
-            let payload = Merge::Abort(claim(Asset::A, &request)).encode();
+            let mut claim = claim(Asset::A, &request);
+            claim.block.join.as_mut().unwrap().programs[0].last = true;
+            let payload = Merge::Abort(claim).encode();
             let digest = block_digest(&key, &payload);
             Decided { chain: Chain::A, key, digest, payload, partner_bound: true }
         };
@@ -1607,6 +1613,82 @@ mod tests {
             let picked = joined(&next(&mut ledger));
             assert!(picked.contains(&ids[often]) && !picked.contains(&ids[1 - often]));
         }
+    }
+
+    /// Chain A does not lock accounts for a partner that is down.
+    #[test]
+    fn a_chain_waits_for_an_absent_partner() {
+        let clock = Arc::new(Mutex::new(SystemTime::UNIX_EPOCH));
+        let patience = Duration::from_secs(5);
+        let start = |partner_is_local: bool| {
+            let time = clock.clone();
+            let host = Host {
+                now: Box::new(move || *time.lock().unwrap()),
+                connect: Box::new(|_| {}),
+                patience,
+            };
+            let verifiers = [Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0));
+            let mut ledger = ledger();
+            ledger.merger = Merger::new(host, verifiers, Sha256::hash(&[b"lane"]));
+            ledger.requests.insert(request(0).id(), request(0));
+            if partner_is_local {
+                ledger.merger.progressed(Chain::B);
+            }
+            ledger
+        };
+        let decide = |ledger: &mut Ledger, height, merge: Merge| {
+            ledger.states.values_mut().for_each(|state| state.joined = height);
+            let payload = merge.encode();
+            let key = Key { height, parent: Sha256::hash(&[b"lane"]) };
+            let (chain, digest) = (Chain::A, block_digest(&key, &payload));
+            let decided = Decided { chain, key, digest, payload, partner_bound: true };
+            ledger.merger.decided(decided);
+        };
+        let abort =
+            |ledger: &mut Ledger| decide(ledger, 1, Merge::Abort(claim(Asset::A, &request(0))));
+        let joins = |ledger: &mut Ledger| !joined(&next(ledger)).is_empty();
+
+        // A validator of both chains sees whether chain B makes progress.
+        let mut both = start(true);
+        assert!(joins(&mut both));
+        *clock.lock().unwrap() += patience + Duration::from_secs(1);
+        assert!(!joins(&mut both), "even before anything was aborted");
+        abort(&mut both);
+        assert!(!joins(&mut both));
+        both.merger.progressed(Chain::B);
+        assert!(joins(&mut both));
+
+        // Others wait after an abort, until chain B joins.
+        let mut one = start(false);
+        assert!(joins(&mut one));
+        abort(&mut one);
+        assert!(!joins(&mut one));
+        one.merger.submit(claim(Asset::B, &request(1)).encode());
+        assert_eq!(joined(&next(&mut one)), [request(1).id()]);
+        // If chain A cannot run what chain B joined, it can join something else.
+        for state in one.states.values_mut() {
+            state.spent.insert(request(1).id());
+        }
+        assert_eq!(joined(&next(&mut one)), [request(0).id()]);
+        // Chain B itself was not there, so it does not wait for chain A.
+        let absent = one.merger.with_partner(Chain::B, |_, _, lead| !lead);
+        assert!(!absent);
+        // Once chain B answered, chain A goes first again.
+        let mut a = claim(Asset::A, &request(2));
+        a.seq = 2;
+        a.block.join.as_mut().unwrap().seq = 2;
+        decide(&mut one, 2, Merge::Execute { a, b: claim(Asset::B, &request(1)) });
+        assert_eq!(joined(&next(&mut one)).len(), 2, "request 0, and 2 that chain B missed");
+
+        // Finalizing a block is what counts as progress.
+        let mut own = start(false);
+        let watched = |ledger: &Ledger| ledger.merger.with_partner(Chain::B, |_, _, lead| lead);
+        extend(&mut own, 1);
+        assert!(watched(&own));
+        *clock.lock().unwrap() += patience + Duration::from_secs(1);
+        assert!(!watched(&own));
+        extend(&mut own, 1);
+        assert!(watched(&own));
     }
 
     #[test]

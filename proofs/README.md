@@ -99,7 +99,7 @@ Take a chain within its fault limit. Its partner can be faulty as a whole.
 | Theorem | Statement |
 | --- | --- |
 | `merge_is_atomic` | An executed merge changes both chains exactly as running the programs that both joins contain, one after the other, over both chains' real balances would. A program with a failing step changes neither. Both joins are closed, and these programs are spent. |
-| `abort_only_unlocks` | An abort releases the accounts and changes no balance. |
+| `abort_only_unlocks` | An abort releases the accounts and changes no balance. It only settles programs that were on their last try. |
 | `supply_conserved` | Payments, fees and merges never create or destroy a chain's asset, whatever the partner claims. |
 | `locks_are_live` | An account is only ever locked by the chain's one open join, for a program that its owner signed. |
 | `locks_are_paid` | When a chain joins, each program that it did not join before pays its bid for every account it uses, at no less than the minimum, and for new keys. |
@@ -166,7 +166,7 @@ join it proves, a digest to what it identifies, and a signature list to who vali
   The Rust code can skip old blocks or remove them, but then never votes on them again. It logs where
   it continues before it votes on later blocks or removes anything.
 - Signatures, digests, certificate checks, networking, and the storage library.
-- Choosing what goes into blocks and when to abort. A faulty leader can abort a merge that would have
+- Choosing what goes into blocks and when to abort. A faulty leader can delay a merge that would have
   succeeded.
 - How long a decision takes, and progress of merges beyond the lane's blocks: that the base chains
   finalize, or that a leader includes a given request.

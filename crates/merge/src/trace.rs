@@ -422,7 +422,10 @@ impl<'a> World<'a> {
                 _ => drop(join.programs.pop()),
             }
         }
+        // Few programs get to their last try, so abort more of those.
+        let last = join.programs.iter().any(|p| p.last) && self.r.random_ratio(1, 3);
         let merge = match other {
+            _ if last => Merge::Abort(claim),
             Some(other) if self.r.random_ratio(7, 8) => {
                 let other = self.certificate.claim(ASSETS[1 - from], &other);
                 let (a, b) = if from == 0 { (claim, other) } else { (other, claim) };
@@ -484,6 +487,10 @@ impl<'a> World<'a> {
                 }
             } else {
                 self.saw("merge aborted");
+                self.saw(match resolution.outcomes.is_empty() {
+                    true => "abort left all in line",
+                    false => "abort gave up programs",
+                });
             }
         } else {
             self.saw("merge without effect");
@@ -517,7 +524,7 @@ fn trace() {
             *coverage.entry(what).or_default() += count;
         }
     }
-    let cases = coverage.len() == 14 && coverage.values().all(|n| *n >= 50);
+    let cases = coverage.len() == 16 && coverage.values().all(|n| *n >= 50);
     assert!(cases, "the traces miss cases: {coverage:?}");
     if let Some(dir) = std::env::var_os("CHIMERA_TRACE_DIR") {
         std::fs::write(std::path::Path::new(&dir).join("merges"), text).unwrap();
