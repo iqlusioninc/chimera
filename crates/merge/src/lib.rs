@@ -38,3 +38,6 @@ pub mod sync;
 mod trace;
 pub mod tx;
 pub mod validator;
+
+#[cfg(test)]
+mod asked;

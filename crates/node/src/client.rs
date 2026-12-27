@@ -7,9 +7,9 @@ use anyhow::{Context as _, Result, bail, ensure};
 use chimera_lane::keys::PrivateKey;
 use chimera_merge::{
     evm::{Address, Data, MARKET, address},
-    market::PRICE_SCALE,
+    market::{ALL, PRICE_SCALE},
     state::KEEP_SPENT,
-    tx::{Asset, Fee, MAX_EXPIRY, Op, Request, Transfer, User as _, UserId},
+    tx::{Asset, Fee, MAX_EXPIRY, Op, Request, TRANSIT, Transfer, User as _, UserId},
 };
 use commonware_codec::Encode;
 use commonware_formatting::{from_hex, hex};
@@ -75,6 +75,11 @@ impl FeeArgs {
     }
 }
 
+/// The chains that a program touches.
+fn chains(request: &Request) -> BTreeSet<Asset> {
+    request.footprint().into_iter().map(|(chain, _)| chain).collect()
+}
+
 /// Access to a network through its directory.
 pub struct Client {
     dir: PathBuf,
@@ -138,6 +143,9 @@ impl Client {
         if user.starts_with("0x") {
             return config::user(user);
         }
+        if user == "transit" {
+            return Ok(TRANSIT);
+        }
         Ok(self.key(user)?.id())
     }
 
@@ -192,6 +200,8 @@ impl Client {
     fn op(&self, text: &str) -> Result<Op> {
         let words: Vec<&str> = text.split_whitespace().collect();
         let asset = |word: &str| word.parse::<AssetArg>().map(|a| a.0).map_err(anyhow::Error::msg);
+        // All that a program put into the transit account.
+        let some = |word: &str| if word == "ALL" { Ok(ALL) } else { word.parse::<u64>() };
         // "B" is asset B on its own chain, and "B@A" is asset B on chain A.
         let place = |word: &str| match word.split_once('@') {
             Some((what, chain)) => Ok::<_, anyhow::Error>((asset(what)?, asset(chain)?)),
@@ -201,25 +211,27 @@ impl Client {
             ["move", what, amount, from, to] => {
                 let ((asset, chain), from, to) =
                     (place(what)?, self.public(from)?, self.public(to)?);
-                Op::Move { chain, asset, from, to, amount: amount.parse()? }
+                Op::Move { chain, asset, from, to, amount: some(amount)? }
             }
             ["require", what, at_least, user] => {
                 let ((asset, chain), account) = (place(what)?, self.public(user)?);
                 Op::Require { chain, asset, account, at_least: at_least.parse()? }
             }
-            ["cross", what, amount, "to", to, user] => {
-                let (from, payee) = (self.public(user)?, self.public(user)?);
+            ["cross", what, amount, "to", to, from]
+            | ["cross", what, amount, "to", to, from, _] => {
+                let from = self.public(from)?;
+                let payee = words.get(6).map_or(Ok(from), |payee| self.public(payee))?;
                 Op::Cross {
                     asset: asset(what)?,
                     to: asset(to)?,
                     from,
                     payee,
-                    amount: amount.parse()?,
+                    amount: some(amount)?,
                 }
             }
             ["swap", what, amount, "for", at_least, user] => {
                 let ((pays, chain), account) = (place(what)?, self.public(user)?);
-                let (amount, at_least) = (amount.parse()?, at_least.parse()?);
+                let (amount, at_least) = (some(amount)?, at_least.parse()?);
                 Op::Swap { chain, account, pays, amount, at_least }
             }
             ["flash", chain, amount, user] => {
@@ -301,18 +313,16 @@ impl Client {
         self.network.validators.iter().filter(move |v| v.chains.contains(name(chain)))
     }
 
-    /// Requests a merged block from both chains, or asks one chain to run a program that does not
-    /// need the other. The payer needs a balance on each chain that takes part.
-    pub fn merge<T: AsRef<str>>(&self, ops: &[T], fee: &FeeArgs) -> Result<Request> {
+    /// Writes a program that nobody signed yet. Those whose keys are not here have to agree on chain.
+    pub fn program<T: AsRef<str>>(&self, ops: &[T], fee: &FeeArgs) -> Result<Request> {
         let steps = ops.iter().map(|text| self.op(text.as_ref())).collect::<Result<_>>()?;
-        // Signs only for those who have to agree.
         let least = |chain| self.network.markets.get(name(chain)).map_or(0, |m| m.min_bid);
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis();
         let expires = (now as u64).saturating_add(fee.expires_in.saturating_mul(1000));
         let payer = self.public(&fee.payer)?;
-        let keys: Vec<_> = self.users.values().collect();
-        let unsigned = Request { ops: steps, nonce: 0, fee: None, expires, signatures: Vec::new() };
-        let chains: BTreeSet<_> = unsigned.footprint().into_iter().map(|(c, _)| c).collect();
+        let (nonce, asked, signatures) = (rand::random(), Vec::new(), Vec::new());
+        let mut request = Request { ops: steps, nonce, fee: None, expires, asked, signatures };
+        let chains = chains(&request);
         let bid = |chain| {
             // Only merges pay more when many wait.
             let views = if chains.len() > 1 { self.views(chain) } else { Vec::new() };
@@ -320,15 +330,34 @@ impl Client {
             let least = least(chain);
             if now > least { now.saturating_add(now.div_ceil(4)) } else { least }
         };
-        let fee = Fee {
+        request.fee = Some(Fee {
             payer,
             bid_a: fee.bid_a.unwrap_or_else(|| bid(Asset::A)),
             bid_b: fee.bid_b.unwrap_or_else(|| bid(Asset::B)),
-        };
-        let known = self.known(chains.iter().copied());
+        });
+        let mut asked = request.owners();
+        asked.retain(|user| !self.users.values().any(|key| key.id() == *user));
+        request.asked = asked;
+        Ok(request)
+    }
+
+    /// Requests a merged block from both chains, or asks one chain to run a program that does not
+    /// need the other. The payer needs a balance on each chain that takes part.
+    pub fn merge<T: AsRef<str>>(&self, ops: &[T], fee: &FeeArgs) -> Result<Request> {
+        let request = self.program(ops, fee)?;
+        ensure!(
+            request.asked.is_empty(),
+            "there is no key for everyone who has to agree, see `chimera-node program --help`"
+        );
+        self.submit(request)
+    }
+
+    /// Signs a program for everyone who does not agree on chain, and sends it.
+    pub fn submit(&self, request: Request) -> Result<Request> {
+        let known = self.known(chains(&request));
         let known = |user: &UserId| known.contains(&hex(&user.encode()));
-        let (ops, nonce) = (unsigned.ops, rand::random());
-        let request = Request::sign_known(ops, nonce, Some(fee), expires, &keys, known);
+        let keys: Vec<_> = self.users.values().collect();
+        let request = request.sign_rest(&keys, known).context("a key is missing")?;
         if let Some(chain) = request.local() {
             self.post(chain, "/merge", &request)?;
             return Ok(request);
@@ -337,9 +366,11 @@ impl Client {
             request.merges(),
             "only a single chain's program can set a price, withdraw fees or use an EVM"
         );
-        // Either chain may be down. The merge then waits for it.
+        // Either chain may be down. The merge then waits for it. But only the chain where someone agrees knows
+        // if they did, and it does not keep the program until then.
         let results = [Asset::A, Asset::B].map(|chain| self.post(chain, "/merge", &request));
-        if results.iter().all(Result::is_err) {
+        let refused = |result: &Result<()>| result.is_err();
+        if results.iter().all(refused) || !request.asked.is_empty() && results.iter().any(refused) {
             results.into_iter().collect::<Result<Vec<_>>>()?;
         }
         Ok(request)

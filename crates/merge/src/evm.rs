@@ -14,11 +14,11 @@ use crate::{
     eth::AccessList,
     market::Slot,
     state::Refusal,
-    tx::{Asset, UserId, record},
+    tx::{Asset, Request, UserId, record},
 };
 use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, Write};
-use commonware_cryptography::sha256::Digest;
+use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
 use revm::{
     Context, Database, ExecuteEvm as _, MainBuilder as _, MainContext as _,
     bytecode::Bytecode,
@@ -40,6 +40,10 @@ pub type Address = [u8; 20];
 
 /// The contract that holds everything besides users' own ether.
 pub const MARKET: Address = *b"chimera-merge-market";
+/// The contract by which others agree to merges, `contracts/System.sol`.
+pub const SYSTEM: Address = *b"chimera-merge-system";
+/// The account from which the chain tells that contract how merges ended.
+pub const RELAY: Address = *b"chimera-merge-relay-";
 /// The account that collects fees.
 pub const FEES: Address = *b"chimera-merge-fees--";
 /// Most gas that the transactions of a block can ask for.
@@ -51,6 +55,10 @@ const RULES: SpecId = SpecId::PRAGUE;
 
 /// Runtime code of `contracts/Market.sol`, from `contracts/build.sh`.
 const CODE: &str = include_str!("../contracts/Market.hex");
+/// The same for `contracts/System.sol`.
+const SYSTEM_CODE: &str = include_str!("../contracts/System.hex");
+/// Gas for `settle` in that contract, besides what the caller of `request` gets.
+const SETTLE_GAS: u64 = 60_000;
 
 /// Input of a transaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -167,6 +175,18 @@ impl Account {
 }
 
 record!(
+    /// An account that agreed to a program, by the system contract.
+    Asked {
+        /// Gas that it wants for hearing of the result.
+        gas: u64 = (),
+        /// When the program expires, or 0 if the chain refused it.
+        expires: u64 = (),
+        /// The result, if the program is settled.
+        ran: Option<bool> = (),
+    }
+);
+
+record!(
     /// The accounts of a chain with an EVM.
     Evm {
         /// The chain. Its own asset is the ether.
@@ -182,6 +202,8 @@ record!(
         users: BTreeMap<Address, UserId> = (RangeCfg::from(..), ((), ())),
         /// What the transactions of recent programs did, by the program's id.
         receipts: BTreeMap<Digest, Receipt> = (RangeCfg::from(..), ((), ())),
+        /// Who agreed to which programs, until they hear of the result.
+        asked: BTreeMap<(Digest, Address), Asked> = (RangeCfg::from(..), (((), ()), ())),
         /// The transactions of this block.
         results: Vec<Done> = (RangeCfg::from(..), ()),
     }
@@ -209,9 +231,17 @@ fn whole(number: U256) -> u64 {
 impl Evm {
     /// A chain where nobody has anything.
     pub(crate) fn new(home: Asset, rules: Rules) -> Self {
-        let code = commonware_formatting::from_hex(CODE.trim()).expect("built from the contract");
-        let market = Account { nonce: 1, code: code.into(), ..Account::EMPTY };
-        let accounts = BTreeMap::from([(MARKET, market)]);
+        let contract = |code: &str| {
+            let code = commonware_formatting::from_hex(code.trim()).expect("built from a contract");
+            Account { nonce: 1, code: code.into(), ..Account::EMPTY }
+        };
+        let mut system = contract(SYSTEM_CODE);
+        if rules.gas_price > 0 {
+            // The second variable.
+            let place = U256::from(1).to_be_bytes();
+            system.storage.insert(place, U256::from(rules.gas_price).to_be_bytes());
+        }
+        let accounts = BTreeMap::from([(MARKET, contract(CODE)), (SYSTEM, system)]);
         Self {
             home,
             rules,
@@ -219,14 +249,22 @@ impl Evm {
             accounts,
             users: BTreeMap::new(),
             receipts: BTreeMap::new(),
+            asked: BTreeMap::new(),
             results: Vec::new(),
         }
     }
 
     /// Where the contract has the slot, or `None` for ether of an account.
     fn stored(&self, slot: &Slot) -> Option<[u8; 32]> {
-        let (kind, user) = match slot {
-            Slot::Native(_) | Slot::Fees => return None,
+        let (kind, user) = self.kind(slot)?;
+        (kind > 0).then(|| place(kind, user))
+    }
+
+    /// The numbers by which contracts know the slot, or `None` for the fees, which merges never lock.
+    fn kind(&self, slot: &Slot) -> Option<(u8, Address)> {
+        Some(match slot {
+            Slot::Fees => return None,
+            Slot::Native(user) => (0, address(user)),
             Slot::Bridged(user) => (1, address(user)),
             Slot::Reserve(asset) => (if *asset == self.home { 2 } else { 3 }, [0; 20]),
             Slot::Cash => (4, [0; 20]),
@@ -234,8 +272,85 @@ impl Evm {
             Slot::Debt(user) => (6, address(user)),
             Slot::Price => (7, [0; 20]),
             Slot::Abroad => (8, [0; 20]),
+        })
+    }
+
+    /// Lets contracts see that these slots are locked, or not any more.
+    pub(crate) fn show_locks(&mut self, locks: &BTreeSet<Slot>, locked: bool) {
+        let places: Vec<_> = locks.iter().filter_map(|slot| self.kind(slot)).collect();
+        let storage = &mut self.accounts.get_mut(&SYSTEM).expect("never removed").storage;
+        for (kind, user) in places {
+            if locked {
+                storage.insert(place(kind, user), U256::ONE.to_be_bytes());
+            } else {
+                storage.remove(&place(kind, user));
+            }
+        }
+    }
+
+    /// Whether the user agreed to this program by the system contract.
+    pub(crate) fn agreed(&self, program: &Digest, user: &UserId) -> bool {
+        let asked = self.asked.get(&(*program, address(user)));
+        self.fits([user].into_iter()) && asked.is_some_and(|asked| asked.expires > 0)
+    }
+
+    /// Writes what `request` of the system contract would.
+    #[cfg(test)]
+    pub(crate) fn pretend_asked(&mut self, program: &Digest, user: Address, gas: u64) {
+        let word = |bytes: &[u8]| U256::from_be_slice(bytes).to_be_bytes::<32>();
+        let outer = keccak256([word(program), word(&[2])].concat());
+        let place = keccak256([word(&user), outer.0].concat()).0;
+        let storage = &mut self.accounts.get_mut(&SYSTEM).unwrap().storage;
+        storage.insert(place, U256::from(gas + 1).to_be_bytes());
+    }
+
+    /// Notes how a program ended.
+    pub(crate) fn settled(&mut self, program: &Digest, ran: bool) {
+        let users = (*program, [0; 20])..=(*program, [u8::MAX; 20]);
+        self.asked.range_mut(users).for_each(|(_, asked)| asked.ran = Some(ran));
+    }
+
+    /// The programs that the transactions of this block asked for.
+    pub(crate) fn requests(&self) -> impl Iterator<Item = Request> {
+        let logs = self.results.iter().flat_map(|done| &done.logs);
+        logs.filter_map(asks).filter_map(|(.., program)| Request::parse_program(&program))
+    }
+
+    /// Notes who agreed to what in a transaction.
+    fn note(&mut self, logs: &[Log], time: u64) {
+        for (id, user, gas, program) in logs.iter().filter_map(asks) {
+            let request = Request::parse_program(&program).filter(|request| {
+                let mut asked = request.asked.iter().filter(|asked| address(asked) == user);
+                let pays =
+                    |user: &UserId| request.fee.as_ref().is_some_and(|fee| fee.payer == *user);
+                request.merges()
+                    && !request.early(time)
+                    && asked.any(|user| pays(user) || request.uses(self.home, user))
+            });
+            // Hears that it did not run if the chain cannot do anything with it, or if it is too late already.
+            let expires = request.map_or(0, |request| request.expires);
+            self.asked.insert((id, user), Asked { gas, expires, ran: None });
+        }
+    }
+
+    /// Tells those who agreed to programs how they ended, as far as the block has room. They paid for that
+    /// when they asked. No join can be open, or a program that expired could still run.
+    pub(crate) fn tell(&mut self, when: (u64, u64)) {
+        let over = |((id, user), asked): (&(Digest, Address), &Asked)| {
+            let expired = asked.expires < when.1;
+            Some((*id, *user, asked.gas, asked.ran.or(expired.then_some(false))?))
         };
-        Some(place(kind, user))
+        let over: Vec<_> = self.asked.iter().filter_map(over).collect();
+        for (program, user, gas, ran) in over {
+            let call = settle(&program, user, gas, ran);
+            if self.gas + call.gas > BLOCK_GAS / 2 {
+                break;
+            }
+            self.asked.remove(&(program, user));
+            let id = Sha256::hash(&[b"chimera-settled", program.as_ref(), &user]);
+            let ran = self.simulate(&call, when.0, when.1, 0).expect("a valid transaction");
+            self.apply(id, &call, 0, ran, when.1);
+        }
     }
 
     /// An account's ether.
@@ -286,8 +401,7 @@ impl Evm {
         let mut new = BTreeMap::new();
         users.into_iter().all(|user| {
             let address = address(user);
-            address != MARKET
-                && address != FEES
+            ![MARKET, SYSTEM, RELAY, FEES].contains(&address)
                 && *self.users.get(&address).unwrap_or_else(|| new.entry(address).or_insert(user))
                     == *user
         })
@@ -401,11 +515,17 @@ impl Evm {
         if !self.has_room(call) {
             return Err(Refusal::Full);
         }
-        let Ran { receipt, logs, changes, .. } =
-            self.simulate(call, height, time, price).ok_or(Refusal::Failed)?;
-        if self.breaks(&changes, locks) {
+        let ran = self.simulate(call, height, time, price).ok_or(Refusal::Failed)?;
+        if self.breaks(&ran.changes, locks) {
             return Err(Refusal::Locked);
         }
+        self.apply(id, call, price, ran, time);
+        Ok(())
+    }
+
+    fn apply(&mut self, id: Digest, call: &Call, price: u64, ran: Ran, time: u64) {
+        let Ran { receipt, logs, changes, .. } = ran;
+        self.note(&logs, time);
         let from = address(&call.from);
         self.results.push(Done { id, from, nonce: self.nonce(&from), price, receipt, logs });
         self.gas += call.gas;
@@ -436,7 +556,6 @@ impl Evm {
             }
             self.drop_empty(&address);
         }
-        Ok(())
     }
 
     /// Whether some block could run the transaction, if its sender can pay for it, whatever comes of it.
@@ -520,6 +639,43 @@ impl Evm {
             (None, _) => ether(FEES),
         })
     }
+}
+
+/// Reads the system contract's event for a new request: the program's id, who agreed, how much gas they want
+/// for hearing of the result, and the program.
+fn asks(log: &Log) -> Option<(Digest, Address, u64, Bytes)> {
+    let [kind, id, user] = log.topics.as_slice() else { return None };
+    let event = keccak256(b"Requested(bytes32,address,uint256,bytes)");
+    (log.address == SYSTEM && *kind == event.0).then_some(())?;
+    // The gas, where the program starts, how long it is, and the program.
+    let word = |i: usize| U256::from_be_slice(&log.data[32 * i..32 * (i + 1)]).to::<usize>();
+    let program = log.data.slice(96..96 + word(2));
+    Some((Digest::from(*id), user[12..].try_into().ok()?, word(0) as u64, program))
+}
+
+/// How the chain tells the system contract that a program ended.
+fn settle(program: &Digest, user: Address, gas: u64, ran: bool) -> Call {
+    let mut data = keccak256(b"settle(bytes32,address,bool)")[..4].to_vec();
+    data.extend_from_slice(program);
+    data.extend([0; 12]);
+    data.extend(user);
+    data.extend(U256::from(ran).to_be_bytes::<32>());
+    Call {
+        from: UserId::wallet(RELAY),
+        to: Some(SYSTEM),
+        value: 0,
+        gas: SETTLE_GAS + gas + gas / 16,
+        data: data.into(),
+        access: AccessList::new(),
+    }
+}
+
+/// The transaction by which the chain told someone about a program, from what it did.
+pub(crate) fn told(done: &Done) -> Option<Call> {
+    let log = done.logs.last().filter(|log| done.from == RELAY && log.address == SYSTEM)?;
+    let [_, program, user] = log.topics.as_slice() else { return None };
+    let ran = *log.data.get(31)? == 1;
+    Some(settle(&Digest::from(*program), user[12..].try_into().ok()?, 0, ran))
 }
 
 /// A total after one part of it changed. It only fits again once all parts have.
@@ -705,7 +861,8 @@ mod tests {
             state.set([(slot, 0)]);
         }
         let left = &evm(&state).accounts;
-        assert!(left.len() == 1 && left[&MARKET].storage.is_empty());
+        assert!(left.keys().eq([&MARKET, &SYSTEM]));
+        assert!(left.values().all(|account| account.storage.is_empty()));
     }
 
     /// The partner cannot tell the difference, so there must not be one.
@@ -958,8 +1115,14 @@ mod tests {
                 amount: 5,
             });
             let (nonce, expires) = (0, MAX_EXPIRY);
-            let request =
-                Request { ops: ops.into(), nonce, fee: None, expires, signatures: Vec::new() };
+            let request = Request {
+                ops: ops.into(),
+                nonce,
+                fee: None,
+                expires,
+                asked: vec![],
+                signatures: vec![],
+            };
             assert_eq!(state.ready(Asset::B, &request), evm.is_none());
         }
         let accounts = [BTreeMap::new(), [(real, 1), (twin, 1)].into()];

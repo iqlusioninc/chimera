@@ -173,6 +173,7 @@ join it proves, a digest to what it identifies, and a signature list to who vali
 - State sync and pruning. In the models every validator learns all blocks and keeps its whole log.
   The Rust code can skip old blocks or remove them, but then never votes on them again. It logs where
   it continues before it votes on later blocks or removes anything.
+- Users who agree on chain instead of signing, and the transit account. In the models every owner signs.
 - Signatures, digests, certificate checks, networking, and the storage library.
 - Clocks. The proofs only use that the time in a chain's blocks never goes back.
 - Choosing what goes into blocks and when to abort. A faulty leader can delay a merge that would have

@@ -5,7 +5,7 @@
 //! claims for the lane.
 use crate::{
     eth::{Past, Pool, Transaction},
-    evm::BLOCK_GAS,
+    evm::{BLOCK_GAS, Evm},
     merger::{MAX_PAYLOAD, Merger},
     state::{Refusal, State},
     sync::{Ask, Manifest, Snapshot, Sync},
@@ -899,6 +899,7 @@ impl Ledger {
         // not be older than the blocks that others see, or than the pool, which drops what ran.
         let mut past = self.past.lock().expect("no panics while held");
         *self.published.lock().expect("no panics while held") = state.clone();
+        let mut requests = Vec::new();
         if state.evm.is_some() {
             let mut new = Vec::new();
             let mut cursor = tip;
@@ -909,6 +910,9 @@ impl Ledger {
                 new.push((block, state));
                 cursor = block.parent;
             }
+            // If someone else has to sign, too, whoever asks them sends it.
+            let asked = new.iter().flat_map(|(_, state)| state.evm.iter().flat_map(Evm::requests));
+            requests.extend(asked.filter(|request| request.signers().is_empty()));
             new.into_iter().rev().for_each(|(block, state)| past.add(block, state));
         }
         drop(past);
@@ -934,6 +938,9 @@ impl Ledger {
             .retain(|(from, nonce, _), t| *nonce >= state.nonce(from) && state.affords(t));
         let now = self.merger.now();
         self.requests.retain(|_, request| pending(&state, self.asset, request, now));
+        for request in requests {
+            self.add_request(request);
+        }
         Ok(Some(state))
     }
 
@@ -1040,7 +1047,7 @@ impl Ledger {
         let Some(state) = self.states.get(&self.executed) else { return false };
         let signed = || match request.local() {
             Some(chain) => request.verify_local(chain, state.keys()),
-            None => request.verify_with(state.keys()),
+            None => state.accepts(self.asset, &request),
         };
         if self.requests.contains_key(&id)
             || !pending(state, self.asset, &request, self.merger.now())
@@ -1462,9 +1469,9 @@ mod tests {
         Host,
         tests::{certify, claim, request, schemes},
     };
-    use crate::tx::{Fee, MAX_EXPIRY, Merge, Op, User as _};
+    use crate::tx::{Fee, Join, MAX_EXPIRY, Merge, Op, Program, User as _};
     use chimera_lane::keys::PrivateKey;
-    use chimera_lane::{Application as _, Decided, block_digest};
+    use chimera_lane::{Application as _, Decided, Submission, block_digest};
     use commonware_cryptography::Signer as _;
 
     use std::collections::BTreeSet;
@@ -1979,6 +1986,53 @@ mod tests {
             assert_eq!((nonce, pool.get(one, 0).is_some()), (1, true));
         });
         assert!(pool.lock().unwrap().get(one, 0).is_none());
+    }
+
+    #[test]
+    fn a_chain_waits_for_the_one_where_others_agree() {
+        let mut ledger = ledger();
+        let (from, payee) = (UserId::wallet([1; 20]), crate::tx::TRANSIT);
+        // Whoever agrees has accounts on chain B only, and a user of chain A pays.
+        let sponsor = PrivateKey::from_seed(1);
+        let cross = Op::Cross { asset: Asset::B, to: Asset::A, from, payee, amount: 1 };
+        let fee = Some(Fee { payer: sponsor.id(), bid_a: 1, bid_b: 0 });
+        let expires = ledger.merger.now() + 1000;
+        let (ops, asked, signatures) = (vec![cross], vec![from], vec![]);
+        let program = Request { ops, nonce: 0, fee, expires, asked, signatures };
+        let program = program.sign_rest(&[&sponsor], |_| false).unwrap();
+        assert!(ledger.add_request(program.clone()), "it may be right");
+        assert!(next(&mut ledger).join.is_none(), "but the sponsor would pay for it");
+        let locked = program.slots(Asset::B).map(|slot| (slot, 1)).collect();
+        let programs = vec![Program { request: program.clone(), last: false }];
+        let join = Join { seq: 1, programs, locked, asks: 0, period: 0 };
+        let block = Block { join: Some(join), ..claim(Asset::B, &request(0)).block };
+        let finalization = certify(&block, &schemes(Asset::B)[..3]);
+        let claim = Claim { seq: 1, block, headers: vec![], finalization };
+        assert_eq!(ledger.merger.submit(claim.encode()), Submission::New);
+        assert_eq!(joined(&next(&mut ledger)), [program.id()], "chain B says so");
+    }
+
+    #[test]
+    fn programs_that_everyone_asked_for_start_by_themselves() {
+        let mut ledger = with_wallets();
+        let (key, one) = wallet(1);
+        let (from, payee) = (UserId::wallet(one), crate::tx::TRANSIT);
+        let cross = Op::Cross { asset: Asset::A, to: Asset::B, from, payee, amount: 1 };
+        let expires = ledger.merger.now() + 1000;
+        let (ops, asked, signatures) = (vec![cross], vec![from], vec![]);
+        let good = Request { ops, nonce: 0, fee: None, expires, asked, signatures };
+        // Somebody still has to sign this one.
+        let unsigned = Request { asked: vec![], nonce: 7, ..good.clone() };
+        for (nonce, program) in [&good, &unsigned].into_iter().enumerate() {
+            let data = crate::asked::ask(&program.program(), 0);
+            let (to, value) = (crate::evm::SYSTEM, crate::asked::ASK);
+            let terms = Terms { gas: 200_000, data, ..Terms::pay(nonce as u64, to, value) };
+            assert_eq!(add(&ledger, terms.sign(&key)), Ok(()));
+        }
+        extend(&mut ledger, 1);
+        assert_eq!(ledger.requests.keys().collect::<Vec<_>>(), [&good.id()]);
+        let block = next(&mut ledger);
+        assert_eq!(joined(&block), [good.id()]);
     }
 
     #[test]

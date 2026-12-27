@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes};
 use chimera_lane::Chain;
 use chimera_lane::keys::{Name, PrivateKey, PublicKey, Signature, Variant};
 use commonware_codec::{
-    Buf, Encode, EncodeSize, Error, FixedSize as _, RangeCfg, Read, ReadExt, Write,
+    Buf, DecodeExt as _, Encode, EncodeSize, Error, FixedSize as _, RangeCfg, Read, ReadExt, Write,
 };
 use commonware_consensus::simplex::{scheme::ml_dsa, types::Finalization};
 use commonware_cryptography::{Hasher as _, Sha256, Signer as _, Verifier as _, sha256::Digest};
@@ -161,6 +161,19 @@ impl Read for UserId {
     }
 }
 
+/// Belongs to nobody. A program can use its accounts without asking anyone, for what is on its way between
+/// two steps, but fails unless it leaves them as they were. So someone who has nothing on the other chain
+/// can still trade there.
+pub const TRANSIT: UserId = {
+    let mut id = [0; 32];
+    let (name, mut i) = (b"chimera-merge-travel", 0);
+    while i < name.len() {
+        id[12 + i] = name[i];
+        i += 1;
+    }
+    UserId(Digest(id))
+};
+
 /// Someone who can act as a user.
 pub trait User {
     /// Their name.
@@ -239,7 +252,7 @@ impl Keys {
 
     /// Remembers the keys in a program that this chain accepted.
     pub(crate) fn learn_owners(&mut self, request: &Request) {
-        for (user, witness) in request.owners().into_iter().zip(&request.signatures) {
+        for (user, witness) in request.signers().into_iter().zip(&request.signatures) {
             self.learn(user, witness);
         }
     }
@@ -556,8 +569,11 @@ record!(
         /// No chain runs or joins the program in a block with a later time, in milliseconds since 1970,
         /// or with one that is more than [`MAX_EXPIRY`] earlier.
         expires: u64 = (),
+        /// Those who agree on chain instead of signing, in the order of their ids. Only the chains where their
+        /// accounts are know if they did, see [`State::accepts`](crate::state::State::accepts).
+        asked: Vec<UserId> = (RangeCfg::from(..=2 * MAX_OPS + 1), ()),
         /// Keys and signatures of the payer and every user whose balance the program touches, in the
-        /// order of their ids.
+        /// order of their ids, except for those who were `asked`.
         signatures: Vec<Witness> = (RangeCfg::from(..=2 * MAX_OPS + 1), ()),
     }
 );
@@ -783,17 +799,43 @@ impl Request {
         keys: &[&PrivateKey],
         known: impl Fn(&UserId) -> bool,
     ) -> Self {
-        let mut request = Self { ops, nonce, fee, expires, signatures: Vec::new() };
-        let terms = request.terms();
-        for owner in request.owners() {
-            let key = keys.iter().find(|k| k.id() == owner).expect("a key per user");
-            request.signatures.push(Witness::sign(key, &terms, known(&owner)));
-        }
-        request
+        let (asked, signatures) = (Vec::new(), Vec::new());
+        let request = Self { ops, nonce, fee, expires, asked, signatures };
+        request.sign_rest(keys, known).expect("a key per user")
     }
 
+    /// Signs a program for everyone who does not agree on chain, or returns `None` if a key is missing.
+    /// Leaves out the keys of those who are `known`.
+    pub fn sign_rest(
+        mut self,
+        keys: &[&PrivateKey],
+        known: impl Fn(&UserId) -> bool,
+    ) -> Option<Self> {
+        let terms = self.terms();
+        let sign = |user: UserId| {
+            let key = keys.iter().find(|key| key.id() == user)?;
+            Some(Witness::sign(key, &terms, known(&user)))
+        };
+        self.signatures = self.signers().into_iter().map(sign).collect::<Option<_>>()?;
+        Some(self)
+    }
+
+    /// The program without signatures, as contracts and wallets pass it to the system contract.
+    pub fn program(&self) -> Vec<u8> {
+        let fee = self.fee.clone();
+        (self.ops.clone(), self.nonce, fee, self.expires, self.asked.clone()).encode().into()
+    }
+
+    /// Reads what [`Self::program`] wrote.
+    pub fn parse_program(program: &[u8]) -> Option<Self> {
+        let unsigned = [program, &[0]].concat();
+        Self::decode(Bytes::from(unsigned)).ok()
+    }
+
+    // Also says who agrees on chain. Otherwise others could change that, and make the payer pay for a program
+    // that one chain then refuses.
     fn terms(&self) -> Vec<u8> {
-        terms(b"merge", &(self.ops.clone(), self.nonce, self.fee.clone(), self.expires))
+        [b"merge", self.program().as_slice()].concat()
     }
 
     /// Whether it is too late to run it in a block with this time.
@@ -853,6 +895,10 @@ impl Request {
         let users = footprint.iter().filter_map(|(_, slot)| slot.owner());
         let mut owners: Vec<_> = users
             .chain(self.officials().map(|(_, user)| user))
+            .chain(self.ops.iter().filter_map(|op| match op {
+                Op::Evm { from, .. } => Some(from),
+                _ => None,
+            }))
             .chain(self.fee.iter().map(|fee| &fee.payer))
             .cloned()
             .collect();
@@ -861,11 +907,26 @@ impl Request {
         owners
     }
 
-    /// Whether the witnesses are those of the owners, and `valid` accepts each of them.
+    /// The owners who have to sign it, because they do not agree on chain.
+    pub fn signers(&self) -> Vec<UserId> {
+        let mut signers = self.owners();
+        signers.retain(|user| !self.asked.contains(user));
+        signers
+    }
+
+    /// Whether this user has accounts on the chain that the program touches.
+    pub(crate) fn uses(&self, chain: Asset, user: &UserId) -> bool {
+        self.slots(chain).any(|slot| slot.owner() == Some(user))
+    }
+
+    /// Whether the witnesses are those of the owners, and `valid` accepts each of them. Does not say if those
+    /// who were `asked` agree.
     fn signed(&self, valid: impl Fn(&Witness, &UserId, &[u8]) -> bool) -> bool {
-        let (owners, terms) = (self.owners(), self.terms());
-        owners.len() == self.signatures.len()
-            && owners.iter().zip(&self.signatures).all(|(o, s)| valid(s, o, &terms))
+        let (owners, signers, terms) = (self.owners(), self.signers(), self.terms());
+        self.asked.is_sorted_by(|a, b| a < b)
+            && self.asked.iter().all(|user| owners.contains(user))
+            && signers.len() == self.signatures.len()
+            && signers.iter().zip(&self.signatures).all(|(o, s)| valid(s, o, &terms))
     }
 
     fn signed_with(&self, keys: &Keys) -> bool {
@@ -910,7 +971,7 @@ impl Request {
         footprint.iter().all(|(other, _)| other == chain).then_some(*chain)
     }
 
-    /// Whether the program touches both chains and everyone who has to agree signed it, with all keys
+    /// Whether the program touches both chains and everyone who has to sign it did, with all keys
     /// included.
     pub fn verify(&self) -> bool {
         self.verify_with(&Keys::default())
@@ -924,7 +985,7 @@ impl Request {
     /// Whether the program only touches this chain, which has seen these keys, and everyone who has
     /// to agree signed it.
     pub fn verify_local(&self, chain: Asset, keys: &Keys) -> bool {
-        self.local() == Some(chain) && self.signed_with(keys)
+        self.local() == Some(chain) && self.asked.is_empty() && self.signed_with(keys)
     }
 
     /// All that can be checked without knowing which keys a chain has seen: signatures that come

@@ -194,15 +194,18 @@ async fn transfer(State(validator): State<Arc<Validator>>, body: String) -> Repl
     }
 }
 
-/// Whether one of this validator's chains accepts the signatures.
+/// Whether one of this validator's chains accepts that everyone agreed. If some do so on chain, all of them
+/// have to accept it, because the others cannot tell.
 fn signed(validator: &Validator, request: &Request) -> bool {
-    validator.bases.iter().flatten().any(|base| {
-        let state = base.finalized();
-        match request.local() {
+    let accepts = |chain: Chain| {
+        let state = validator.bases[chain.index()].as_ref()?.finalized();
+        Some(match request.local() {
             Some(chain) => request.verify_local(chain, state.keys()),
-            None => request.verify_with(state.keys()),
-        }
-    })
+            None => state.accepts(chain.into(), request),
+        })
+    };
+    let mut answers = Chain::ALL.into_iter().filter_map(accepts);
+    if request.asked.is_empty() { answers.any(|yes| yes) } else { answers.all(|yes| yes) }
 }
 
 async fn merge(State(validator): State<Arc<Validator>>, body: String) -> Reply {
@@ -211,10 +214,9 @@ async fn merge(State(validator): State<Arc<Validator>>, body: String) -> Reply {
             validator.request(&request);
             (StatusCode::ACCEPTED, "queued")
         }
-        Ok(_) => (
-            StatusCode::BAD_REQUEST,
-            "not signed by everyone who has to agree, or with unknown keys",
-        ),
+        Ok(_) => {
+            (StatusCode::BAD_REQUEST, "not everyone who has to agree did, or with unknown keys")
+        }
         Err(_) => (StatusCode::BAD_REQUEST, "malformed"),
     }
 }
@@ -244,7 +246,15 @@ async fn view(
     body: String,
 ) -> Result<Json<EvmResult>, StatusCode> {
     let op: Op = parse(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let call = Request { ops: vec![op], nonce: 0, fee: None, expires: 0, signatures: vec![] }.evm();
+    let call = Request {
+        ops: vec![op],
+        nonce: 0,
+        fee: None,
+        expires: 0,
+        asked: vec![],
+        signatures: vec![],
+    }
+    .evm();
     let state = evm(&validator, &chain)?;
     let run = || {
         let (receipt, output) = state.evm.as_ref()?.view(&call?, state.height, state.time)?;

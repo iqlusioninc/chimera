@@ -6,7 +6,10 @@ use crate::{
     market::Slot,
     merger::History,
     sync,
-    tx::{Asset, Block, Join, Keys, MAX_TRIES, Program, Request, Role, Transfer, UserId, View},
+    tx::{
+        Asset, Block, Join, Keys, MAX_TRIES, Program, Request, Role, TRANSIT, Transfer, UserId,
+        View,
+    },
 };
 use bytes::BufMut;
 use commonware_codec::{
@@ -298,6 +301,7 @@ impl State {
         let locked = [&t.from, &t.to].iter().any(|user| self.locks.contains(&Slot::Native(**user)));
         let slots = [t.from, t.to].map(Slot::Native);
         t.asset == asset
+            && t.to != TRANSIT
             && t.nonce == self.nonce(&t.from)
             && !locked
             && self.affords(t)
@@ -330,7 +334,7 @@ impl State {
     /// What a program pays the chain: its bid for every slot, and for keys that are new. `None` if that
     /// is more than any balance.
     pub fn price(&self, asset: Asset, request: &Request) -> Option<u64> {
-        request.cost(asset)?.checked_add(self.key_fees(&request.owners())?)
+        request.cost(asset)?.checked_add(self.key_fees(&request.signers())?)
     }
 
     /// Least bid that a new join should have for each slot. It rises while joins are full, and then falls
@@ -345,9 +349,30 @@ impl State {
         self.current_bid().min(self.demand.before).max(self.min_bid)
     }
 
-    /// Whether a chain that joins first should pick the program, going by its bid.
+    /// Whether a chain that joins first should pick the program, going by its bid. If others agree on chain, but
+    /// none of them here, the partner has to go first. Only it knows if they did, and here the program would
+    /// pay for nothing.
     pub(crate) fn asks_for(&self, asset: Asset, request: &Request) -> bool {
-        request.bid(asset) >= self.current_bid() || self.tries.contains_key(&request.id())
+        let tried = self.tries.contains_key(&request.id());
+        let pays = |user: &UserId| {
+            request.bid(asset) > 0 && request.fee.as_ref().is_some_and(|fee| fee.payer == *user)
+        };
+        let knows = request.asked.is_empty()
+            || request.asked.iter().any(|user| pays(user) || request.uses(asset, user));
+        tried || knows && request.bid(asset) >= self.current_bid()
+    }
+
+    /// Whether everyone who has to agree to a merge did, as far as this chain can tell. It checks all
+    /// signatures. Of those who agree on chain, it only knows the ones whose accounts are here, or who pay
+    /// here. The partner answers for the others: it can only do that for accounts of its own.
+    pub fn accepts(&self, asset: Asset, request: &Request) -> bool {
+        let id = request.id();
+        let free = self.price(asset, request) == Some(0);
+        let pays =
+            |user: &UserId| !free && request.fee.as_ref().is_some_and(|fee| fee.payer == *user);
+        let mut here = request.asked.iter().filter(|user| pays(user) || request.uses(asset, user));
+        request.verify_with(&self.keys)
+            && here.all(|user| self.evm.as_ref().is_some_and(|evm| evm.agreed(&id, user)))
     }
 
     /// What paying for the program would change, or `None` if it bids less than `least` or the payer
@@ -486,7 +511,7 @@ impl State {
         if self.done(&id)
             || !self.timely(request)
             || !self.known_apart(asset, request)
-            || !request.verify_with(&self.keys)
+            || !self.accepts(asset, request)
         {
             return None;
         }
@@ -509,6 +534,9 @@ impl State {
         self.joined += 1;
         self.demand.joined(programs.iter().map(|program| &program.request));
         self.locks = programs.iter().flat_map(|p| p.request.slots(asset)).collect();
+        if let Some(evm) = &mut self.evm {
+            evm.show_locks(&self.locks, true);
+        }
         let locked = self.locks.iter().map(|slot| (slot.clone(), self.get(slot))).collect();
         let (asks, period) = (self.current_bid(), self.demand.period);
         Join { seq: self.joined, programs, locked, asks, period }
@@ -539,12 +567,19 @@ impl State {
             for (id, outcome) in &resolution.outcomes {
                 self.tries.remove(id);
                 self.spent.insert(*id, outcome.expires);
+                if let Some(evm) = &mut self.evm {
+                    evm.settled(id, outcome.ran);
+                }
             }
             for (closed, closes) in self.closed.iter_mut().zip(resolution.closes) {
                 *closed += u64::from(closes);
             }
             if resolution.closes[asset as usize] {
-                let locks = std::mem::take(&mut self.locks).into_iter();
+                let locks = std::mem::take(&mut self.locks);
+                if let Some(evm) = &mut self.evm {
+                    evm.show_locks(&locks, false);
+                }
+                let locks = locks.into_iter();
                 let value = |slot: &Slot| resolution.writes.get(&(asset, slot.clone())).copied();
                 self.set(locks.filter_map(|slot| value(&slot).map(|value| (slot, value))));
             }
@@ -562,12 +597,17 @@ impl State {
         self.height += 1;
         self.demand.advance(self.min_bid, time);
         // This chain never runs or joins expired programs again. An open join may still settle its own.
-        if self.idle(asset) {
+        let idle = self.idle(asset);
+        if idle {
             self.tries.retain(|_, (_, expires)| *expires >= time);
         }
         self.spent.retain(|_, expires| *expires >= time.saturating_sub(KEEP_SPENT));
         if let Some(evm) = &mut self.evm {
             evm.begin(|program| self.spent.contains_key(program));
+            // Nothing is locked then, so none of these has to wait.
+            if idle {
+                evm.tell((self.height, time));
+            }
         }
         true
     }
