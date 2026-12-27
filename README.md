@@ -112,12 +112,13 @@ One lock serves many programs:
 - A program that only one chain joined does not run, because the other picked different ones, refused it
   or was down. It stays in line without paying again, up to three times. Then it fails. Both chains see it in the merged block, so both put it first next time,
   even if only one of them had received it.
-- A program can have an expiry time, which everyone who agrees to it signs. After that, no chain runs or
+- Every program has an expiry time, which everyone who agrees to it signs. After that, no chain runs or
   joins it, so a merged block only runs it if both chains joined it in time. The client sets 10 minutes,
   or what `--expires-in` says. A program that a chain joined before it expired has paid, even if
   the partner is too late.
-- A chain remembers finished programs so that none runs twice. It forgets those with an expiry time a
-  minute after they expired, because it refuses them by then anyway.
+- A chain remembers finished programs so that none runs twice. It forgets them a
+  minute after they expired, because it refuses them by then anyway. So that this takes a day at most, a
+  chain also refuses programs that expire more than 24 hours after its block.
 - If a join is due, waiting programs may use at least 3/4 of the block before payments and
   single-chain programs get their share. So no chain fills up with payments and leaves its partner
   waiting.
@@ -397,7 +398,7 @@ after 0.3 s instead of 1.8 s.
   last block, and so accept a program that has just expired. The next honest leader ends that.
 - A merge that both chains joined in time can finish after its programs expire. What they use stays locked
   until then, so it does not change meanwhile.
-- Programs cannot be withdrawn before they expire, and those without an expiry time may run much later.
+- Programs cannot be withdrawn before they expire.
 - The bid on chain A counts first on both chains, so a high bid on chain B alone does not help much.
 - Validators see a program before it runs and choose the order, so they can take a searcher's profit.
 - Loans carry no interest, and nobody covers a loss if collateral becomes worth less than the debt. One
@@ -408,8 +409,10 @@ after 0.3 s instead of 1.8 s.
 - Logs and memory grow while a partner is down. A faulty validator can also grow them by sending many
   valid messages.
 - Every validator keeps the whole state in memory and hashes all of it at each checkpoint, which takes
-  about 50 ms for a million accounts. States over 1 GiB cannot be synced. Accounts, keys, and the ids of
-  finished programs that never expire or expire much later stay in the state, so it can still grow.
+  about 50 ms for a million accounts. States over 1 GiB cannot be synced. Accounts and keys stay in
+  the state forever, so it still grows. The ids of finished programs stay for about a day at most.
+- Beyond its fault limit, a partner can put programs that expire much later into its joins. The other chain
+  then remembers those until they expire, too.
 - A state download that takes longer than about two checkpoint intervals starts over, because peers
   only keep the last two states.
 - A state sync does not bring back what a validator signed. One that lost its data must not return

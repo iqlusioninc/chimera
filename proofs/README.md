@@ -107,7 +107,8 @@ Take a chain within its fault limit. Its partner can be faulty as a whole.
 | `keys_are_paid` | In every state that a chain can reach, it has collected the price of every key it keeps. |
 | `never_again` | Once a chain has applied the merged block that settles a request, it never joins it again, although it forgets it some time after it expired. |
 | `expired_never_joins` | Once a block of a chain is later than a program allows, neither that block nor a later one joins it. |
-| `only_recent_kept` | A chain only remembers finished requests that never expire, or expired at most a minute before its last block. |
+| `joins_expire_soon` | Every program that a chain joins expires at most 24 hours after the block. |
+| `only_recent_kept` | A chain only remembers finished requests that expired at most a minute before its last block, or did not yet. |
 | `can_abort_alone` | A chain's own open join is all it needs for a valid abort. |
 | `lagging_agrees` | Learning more merged blocks never changes accounts already computed. |
 | `lanes_agree` | `cross_agreement` provides the agreement that `merge_is_atomic` assumes. |

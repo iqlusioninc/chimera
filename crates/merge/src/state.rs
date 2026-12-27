@@ -35,10 +35,10 @@ pub struct State {
     pub(crate) closed: [u64; 2],
     /// How often this chain joined programs that are not settled yet, and when they expire. They have
     /// paid.
-    pub(crate) tries: BTreeMap<Digest, (u8, Option<u64>)>,
+    pub(crate) tries: BTreeMap<Digest, (u8, u64)>,
     /// Requests that ran or failed, and when they expire. Those that expired are forgotten after
     /// [`KEEP_SPENT`].
-    pub(crate) spent: BTreeMap<Digest, Option<u64>>,
+    pub(crate) spent: BTreeMap<Digest, u64>,
     nonces: BTreeMap<UserId, u64>,
     /// Public keys of everyone who signed something that this chain accepted.
     keys: Keys,
@@ -65,6 +65,8 @@ pub enum Refusal {
     Locked,
     /// It is too late for it.
     Expired,
+    /// It expires more than [`MAX_EXPIRY`](crate::tx::MAX_EXPIRY) after now.
+    Early,
     /// A step fails, or it is not for this chain.
     Failed,
 }
@@ -284,6 +286,9 @@ impl State {
         if request.expired(self.time) {
             return Err(Refusal::Expired);
         }
+        if request.early(self.time) {
+            return Err(Refusal::Early);
+        }
         if footprint.iter().any(|(chain, _)| *chain != asset)
             || request.officials().any(|(role, user)| {
                 let holder = match role {
@@ -323,18 +328,23 @@ impl State {
         self.joined == self.closed[asset as usize]
     }
 
+    /// Whether a block with the time of the last one may run or join the program.
+    fn timely(&self, request: &Request) -> bool {
+        !request.expired(self.time) && !request.early(self.time)
+    }
+
     /// Whether the next join may contain this program, as far as this chain is concerned.
     pub fn ready(&self, asset: Asset, request: &Request) -> bool {
         let id = request.id();
         !self.done(&id)
-            && !request.expired(self.time)
+            && self.timely(request)
             && (self.tries.contains_key(&id) || self.pay(asset, request).is_some())
     }
 
     /// Charges a program for the next join. If the other chain left it out before, it has paid.
     pub(crate) fn admit(&mut self, asset: Asset, request: &Request) -> Option<Program> {
         let id = request.id();
-        if self.done(&id) || request.expired(self.time) || !request.verify_with(&self.keys) {
+        if self.done(&id) || !self.timely(request) || !request.verify_with(&self.keys) {
             return None;
         }
         let tries = match self.tries.get(&id) {
@@ -406,11 +416,10 @@ impl State {
         self.time = time;
         self.height += 1;
         // This chain never runs or joins expired programs again. An open join may still settle its own.
-        let since = |expires: Option<u64>, limit| expires.is_none_or(|expires| expires >= limit);
         if self.idle(asset) {
-            self.tries.retain(|_, (_, expires)| since(*expires, time));
+            self.tries.retain(|_, (_, expires)| *expires >= time);
         }
-        self.spent.retain(|_, expires| since(*expires, time.saturating_sub(KEEP_SPENT)));
+        self.spent.retain(|_, expires| *expires >= time.saturating_sub(KEEP_SPENT));
         true
     }
 

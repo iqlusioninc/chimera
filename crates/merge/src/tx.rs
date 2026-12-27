@@ -28,6 +28,10 @@ const MAX_SLOTS: usize = 4096;
 /// pays only once.
 pub const MAX_TRIES: u8 = 3;
 
+/// How far ahead of a block's time a program in it may expire at most, in milliseconds. A chain has to
+/// remember finished programs until they expire.
+pub const MAX_EXPIRY: u64 = 24 * 60 * 60 * 1000;
+
 /// A chain's native asset, or the chain itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Asset {
@@ -513,8 +517,9 @@ record!(
         nonce: u64 = (),
         /// Who pays for it, and how much. Higher bids go first.
         fee: Option<Fee> = (),
-        /// No chain runs or joins the program in a block with a later time, in milliseconds since 1970.
-        expires: Option<u64> = (),
+        /// No chain runs or joins the program in a block with a later time, in milliseconds since 1970,
+        /// or with one that is more than [`MAX_EXPIRY`] earlier.
+        expires: u64 = (),
         /// Keys and signatures of the payer and every user whose balance the program touches, in the
         /// order of their ids.
         signatures: Vec<Witness> = (RangeCfg::from(..=2 * MAX_OPS + 1), ()),
@@ -696,13 +701,14 @@ impl Transfer {
 }
 
 impl Request {
-    /// Signs a request with the keys of everyone who has to agree.
+    /// Signs a request with the keys of everyone who has to agree. It `expires` at this time, see
+    /// [`Self::expires`].
     ///
     /// # Panics
     ///
     /// If a key is missing.
-    pub fn sign(ops: Vec<Op>, nonce: u64, keys: &[&PrivateKey]) -> Self {
-        Self::sign_paid(ops, nonce, None, keys)
+    pub fn sign(ops: Vec<Op>, nonce: u64, expires: u64, keys: &[&PrivateKey]) -> Self {
+        Self::sign_paid(ops, nonce, None, expires, keys)
     }
 
     /// Like [`Self::sign`], with a fee. The payer has to agree, too.
@@ -710,8 +716,14 @@ impl Request {
     /// # Panics
     ///
     /// If a key is missing.
-    pub fn sign_paid(ops: Vec<Op>, nonce: u64, fee: Option<Fee>, keys: &[&PrivateKey]) -> Self {
-        Self::sign_known(ops, nonce, fee, keys, |_| false)
+    pub fn sign_paid(
+        ops: Vec<Op>,
+        nonce: u64,
+        fee: Option<Fee>,
+        expires: u64,
+        keys: &[&PrivateKey],
+    ) -> Self {
+        Self::sign_known(ops, nonce, fee, expires, keys, |_| false)
     }
 
     /// Like [`Self::sign_paid`], but leaves out the keys of those who are `known`. Every chain that
@@ -725,22 +737,7 @@ impl Request {
         ops: Vec<Op>,
         nonce: u64,
         fee: Option<Fee>,
-        keys: &[&PrivateKey],
-        known: impl Fn(&UserId) -> bool,
-    ) -> Self {
-        Self::sign_until(ops, nonce, fee, None, keys, known)
-    }
-
-    /// Like [`Self::sign_known`], for a program that expires.
-    ///
-    /// # Panics
-    ///
-    /// If a key is missing.
-    pub fn sign_until(
-        ops: Vec<Op>,
-        nonce: u64,
-        fee: Option<Fee>,
-        expires: Option<u64>,
+        expires: u64,
         keys: &[&PrivateKey],
         known: impl Fn(&UserId) -> bool,
     ) -> Self {
@@ -759,7 +756,12 @@ impl Request {
 
     /// Whether it is too late to run it in a block with this time.
     pub fn expired(&self, time: u64) -> bool {
-        self.expires.is_some_and(|expires| expires < time)
+        self.expires < time
+    }
+
+    /// Whether it is too early to run it in a block with this time, because it expires too long after.
+    pub fn early(&self, time: u64) -> bool {
+        self.expires > time.saturating_add(MAX_EXPIRY)
     }
 
     /// Digest that identifies the request, whatever its signatures.

@@ -233,7 +233,7 @@ theorem admitAll_spec {c : Chain} (rs : List (Request n)) {s s' : State n} {ps :
     · intro x hx
       simp only [List.mem_cons] at hx
       rcases hx with rfl | hx
-      · exact ⟨hc.1.2, hc.1.1⟩
+      · exact ⟨hc.1.1.2, hc.1.1.1⟩
       · have := a8 x hx; simp only at this; rw [b5] at this; exact this
     · intro hn
       simp only [List.map_cons, List.nodup_cons] at hn
@@ -275,7 +275,7 @@ theorem pay_time {c : Chain} {s s' : State n} {r : Request n} (h : s.pay c r = s
 /-- A chain only joins programs in time. -/
 theorem admitAll_time {c : Chain} (rs : List (Request n)) {s s' : State n} {ps : List (Program n)}
     (h : s.admitAll c rs = some (s', ps)) :
-    s'.time = s.time ∧ ∀ r ∈ rs, r.id.expired s.time = false := by
+    s'.time = s.time ∧ ∀ r ∈ rs, r.id.expired s.time = false ∧ r.id.early s.time = false := by
   induction rs generalizing s ps with
   | nil =>
     simp only [State.admitAll, Option.some.injEq, Prod.mk.injEq] at h
@@ -309,7 +309,7 @@ theorem admitAll_time {c : Chain} (rs : List (Request n)) {s s' : State n} {ps :
     refine ⟨a.trans e, fun x hx => ?_⟩
     simp only [List.mem_cons] at hx
     rcases hx with rfl | hx
-    · exact hc.2
+    · exact ⟨hc.1.2, hc.2⟩
     · have := b x hx; simp only [e] at this; exact this
 
 theorem transfers_time {c : Chain} (l : List (Transfer n)) {s s' : State n}
@@ -331,7 +331,8 @@ theorem transfers_time {c : Chain} (l : List (Transfer n)) {s s' : State n}
 
 theorem joinStep_time {c : Chain} {s s' : State n} {o : Option (Join n)}
     (h : joinStep c s o = some s') :
-    s'.time = s.time ∧ ∀ j, o = some j → ∀ id ∈ ids j.programs, id.expired s.time = false := by
+    s'.time = s.time ∧ ∀ j, o = some j → ∀ id ∈ ids j.programs,
+      id.expired s.time = false ∧ id.early s.time = false := by
   cases o with
   | none => simp only [joinStep, Option.some.injEq] at h; subst h; exact ⟨rfl, by simp⟩
   | some j =>

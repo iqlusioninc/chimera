@@ -6,13 +6,13 @@ namespace Merge.Examples
 open HPaxos (Chain)
 
 /-- Account 0 pays 100 on chain A for 90 on chain B, and 2 per account in fees on each chain. -/
-def swap : Request 3 := ⟨[.move .A 0 1 100, .move .B 1 0 90], 7, some 2, 2, 2, none, [0, 1, 2]⟩
+def swap : Request 3 := ⟨[.move .A 0 1 100, .move .B 1 0 90], 7, some 2, 2, 2, 5, [0, 1, 2]⟩
 
 /-- Account 0 pays 950 more, which it does not have any more by then. -/
-def greedy : Request 3 := ⟨[.move .A 0 1 950, .move .B 1 0 1], 8, some 2, 1, 1, none, [0, 1, 2]⟩
+def greedy : Request 3 := ⟨[.move .A 0 1 950, .move .B 1 0 1], 8, some 2, 1, 1, 5, [0, 1, 2]⟩
 
 /-- Only chain A joins this one. -/
-def alone : Request 3 := ⟨[.move .A 1 0 1, .move .B 1 0 1], 9, some 2, 1, 1, none, [0, 1, 2]⟩
+def alone : Request 3 := ⟨[.move .A 1 0 1, .move .B 1 0 1], 9, some 2, 1, 1, 5, [0, 1, 2]⟩
 
 def balance : Chain → Fin 3 → Nat
   | .A => fun i => [1000, 0, 10][i]

@@ -21,7 +21,7 @@ pub struct Outcome {
     /// Whether it took effect.
     pub ran: bool,
     /// When it expires. A chain may not have joined it, but has to know how long to remember it.
-    pub expires: Option<u64>,
+    pub expires: u64,
 }
 
 /// The effect of a merged block.
@@ -410,7 +410,7 @@ pub(crate) mod tests {
     use crate::{
         market::Slot,
         state::State,
-        tx::{Block, Fee, Op, User as _},
+        tx::{Block, Fee, MAX_EXPIRY, Op, User as _},
     };
     use chimera_lane::keys::PrivateKey;
     use chimera_lane::keys::name;
@@ -448,7 +448,12 @@ pub(crate) mod tests {
             to: to.id(),
             amount: 7,
         };
-        Request::sign(vec![step(Asset::A, &x, &y), step(Asset::B, &y, &x)], nonce, &[&x, &y])
+        Request::sign(
+            vec![step(Asset::A, &x, &y), step(Asset::B, &y, &x)],
+            nonce,
+            MAX_EXPIRY,
+            &[&x, &y],
+        )
     }
 
     fn block(chain: Asset, request: &Request) -> Block {
@@ -513,7 +518,7 @@ pub(crate) mod tests {
             let mut claim = claim(chain, &request(nonce));
             let program = &mut claim.block.join.as_mut().unwrap().programs[0];
             program.last = true;
-            program.request.expires = Some(expires);
+            program.request.expires = expires;
             claim
         };
         let expiries = |merge: Merge| -> Vec<_> {
@@ -523,10 +528,10 @@ pub(crate) mod tests {
         };
         let both = |a, b| Merge::Execute { a, b };
         let ran = both(last(Asset::A, 0, 5), last(Asset::B, 0, 5));
-        assert_eq!(expiries(ran), [Some(5)]);
+        assert_eq!(expiries(ran), [5]);
         let left_out = both(last(Asset::A, 0, 5), last(Asset::B, 1, 6));
-        assert_eq!(expiries(left_out), [Some(5), Some(6)], "also what only the partner joined");
-        assert_eq!(expiries(Merge::Abort(last(Asset::A, 0, 5))), [Some(5)]);
+        assert_eq!(expiries(left_out), [5, 6], "also what only the partner joined");
+        assert_eq!(expiries(Merge::Abort(last(Asset::A, 0, 5))), [5]);
     }
 
     /// Users 50 and 51 have 10 of each asset, and pay each other on both chains.
@@ -545,7 +550,7 @@ pub(crate) mod tests {
             };
             let ops = vec![step(Asset::A, &x, &y, amount), step(Asset::B, &y, &x, 1)];
             let fee = Some(Fee { payer: key(52).id(), bid_a, bid_b });
-            Request::sign_paid(ops, 0, fee, &[&x, &y, &key(52)])
+            Request::sign_paid(ops, 0, fee, MAX_EXPIRY, &[&x, &y, &key(52)])
         };
         let start = || {
             let mut state = State::default();

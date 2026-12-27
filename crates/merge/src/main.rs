@@ -4,7 +4,7 @@ use chimera_lane::keys::PrivateKey;
 use chimera_merge::{
     merger::History,
     sim::World,
-    tx::{Asset, Op, Request, Transfer, User as _},
+    tx::{Asset, MAX_EXPIRY, Op, Request, Transfer, User as _},
 };
 use commonware_cryptography::Signer as _;
 use commonware_runtime::{Clock as _, Runner as _, deterministic};
@@ -57,7 +57,7 @@ fn main() {
                 step(Asset::B, maker, carol, 110),
                 step(Asset::B, carol, pool, 105),
             ];
-            Request::sign(ops, nonce, &[pool, maker, carol])
+            Request::sign(ops, nonce, MAX_EXPIRY, &[pool, maker, carol])
         };
         println!("[{:5.1}s] merged block requested", clock());
         world.request(&arbitrage(0));
