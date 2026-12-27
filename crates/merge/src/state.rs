@@ -12,6 +12,10 @@ use commonware_codec::{
 use commonware_cryptography::sha256::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// How long a chain remembers that a program ran after it expired, in milliseconds. It could forget it at
+/// once, but its owner may still want to know.
+pub const KEEP_SPENT: u64 = 60_000;
+
 /// Accounts after some block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
@@ -32,8 +36,9 @@ pub struct State {
     /// How often this chain joined programs that are not settled yet, and when they expire. They have
     /// paid.
     pub(crate) tries: BTreeMap<Digest, (u8, Option<u64>)>,
-    /// Requests that ran or failed.
-    pub(crate) spent: BTreeSet<Digest>,
+    /// Requests that ran or failed, and when they expire. Those that expired are forgotten after
+    /// [`KEEP_SPENT`].
+    pub(crate) spent: BTreeMap<Digest, Option<u64>>,
     nonces: BTreeMap<UserId, u64>,
     /// Public keys of everyone who signed something that this chain accepted.
     keys: Keys,
@@ -75,7 +80,7 @@ impl Default for State {
             joined: 0,
             closed: [0; 2],
             tries: BTreeMap::new(),
-            spent: BTreeSet::new(),
+            spent: BTreeMap::new(),
             nonces: BTreeMap::new(),
             keys: Keys::default(),
             lane_tip: Digest::from([0; Digest::SIZE]),
@@ -145,7 +150,7 @@ impl Read for State {
             joined: u64::read(buf)?,
             closed: <(u64, u64)>::read_cfg(buf, &((), ()))?.into(),
             tries: BTreeMap::read_cfg(buf, &(any, ((), ((), ()))))?,
-            spent: BTreeSet::read_cfg(buf, &(any, ()))?,
+            spent: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
             nonces: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
             keys: Keys::read(buf)?,
             lane_tip: Digest::read(buf)?,
@@ -189,9 +194,10 @@ impl State {
         held.map(|(_, amount)| u128::from(*amount)).sum()
     }
 
-    /// Whether this request ran or failed. It then never runs again.
+    /// Whether this request ran or failed. It then never runs again. Also `false` if it expired more
+    /// than [`KEEP_SPENT`] ago.
     pub fn done(&self, request: &Digest) -> bool {
-        self.spent.contains(request)
+        self.spent.contains_key(request)
     }
 
     /// The users' keys that this chain has seen.
@@ -307,7 +313,7 @@ impl State {
             return false;
         }
         self.keys.learn_owners(request);
-        self.spent.insert(request.id());
+        self.spent.insert(request.id(), request.expires);
         self.balances.extend(view.into_iter().map(|((_, slot), value)| (slot, value)));
         true
     }
@@ -373,9 +379,9 @@ impl State {
         let Some(tip) = history.tip(to) else { return false };
         self.lane_tip = tip;
         for (_, resolution) in history.resolutions.range(self.lane_height + 1..to + 1) {
-            for id in resolution.outcomes.keys() {
+            for (id, outcome) in &resolution.outcomes {
                 self.tries.remove(id);
-                self.spent.insert(*id);
+                self.spent.insert(*id, outcome.expires);
             }
             for (closed, closes) in self.closed.iter_mut().zip(resolution.closes) {
                 *closed += u64::from(closes);
@@ -399,10 +405,12 @@ impl State {
         }
         self.time = time;
         self.height += 1;
-        // Nobody can join expired programs any more. An open join may still settle its own.
+        // This chain never runs or joins expired programs again. An open join may still settle its own.
+        let since = |expires: Option<u64>, limit| expires.is_none_or(|expires| expires >= limit);
         if self.idle(asset) {
-            self.tries.retain(|_, (_, expires)| expires.is_none_or(|expires| expires >= time));
+            self.tries.retain(|_, (_, expires)| since(*expires, time));
         }
+        self.spent.retain(|_, expires| since(*expires, time.saturating_sub(KEEP_SPENT)));
         true
     }
 

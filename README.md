@@ -116,6 +116,8 @@ One lock serves many programs:
   joins it, so a merged block only runs it if both chains joined it in time. The client sets 10 minutes,
   or what `--expires-in` says. A program that a chain joined before it expired has paid, even if
   the partner is too late.
+- A chain remembers finished programs so that none runs twice. It forgets those with an expiry time a
+  minute after they expired, because it refuses them by then anyway.
 - If a join is due, waiting programs may use at least 3/4 of the block before payments and
   single-chain programs get their share. So no chain fills up with payments and leaves its partner
   waiting.
@@ -391,8 +393,8 @@ after 0.3 s instead of 1.8 s.
   takes three separate outages, or faulty leaders. For one payment, a program that one chain always
   refuses can lock its accounts on the other three times until the timeout.
 - Blocks carry the time of their leader's clock. Validators do not vote for a block that is over 2 seconds
-  ahead of their own clock, so clocks have to be about right. A faulty leader can repeat the time of the last block,
-  and so accept a program that has just expired. The next honest leader ends that.
+  ahead of their own clock, so clocks have to be about right. A faulty leader can repeat the time of the
+  last block, and so accept a program that has just expired. The next honest leader ends that.
 - A merge that both chains joined in time can finish after its programs expire. What they use stays locked
   until then, so it does not change meanwhile.
 - Programs cannot be withdrawn before they expire, and those without an expiry time may run much later.
@@ -406,14 +408,15 @@ after 0.3 s instead of 1.8 s.
 - Logs and memory grow while a partner is down. A faulty validator can also grow them by sending many
   valid messages.
 - Every validator keeps the whole state in memory and hashes all of it at each checkpoint, which takes
-  about 50 ms for a million accounts. States over 1 GiB cannot be synced. The state includes the ids
-  of all merges and single-chain programs so far, so it only grows.
+  about 50 ms for a million accounts. States over 1 GiB cannot be synced. Accounts, keys, and the ids of
+  finished programs that never expire or expire much later stay in the state, so it can still grow.
 - A state download that takes longer than about two checkpoint intervals starts over, because peers
   only keep the last two states.
 - A state sync does not bring back what a validator signed. One that lost its data must not return
   with the same key.
 - Validators forget the results of old merges. After a restart or a state sync, they only know those
-  that came after the state they continue from. They still know which requests are settled.
+  that came after the state they continue from. They still know which requests are settled, until a
+  minute after those expire.
 - Only the lane limits floods. The base chains answer every request for blocks or states.
 - Never run a validator from an old backup of its data, or on two machines at once. It could
   contradict its earlier votes, and others would then treat it as faulty.

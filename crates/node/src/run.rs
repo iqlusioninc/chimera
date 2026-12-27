@@ -141,7 +141,7 @@ fn status(validator: &Validator) -> Status {
             accounts: users.into_iter().map(|k| (hex(&k.encode()), account(k))).collect(),
             market,
             merges: applied
-                .flat_map(|(_, r)| r.outcomes.iter().map(|(id, ran)| (hex(id), *ran)))
+                .flat_map(|(_, r)| r.outcomes.iter().map(|(id, outcome)| (hex(id), outcome.ran)))
                 .collect(),
         };
         chains.insert(["A", "B"][chain.index()].to_string(), status);
@@ -193,7 +193,7 @@ async fn merge(State(validator): State<Arc<Validator>>, body: String) -> Reply {
 }
 
 /// Whether a request ran or failed, in a finalized block of any of this validator's
-/// chains.
+/// chains. They forget it some time after it expired.
 async fn done(
     State(validator): State<Arc<Validator>>,
     UrlPath(request): UrlPath<String>,

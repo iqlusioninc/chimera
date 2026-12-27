@@ -35,6 +35,69 @@ theorem execute_inv {c : Chain} {h : History n} {s s' : State n} {b : Block n}
   obtain ⟨t, ht, hj⟩ := he
   exact ⟨m, t, hm, ht, hj, Nat.not_lt.mp hl⟩
 
+theorem advance_time (c : Chain) (h : History n) (s : State n) (k d : Nat) :
+    (s.advance c h k d).time = s.time := by
+  induction d with
+  | zero => rfl
+  | succ d ih =>
+    simp only [State.advance]
+    split
+    · exact ih
+    · exact ih
+
+theorem execute_time {c : Chain} {h : History n} {s s' : State n} {b : Block n}
+    (he : s.execute c h b = some s') : s.time ≤ b.time ∧ s'.time = b.time ∧
+      ∀ j, b.join = some j → ∀ id ∈ ids j.programs, id.expired b.time = false := by
+  obtain ⟨m, t, hm, ht, hj, hl⟩ := execute_inv he
+  obtain ⟨_, _, rfl⟩ := settle_spec hm
+  have a : t.time = b.time := transfers_time _ ht
+  obtain ⟨d, e⟩ := joinStep_time hj
+  simp only [advance_time] at hl
+  exact ⟨hl, d.trans a, a ▸ e⟩
+
+theorem expired_later {id : Id n} {t t' : Nat} (h : id.expired t = true) (ht : t ≤ t') :
+    id.expired t' = true := by
+  simp only [Id.expired, Option.any_eq_true, decide_eq_true_eq] at h ⊢
+  obtain ⟨e, h1, h2⟩ := h
+  exact ⟨e, h1, by omega⟩
+
+theorem run_cons {c : Chain} {h : History n} {s s' : State n} {b : Block n} {l : List (Block n)} :
+    run c h s (b :: l) = some s' ↔ ∃ u, s.execute c h b = some u ∧ run c h u l = some s' := by
+  simp [run, Option.bind_eq_some_iff]
+
+/-- A chain never joins a program that expired before its last block. -/
+theorem expired_not_joined {c : Chain} {h : History n} {l : List (Block n)} {s s' : State n}
+    (hr : run c h s l = some s') {id : Id n} (hi : id.expired s.time = true) :
+    ∀ x ∈ l, ∀ j, x.join = some j → id ∉ ids j.programs := by
+  induction l generalizing s with
+  | nil => simp
+  | cons b l ih =>
+    obtain ⟨u, hu, hr⟩ := run_cons.mp hr
+    obtain ⟨a, e, f⟩ := execute_time hu
+    have hb := expired_later hi a
+    intro x hx j hj hm
+    simp only [List.mem_cons] at hx
+    rcases hx with rfl | hx
+    · have := f j hj id hm
+      rw [hb] at this; cases this
+    · exact ih hr (e ▸ hb) x hx j hj hm
+
+/-- **Expired programs do not run.** Once a block of a chain is later than a program allows, neither
+that block nor a later one joins it. So a merged block only runs it if both chains joined it in
+time. -/
+theorem expired_never_joins {c : Chain} {h : History n} {s last : State n} {b : Block n}
+    {rest : List (Block n)} (hr : run c h s (b :: rest) = some last) {id : Id n}
+    (hi : id.expired b.time = true) :
+    ∀ x ∈ b :: rest, ∀ j, x.join = some j → id ∉ ids j.programs := by
+  obtain ⟨u, hu, hr⟩ := run_cons.mp hr
+  obtain ⟨_, e, f⟩ := execute_time hu
+  intro x hx j hj hm
+  simp only [List.mem_cons] at hx
+  rcases hx with rfl | hx
+  · have := f j hj id hm
+    rw [hi] at this; cases this
+  · exact expired_not_joined hr (e ▸ hi) x hx j hj hm
+
 /-- A chain counts the joins that the merged blocks it applied have closed. -/
 def Counts (h : History n) (s : State n) : Prop :=
   ∀ c, s.closed c = closedBy c (h.effects.take s.laneHeight)
@@ -43,9 +106,10 @@ def Counts (h : History n) (s : State n) : Prop :=
 theorem execute_spec' {c : Chain} {h : History n} {s s' : State n} {b : Block n}
     (hc : Counts h s) (he : s.execute c h b = some s') :
     s.laneHeight ≤ b.laneHeight ∧ s'.laneHeight = b.laneHeight ∧ Counts h s' ∧
-      (∀ id ∈ s.spent, id ∈ s'.spent) ∧
+      (∀ id ∈ s.spent, id ∈ s'.spent ∨ id.expired s'.time = true) ∧
       ∀ j, b.join = some j → j.seq = closedBy c (h.effects.take b.laneHeight) + 1 ∧
         ∀ id ∈ ids j.programs, id ∉ s.spent := by
+  obtain ⟨_, e2, e3⟩ := execute_time he
   obtain ⟨m, t, hm, ht, hj, _⟩ := execute_inv he
   obtain ⟨l1, _, rfl⟩ := settle_spec hm
   obtain ⟨t1, t2, t3, t4, t5, t6, _, _⟩ := transfers_spec _ ht
@@ -54,15 +118,20 @@ theorem execute_spec' {c : Chain} {h : History n} {s s' : State n} {b : Block n}
   obtain ⟨_, _, _, sp⟩ := advance_keeps c h s s.laneHeight (b.laneHeight - s.laneHeight)
   have cl : ∀ c', t.closed c' = closedBy c' (h.effects.take b.laneHeight) := fun c' => by
     rw [t3, advance_closed (hc c')]; congr 2; omega
+  have kept : ∀ id ∈ s.spent, id ∈ t.spent ∨ id.expired b.time = true := fun id hi => by
+    rw [t5]
+    cases hx : id.expired (b.time - keepSpent) with
+    | true => exact .inr (expired_later hx (Nat.sub_le _ _))
+    | false => exact .inl (List.mem_filter.mpr ⟨sp id hi, by simp [hx]⟩)
   refine ⟨l1, j1.trans t1, fun c' => by rw [j2, j1, t1]; exact cl c', fun id hi => ?_, ?_⟩
-  · rw [j3, t5]; exact sp id hi
+  · rw [j3, e2]; exact kept id hi
   · intro j hjb
     obtain ⟨a, _, _, d⟩ := j8 j hjb
-    exact ⟨a.trans (by rw [cl]), fun id hi hs => d id hi (by rw [t5]; exact sp id hs)⟩
-
-theorem run_cons {c : Chain} {h : History n} {s s' : State n} {b : Block n} {l : List (Block n)} :
-    run c h s (b :: l) = some s' ↔ ∃ u, s.execute c h b = some u ∧ run c h u l = some s' := by
-  simp [run, Option.bind_eq_some_iff]
+    refine ⟨a.trans (by rw [cl]), fun id hi hs => ?_⟩
+    rcases kept id hs with k | k
+    · exact d id hi k
+    · have := e3 j hjb id hi
+      rw [k] at this; cases this
 
 theorem run_append {c : Chain} {h : History n} {s s' : State n} {l l' : List (Block n)} :
     run c h s (l ++ l') = some s' ↔ ∃ u, run c h s l = some u ∧ run c h u l' = some s' := by
@@ -84,7 +153,10 @@ theorem run_spec {c : Chain} {h : History n} {l : List (Block n)} {s s' : State 
     rcases hx with rfl | hx
     · exact ⟨a1, a5⟩
     · obtain ⟨d1, d2⟩ := b2 x hx
-      exact ⟨by omega, fun j hj => ⟨(d2 j hj).1, fun id hi hs => (d2 j hj).2 id hi (a4 id hs)⟩⟩
+      refine ⟨by omega, fun j hj => ⟨(d2 j hj).1, fun id hi hs => ?_⟩⟩
+      rcases a4 id hs with k | k
+      · exact (d2 j hj).2 id hi k
+      · exact expired_not_joined hr k x hx j hj hi
 
 /-- Every finalized block of a chain within its fault limit, and what the lane decided. -/
 structure Finalized (c : Chain) (start : State n) (lane : List (Merged n))
@@ -341,7 +413,8 @@ theorem keys_are_paid {c : Chain} {h : History n} {balance : Fin n → Nat} {bid
     exact ih v (execute_paid hv hp) h
 
 /-- **Nothing runs twice.** Once a chain applied a merged block that settles a request, no later
-block of the chain joins it again. -/
+block of the chain joins it again. This holds although the chain forgets it some time after it
+expired. -/
 theorem never_again {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat} {lane : List (Merged n)}
     {past rest : List (Block n)} {s last : State n}
     (hr : run c (ofLane lane) (.new balance bid fee key) past = some s)
@@ -349,56 +422,29 @@ theorem never_again {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat} {l
     ∀ x ∈ rest, ∀ j, x.join = some j → id ∉ ids j.programs := fun x hx j hj hi =>
   (((run_spec (run_spec (counts_new _ _ _ _ _) hr).1 hl).2 x hx).2 j hj).2 id hi hs
 
-theorem advance_time (c : Chain) (h : History n) (s : State n) (k d : Nat) :
-    (s.advance c h k d).time = s.time := by
-  induction d with
-  | zero => rfl
-  | succ d ih =>
-    simp only [State.advance]
-    split
-    · exact ih
-    · exact ih
-
-theorem execute_time {c : Chain} {h : History n} {s s' : State n} {b : Block n}
-    (he : s.execute c h b = some s') : s.time ≤ b.time ∧ s'.time = b.time ∧
-      ∀ j, b.join = some j → ∀ id ∈ ids j.programs, id.expired b.time = false := by
-  obtain ⟨m, t, hm, ht, hj, hl⟩ := execute_inv he
-  obtain ⟨_, _, rfl⟩ := settle_spec hm
-  have a : t.time = b.time := transfers_time _ ht
-  obtain ⟨d, e⟩ := joinStep_time hj
-  simp only [advance_time] at hl
-  exact ⟨hl, d.trans a, a ▸ e⟩
-
-theorem expired_later {id : Id n} {t t' : Nat} (h : id.expired t = true) (ht : t ≤ t') :
-    id.expired t' = true := by
-  simp only [Id.expired, Option.any_eq_true, decide_eq_true_eq] at h ⊢
-  obtain ⟨e, h1, h2⟩ := h
-  exact ⟨e, h1, by omega⟩
-
-/-- **Expired programs do not run.** Once a block of a chain is later than a program allows, neither
-that block nor a later one joins it. So a merged block only runs it if both chains joined it in
-time. -/
-theorem expired_never_joins {c : Chain} {h : History n} {s last : State n} {b : Block n}
-    {rest : List (Block n)} (hr : run c h s (b :: rest) = some last) {id : Id n}
-    (hi : id.expired b.time = true) :
-    ∀ x ∈ b :: rest, ∀ j, x.join = some j → id ∉ ids j.programs := by
-  induction rest generalizing s b with
-  | nil =>
-    obtain ⟨u, hu, _⟩ := run_cons.mp hr
-    intro x hx j hj hm
-    simp only [List.mem_singleton] at hx; subst hx
-    have := (execute_time hu).2.2 j hj id hm
-    rw [hi] at this; cases this
-  | cons b' rest ih =>
-    obtain ⟨u, hu, hr⟩ := run_cons.mp hr
-    obtain ⟨_, e, f⟩ := execute_time hu
-    obtain ⟨v, hv, _⟩ := run_cons.mp hr
-    intro x hx j hj hm
-    simp only [List.mem_cons] at hx
-    rcases hx with rfl | hx
-    · have := f j hj id hm
-      rw [hi] at this; cases this
-    · exact ih hr (expired_later hi (e ▸ (execute_time hv).1)) x (by simpa using hx) j hj hm
+/-- **Finished requests are forgotten.** In every state that a chain can reach, it only remembers
+those that never expire, or did so at most `keepSpent` before its last block. -/
+theorem only_recent_kept {c : Chain} {h : History n} {balance : Fin n → Nat} {bid fee key : Nat}
+    {blocks : List (Block n)} {s : State n}
+    (hr : run c h (.new balance bid fee key) blocks = some s) :
+    ∀ id ∈ s.spent, id.expired (s.time - keepSpent) = false := by
+  suffices ∀ (l : List (Block n)) (u : State n),
+      (∀ id ∈ u.spent, id.expired (u.time - keepSpent) = false) → run c h u l = some s →
+      ∀ id ∈ s.spent, id.expired (s.time - keepSpent) = false from
+    this blocks _ (by simp [State.new]) hr
+  intro l
+  induction l with
+  | nil => intro u hu h; simp [run] at h; exact h ▸ hu
+  | cons b l ih =>
+    intro u _ h
+    obtain ⟨v, hv, h⟩ := run_cons.mp h
+    refine ih v (fun id hi => ?_) h
+    obtain ⟨_, e, _⟩ := execute_time hv
+    obtain ⟨m, t, _, ht, hj, _⟩ := execute_inv hv
+    obtain ⟨_, _, _, _, t5, _⟩ := transfers_spec _ ht
+    rw [(joinStep_spec hj).2.2.1, t5] at hi
+    rw [e]
+    simpa using (List.mem_filter.mp hi).2
 
 /-- `m` is the merged block at height `k`, and it fits the open joins. -/
 def Settles (lane : List (Merged n)) (k : Nat) (m : Merged n) : Prop :=

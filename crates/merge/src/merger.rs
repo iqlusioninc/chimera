@@ -15,14 +15,23 @@ use std::{
 /// Largest merged block or claim.
 pub const MAX_PAYLOAD: usize = 3 * 1024 * 1024;
 
+/// What a merged block did with a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// Whether it took effect.
+    pub ran: bool,
+    /// When it expires. A chain may not have joined it, but has to know how long to remember it.
+    pub expires: Option<u64>,
+}
+
 /// The effect of a merged block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolution {
     /// Whether it closes the open join of chain A and of chain B.
     pub closes: [bool; 2],
-    /// The requests it settles, and whether they took effect. Programs that only one chain joined
+    /// The requests it settles. Programs that only one chain joined
     /// are missing, also after an abort, unless that chain gives up on them. They can run later.
-    pub outcomes: BTreeMap<Digest, bool>,
+    pub outcomes: BTreeMap<Digest, Outcome>,
     /// New values of what the joins had locked. Empty after an abort.
     pub writes: View,
 }
@@ -63,7 +72,7 @@ pub struct History {
 impl History {
     /// Whether a request took effect, or `None` if it is not settled or that was long ago.
     pub fn outcome(&self, request: &Digest) -> Option<bool> {
-        self.resolutions.values().find_map(|r| r.outcomes.get(request).copied())
+        self.resolutions.values().find_map(|r| r.outcomes.get(request).map(|o| o.ran))
     }
 
     /// Programs that only one chain had joined.
@@ -72,7 +81,7 @@ impl History {
     }
 
     /// Notes which programs the merge could not run, because one chain left them out or never joined.
-    fn miss(&mut self, merge: &Merge, outcomes: &BTreeMap<Digest, bool>) {
+    fn miss(&mut self, merge: &Merge, outcomes: &BTreeMap<Digest, Outcome>) {
         let (joins, passed) = match merge {
             Merge::Execute { a, b } => (vec![a, b], 1),
             // While a chain is absent, nobody could pick a program that it missed before.
@@ -268,12 +277,13 @@ fn verify_merge(merge: &Merge, verifiers: &[Scheme; 2]) -> bool {
 /// holding the other chain's state.
 fn resolve(merge: &Merge) -> Resolution {
     let mut outcomes = BTreeMap::new();
+    let outcome = |request: &Request, ran| Outcome { ran, expires: request.expires };
     let (a, b) = match merge {
         Merge::Execute { a, b } => (a, b),
         Merge::Abort(claim) => {
             let programs = &claim.join().expect("verified").programs;
             let dropped = programs.iter().filter(|p| p.last);
-            outcomes.extend(dropped.map(|p| (p.request.id(), false)));
+            outcomes.extend(dropped.map(|p| (p.request.id(), outcome(&p.request, false))));
             let closes = [Asset::A, Asset::B].map(|chain| chain == claim.chain());
             return Resolution { closes, outcomes, writes: View::new() };
         }
@@ -290,13 +300,13 @@ fn resolve(merge: &Merge) -> Resolution {
         let id = program.request.id();
         if theirs.contains_key(&id) {
             let result = program.request.execute(writes.clone());
-            outcomes.insert(id, result.is_some());
+            outcomes.insert(id, outcome(&program.request, result.is_some()));
             writes = result.unwrap_or(writes);
         }
     }
     for (id, program) in ours.iter().chain(&theirs) {
         if program.last && !outcomes.contains_key(id) {
-            outcomes.insert(*id, false);
+            outcomes.insert(*id, outcome(&program.request, false));
         }
     }
     Resolution { closes: [true; 2], outcomes, writes }
@@ -497,6 +507,28 @@ pub(crate) mod tests {
         assert_eq!(note(execute(0, 0)), [0, 0, 1], "nobody wants it any more");
     }
 
+    #[test]
+    fn outcomes_say_when_programs_expire() {
+        let last = |chain, nonce, expires| {
+            let mut claim = claim(chain, &request(nonce));
+            let program = &mut claim.block.join.as_mut().unwrap().programs[0];
+            program.last = true;
+            program.request.expires = Some(expires);
+            claim
+        };
+        let expiries = |merge: Merge| -> Vec<_> {
+            let mut all: Vec<_> = resolve(&merge).outcomes.values().map(|o| o.expires).collect();
+            all.sort();
+            all
+        };
+        let both = |a, b| Merge::Execute { a, b };
+        let ran = both(last(Asset::A, 0, 5), last(Asset::B, 0, 5));
+        assert_eq!(expiries(ran), [Some(5)]);
+        let left_out = both(last(Asset::A, 0, 5), last(Asset::B, 1, 6));
+        assert_eq!(expiries(left_out), [Some(5), Some(6)], "also what only the partner joined");
+        assert_eq!(expiries(Merge::Abort(last(Asset::A, 0, 5))), [Some(5)]);
+    }
+
     /// Users 50 and 51 have 10 of each asset, and pay each other on both chains.
     #[test]
     fn a_batch_runs_in_order_and_only_what_both_joined() {
@@ -544,7 +576,10 @@ pub(crate) mod tests {
         let resolution = resolve(&merge(&first, &second));
         let ids = programs.each_ref().map(Request::id);
         // The best bid moved 7 of 10, so 6 more fail. The program that only A joined waits.
-        assert_eq!(resolution.outcomes, [(ids[0], true), (ids[1], false)].into());
+        let ran = |resolution: &Resolution| -> Vec<_> {
+            ids.iter().map(|id| resolution.outcomes.get(id).map(|o| o.ran)).collect()
+        };
+        assert_eq!(ran(&resolution), [Some(true), Some(false), None]);
         let amount =
             |chain, user: &PrivateKey| resolution.writes[&(chain, Slot::Native(user.id()))];
         assert_eq!([amount(Asset::A, &x), amount(Asset::A, &y)], [3, 17]);
@@ -552,8 +587,8 @@ pub(crate) mod tests {
 
         // If both join all three, the one that fails does not stop the next.
         let all = |chain| start().join(chain, programs.to_vec()).unwrap();
-        let outcomes = resolve(&merge(&all(Asset::A), &all(Asset::B))).outcomes;
-        assert_eq!(outcomes, [(ids[0], true), (ids[1], false), (ids[2], true)].into());
+        let resolution = resolve(&merge(&all(Asset::A), &all(Asset::B)));
+        assert_eq!(ran(&resolution), [Some(true), Some(false), Some(true)]);
 
         // Chain A applies that. The one left over gets two more tries, and pays only once.
         let host = Host {

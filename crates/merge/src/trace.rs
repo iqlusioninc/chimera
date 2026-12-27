@@ -7,7 +7,7 @@ use crate::{
         tests::{certify, schemes},
         verify_join, verify_merge_with,
     },
-    state::State,
+    state::{KEEP_SPENT, State},
     tx::{Asset, Block, Claim, Fee, Join, Merge, Op, Request, Scheme, Transfer, User as _, UserId},
 };
 use chimera_lane::keys::PrivateKey;
@@ -26,6 +26,9 @@ const ASSETS: [Asset; 2] = [Asset::A, Asset::B];
 
 /// Requests per world. `proofs/Conform.lean` has the same number.
 const REQUESTS: u64 = 24;
+
+/// Unit of times in milliseconds, so that worlds live long enough to forget finished programs.
+const TICK: u64 = KEEP_SPENT / 3;
 
 /// Certificates are not part of the model, so every claim carries the same one.
 struct Certificate {
@@ -172,7 +175,7 @@ impl<'a> World<'a> {
             bid_b: self.r.random_range(0..=3),
         });
         let keys: Vec<_> = self.keys.iter().collect();
-        let expires = self.r.random_ratio(1, 3).then(|| self.r.random_range(0..40));
+        let expires = self.r.random_ratio(1, 3).then(|| TICK * self.r.random_range(0..40));
         let mut request = Request::sign_until(ops, nonce, fee, expires, &keys, |_| false);
         if self.r.random_ratio(1, 10) {
             let at = self.r.random_range(0..request.signatures.len());
@@ -346,7 +349,7 @@ impl<'a> World<'a> {
         let time = if past {
             state.time.saturating_sub(1)
         } else {
-            state.time + self.r.random_range(0..=3)
+            state.time + TICK * self.r.random_range(0..=3)
         };
         next.begin(asset, time);
         let mut transfers = Vec::new();
@@ -402,6 +405,12 @@ impl<'a> World<'a> {
             let gone = before.iter().filter(|(id, _)| !state.tries.contains_key(id));
             if gone.filter(|(id, _)| !state.done(id)).count() > 0 {
                 self.saw("tries forgotten");
+            }
+            for (id, expires) in &self.states[chain.index()].spent.clone() {
+                if expires.is_some_and(|expires| expires < time) {
+                    let kept = state.done(id);
+                    self.saw(if kept { "expired id kept" } else { "expired id forgotten" });
+                }
             }
             for program in block.join.iter().flat_map(|join| &join.programs) {
                 let again = state.tries[&program.request.id()].0 > 1;
@@ -481,8 +490,8 @@ impl<'a> World<'a> {
         if let Some(resolution) = after.resolutions.get(&height) {
             output.extend([1, u64::from(resolution.closes[0]), u64::from(resolution.closes[1])]);
             let settled = self.requests.iter().filter_map(|request| {
-                let ran = resolution.outcomes.get(&request.id())?;
-                Some(2 * request.nonce + u64::from(*ran))
+                let ran = resolution.outcomes.get(&request.id())?.ran;
+                Some(2 * request.nonce + u64::from(ran))
             });
             let settled: Vec<_> = settled.collect();
             assert_eq!(settled.len(), resolution.outcomes.len());
@@ -502,7 +511,7 @@ impl<'a> World<'a> {
                 let (a, b) = (ids(a), ids(b));
                 for id in a.union(&b) {
                     let both = a.contains(id) && b.contains(id);
-                    self.saw(match resolution.outcomes.get(id) {
+                    self.saw(match resolution.outcomes.get(id).map(|o| o.ran) {
                         Some(true) => "program ran",
                         Some(false) if both => "program failed",
                         Some(false) => "program given up",
@@ -548,7 +557,7 @@ fn trace() {
             *coverage.entry(what).or_default() += count;
         }
     }
-    let cases = coverage.len() == 19 && coverage.values().all(|n| *n >= 50);
+    let cases = coverage.len() == 21 && coverage.values().all(|n| *n >= 50);
     assert!(cases, "the traces miss cases: {coverage:?}");
     if let Some(dir) = std::env::var_os("CHIMERA_TRACE_DIR") {
         std::fs::write(std::path::Path::new(&dir).join("merges"), text).unwrap();

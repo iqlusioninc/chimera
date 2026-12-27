@@ -1714,7 +1714,7 @@ mod tests {
         assert_eq!(joined(&next(&mut one)), [request(1).id()]);
         // If chain A cannot run what chain B joined, it can join something else.
         for state in one.states.values_mut() {
-            state.spent.insert(request(1).id());
+            state.spent.insert(request(1).id(), None);
         }
         assert_eq!(joined(&next(&mut one)), [request(0).id()]);
         // Chain B itself was not there, so it does not wait for chain A.
@@ -1833,7 +1833,7 @@ mod tests {
             outcomes.extend(history.resolutions[&height].outcomes.clone());
             (parent, height) = (digest, height + 1);
         }
-        let ran = outcomes.values().filter(|ran| **ran).count();
+        let ran = outcomes.values().filter(|outcome| outcome.ran).count();
         assert_eq!((ran, outcomes.len()), (programs.len(), programs.len()), "in {height} merges");
         assert!(paid > 100, "payments go on, but only {paid}");
     }
