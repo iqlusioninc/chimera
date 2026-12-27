@@ -9,7 +9,7 @@ use axum::{
 };
 use chimera_merge::{
     base::Base,
-    eth::{AccessList, Origin, PastBlock, Transaction},
+    eth::{AccessList, Origin, PastBlock, Pool, Transaction},
     evm::{Address, BLOCK_GAS, Call, Done, Evm, FEES, Log, address},
     state,
     tx::UserId,
@@ -212,10 +212,14 @@ impl Chain<'_> {
             }
             "eth_getTransactionCount" => {
                 let account = self.account(params, 1)?;
-                let next = self.evm.nonce(&account);
                 let pending = params.get(1).and_then(Value::as_str) == Some("pending");
-                let waiting = || self.base.with_pool(|pool| pool.next(account, next));
-                quantity(if pending { waiting() } else { next })
+                // Transactions only leave the pool once the accounts are up to date. So look at those later.
+                let waiting = |pool: &Pool| {
+                    let state = self.base.finalized();
+                    pool.next(account, state.evm.as_ref().map_or(0, |evm| evm.nonce(&account)))
+                };
+                let next = || self.evm.nonce(&account);
+                quantity(if pending { self.base.with_pool(waiting) } else { next() })
             }
             "eth_call" => {
                 self.latest(params.get(1))?;
@@ -400,17 +404,16 @@ impl Chain<'_> {
 
     /// A transaction in a block, or one that waits.
     fn transaction(&self, id: &Digest) -> Value {
-        let place = self.base.with_past(|past| past.transaction(id).map(|(b, i)| (b.clone(), i)));
-        if let Some((block, index)) = place {
-            return self.settled(&block, index);
-        }
-        self.base.with_pool(|pool| {
+        // It may get into a block meanwhile, so look there last.
+        let waiting = self.base.with_pool(|pool| {
             let waiting = pool.iter().find(|(_, tx)| tx.hash == *id);
             waiting.map_or(Value::Null, |(from, tx)| {
                 let asks = self.evm.rules.gas_price;
                 signed(tx, &from, tx.price(asks).unwrap_or(asks))
             })
-        })
+        });
+        let place = self.base.with_past(|past| past.transaction(id).map(|(b, i)| (b.clone(), i)));
+        place.map_or(waiting, |(block, index)| self.settled(&block, index))
     }
 
     fn settled(&self, block: &PastBlock, index: usize) -> Value {

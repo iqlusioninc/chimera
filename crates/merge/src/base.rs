@@ -443,6 +443,8 @@ struct Ledger {
     /// Blocks no one asked for yet, oldest first.
     early: VecDeque<(Digest, Block)>,
     states: HashMap<Digest, State>,
+    /// The state after `executed`, for others.
+    published: Arc<Mutex<Arc<State>>>,
     /// Last finalized block whose ancestors are all here.
     finalized: Digest,
     /// Round in which it was finalized.
@@ -487,7 +489,9 @@ struct Ledger {
 impl Ledger {
     fn new(chain: Chain, start: State, merger: Merger, checkpoint: u64) -> Self {
         let genesis = genesis(chain);
+        let published = Arc::new(Mutex::new(Arc::new(start.clone())));
         Self {
+            published,
             asset: chain.into(),
             chain,
             merger,
@@ -885,12 +889,16 @@ impl Ledger {
     }
 
     /// Executes up to the last finalized block, and forgets what it makes obsolete.
-    fn execute(&mut self) -> Result<Option<State>, Unknown> {
+    fn execute(&mut self) -> Result<Option<Arc<State>>, Unknown> {
         if self.executed == self.finalized {
             return Ok(None);
         }
         let tip = self.finalized;
-        let state = self.state(tip)?.clone();
+        let state = Arc::new(self.state(tip)?.clone());
+        // A wallet that sees its transaction in a block sends the next one right away. So the accounts must
+        // not be older than the blocks that others see, or than the pool, which drops what ran.
+        let mut past = self.past.lock().expect("no panics while held");
+        *self.published.lock().expect("no panics while held") = state.clone();
         if state.evm.is_some() {
             let mut new = Vec::new();
             let mut cursor = tip;
@@ -901,10 +909,10 @@ impl Ledger {
                 new.push((block, state));
                 cursor = block.parent;
             }
-            let mut past = self.past.lock().expect("no panics while held");
             new.into_iter().rev().for_each(|(block, state)| past.add(block, state));
-            self.pool.lock().expect("no panics while held").update(&state);
         }
+        drop(past);
+        self.pool.lock().expect("no panics while held").update(&state);
         self.executed = tip;
         for (height, (headers, finalization)) in std::mem::take(&mut self.proofs) {
             let digest = headers[0].digest();
@@ -1151,6 +1159,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
             self.merger,
             self.config.checkpoint,
         );
+        ledger.published = self.base.finalized.clone();
         ledger.pool = self.base.pool.clone();
         ledger.past = self.base.past.clone();
         {
@@ -1209,10 +1218,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                 Vec::new()
             });
             match ledger.execute() {
-                Ok(Some(state)) => {
-                    self.base.synced.store(ledger.synced, Ordering::Relaxed);
-                    *self.base.finalized.lock().expect("no panics while held") = Arc::new(state);
-                }
+                Ok(Some(_)) => self.base.synced.store(ledger.synced, Ordering::Relaxed),
                 Ok(None) => {}
                 Err(unknown) => note(unknown),
             }
@@ -1598,7 +1604,7 @@ mod tests {
         assert_eq!(new.check(tip.parent, tip.digest()), Ok(true));
         new.ahead = Some(certify(&tip, &schemes(Asset::A)[..3]));
         new.finalize().unwrap();
-        assert_eq!(new.execute().unwrap(), old.states.get(&old.finalized).cloned());
+        assert_eq!(new.execute().unwrap().as_deref(), old.states.get(&old.finalized));
         assert_eq!(new.snapshots[&8], old.snapshots[&8]);
     }
 
@@ -1949,6 +1955,30 @@ mod tests {
             ledger.arrived(bad, true);
             assert_eq!(ledger.check(ledger.finalized, digest), Ok(false));
         }
+    }
+
+    #[test]
+    fn accounts_are_never_older_than_blocks_or_the_pool() {
+        let mut ledger = with_wallets();
+        let (key, one) = wallet(1);
+        let tx = Terms::pay(0, [9; 20], 1).sign(&key);
+        assert_eq!(add(&ledger, tx.clone()), Ok(()));
+        let block = ledger.build(ledger.finalized).unwrap();
+        ledger.ahead = Some(certify(&ledger.blocks[&block], &schemes(Asset::A)[..3]));
+        ledger.finalize().unwrap();
+        let shared = (ledger.published.clone(), ledger.past.clone(), ledger.pool.clone());
+        let (published, past, pool) = shared;
+        std::thread::scope(|scope| {
+            // Stops it just before it drops the transaction from the pool.
+            let pool = pool.lock().unwrap();
+            scope.spawn(|| ledger.execute().unwrap());
+            while past.lock().unwrap().transaction(&tx.hash).is_none() {
+                std::thread::yield_now();
+            }
+            let nonce = published.lock().unwrap().evm.as_ref().unwrap().nonce(&one);
+            assert_eq!((nonce, pool.get(one, 0).is_some()), (1, true));
+        });
+        assert!(pool.lock().unwrap().get(one, 0).is_none());
     }
 
     #[test]
