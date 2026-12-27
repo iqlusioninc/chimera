@@ -6,8 +6,10 @@ const c = JSON.parse(fs.readFileSync('Counter.json'));
 const cli = (...a) => execFileSync(process.env.BIN, a).toString().trim();
 const NET = process.env.NET; const t0 = Date.now(); const say = (...x) => console.log(((Date.now()-t0)/1000).toFixed(1)+'s', ...x);
 (async () => {
-  const p = new ethers.JsonRpcProvider(process.env.URL, undefined, { pollingInterval: 300 });
-  const other = new ethers.JsonRpcProvider(process.env.OTHER, undefined, { pollingInterval: 300 });
+  // Otherwise ethers repeats answers for 250 ms, such as the nonce, and blocks are faster than that.
+  const options = { pollingInterval: 300, cacheTimeout: -1 };
+  const p = new ethers.JsonRpcProvider(process.env.URL, undefined, options);
+  const other = new ethers.JsonRpcProvider(process.env.OTHER, undefined, options);
   const w = new ethers.Wallet(process.env.KEY, p);
   say('ethers', (await p.getNetwork()).chainId, ethers.formatEther(await p.getBalance(w.address)), await p.getFeeData());
   // payment

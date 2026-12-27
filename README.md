@@ -218,6 +218,8 @@ payments, contracts, events, waiting and replaced transactions.
 - **One unit is a wei.** A chain has at most 2^64 of them, so 18 times what wallets show as 1.
 - **Fees:** a wallet pays `gas_price` and any tip, but no bid. Higher tips go first when a block is full, after all
   programs. If gas is free, anyone can fill blocks for nothing.
+- **Blocks can be faster than ethers expects.** It repeats answers for 250 ms, so whoever sends another transaction
+  right after a receipt can get an old nonce. Its option `cacheTimeout: -1` turns that off.
 - **Every block is final,** so there is nothing to wait for after the receipt.
 - **Validators only have the accounts after the last block,** and remember up to 50,000 blocks with their
   events. A restart or a state sync can forget them. Questions about older events fail instead of returning nothing.
