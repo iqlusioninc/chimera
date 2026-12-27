@@ -511,6 +511,7 @@ after 0.3 s instead of 1.8 s.
   its own entries there, and rules that both chains run. If the adapter misreads the contract, that chain
   can lose what the contract has.
 - Contracts can ask for merges, but a merged program still cannot call contracts. It has the same steps as others.
+  There is a [design](docs/contract-calls.md) for that.
 - A chain that charges for joins needs a payer who has something there. Contracts and wallets of the partner have
   to find one. Nobody can take back that they agreed before the program expires.
 - If a program needs contracts or wallets of both chains, one chain can start it before those of the other agreed.
