@@ -601,6 +601,21 @@ pub(crate) mod tests {
                 assert!(Transaction::parse(raw.into()).is_err());
             }
         }
+        // Another item at the end would give the same transaction another hash.
+        for kind in 0..3 {
+            let raw = Terms { kind, ..Terms::pay(5, [9; 20], 7) }.raw(&key);
+            let start = usize::from(kind > 0);
+            let items = list(&mut &raw[start..]).unwrap();
+            let same = wrap((kind > 0).then_some(kind), items);
+            assert_eq!(same, raw);
+            let more = wrap((kind > 0).then_some(kind), &[items, &[0x80]].concat());
+            assert_eq!(Transaction::parse(more.into()), Err("malformed transaction"));
+        }
+        // From before chain ids, when v was 27 or 28.
+        let mut items = Terms { kind: 0, ..Terms::pay(0, [9; 20], 1) }.items();
+        items.extend([27, 1, 1]);
+        let error = Err("only replay-protected transactions are allowed");
+        assert_eq!(Transaction::parse(wrap(None, &items).into()), error);
         // The same signature the other way around: the order minus s.
         let tx = Terms::pay(0, [9; 20], 1).sign(&key);
         let (raw, s) = (tx.raw.to_vec(), k256::Scalar::from_repr(tx.s.into()).unwrap());
