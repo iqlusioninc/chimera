@@ -485,12 +485,13 @@ pub(crate) mod tests {
         pub to: Option<Address>,
         pub value: u64,
         pub data: Vec<u8>,
+        pub access: AccessList,
     }
 
     impl Terms {
         pub(crate) fn pay(nonce: u64, to: Address, value: u64) -> Self {
-            let (chain_id, to, data) = (CHAIN_ID, Some(to), vec![]);
-            Self { kind: 2, chain_id, nonce, tip: 0, max_fee: 1, gas: GAS, to, value, data }
+            let (chain_id, to, data, access) = (CHAIN_ID, Some(to), vec![], vec![]);
+            Self { kind: 2, chain_id, nonce, tip: 0, max_fee: 1, gas: GAS, to, value, data, access }
         }
 
         /// The encoded items without a signature.
@@ -509,7 +510,12 @@ pub(crate) mod tests {
             self.value.encode(&mut out);
             self.data.as_slice().encode(&mut out);
             if self.kind > 0 {
-                out.push(0xc0);
+                let entries = self.access.iter().flat_map(|(address, places)| {
+                    let words = places.iter().flat_map(|word| [&[0xa0][..], word].concat());
+                    let words = wrap(None, &words.collect::<Vec<_>>());
+                    wrap(None, &[&[0x94], &address[..], &words].concat())
+                });
+                out.extend(wrap(None, &entries.collect::<Vec<_>>()));
             }
             out
         }
@@ -680,6 +686,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn wallets_announce_what_they_use_and_pay_for_it() {
+        let mut state = chain();
+        // Whoever only got ether from others has an address of their own once they send something.
+        let (key, three) = wallet(3);
+        state.set([(Slot::Native(UserId::wallet(three)), 200_000)]);
+        assert!(!state.users().contains(&UserId::wallet(three)));
+        let access = vec![([7; 20], vec![[1; 32], [2; 32]]), ([8; 20], vec![])];
+        let tx = Terms { access: access.clone(), ..Terms::pay(0, [9; 20], 1) }.sign(&key);
+        assert_eq!((tx.sender(), &tx.access), (Some(three), &access));
+        assert_eq!(state.ethereum(&tx), Ok(()));
+        let gas = state.evm.as_ref().unwrap().results[0].receipt.gas;
+        assert_eq!(gas, 21_000 + 2 * 2400 + 2 * 1900);
+        assert!(state.users().contains(&UserId::wallet(three)));
+    }
+
+    #[test]
     fn wallets_trade_and_leave_events() {
         let mut state = chain();
         let (key, one) = wallet(1);
@@ -697,10 +719,16 @@ pub(crate) mod tests {
         assert_eq!(log.topics[0], keccak256(b"Transfer(address,address,uint256)").0);
         assert_eq!(log.topics[2][12..], one);
         assert_eq!(log.data[24..], bought.to_be_bytes());
-        // A failed one pays, and leaves none.
-        let bad = Terms { data: vec![1, 2, 3, 4], ..Terms::pay(1, MARKET, 0) }.sign(&key);
+        assert!(state.users().contains(&UserId::wallet(one)));
+        // A failed one pays, and leaves none. This one reports something before it fails.
+        let data = vec![0x5f, 0x5f, 0xa0, 0x5f, 0x5f, 0xfd];
+        let bad = Terms { to: None, data, ..Terms::pay(1, MARKET, 0) }.sign(&key);
         assert_eq!(state.ethereum(&bad), Ok(()));
         let done = &state.evm.as_ref().unwrap().results[1];
+        assert!(!done.receipt.ran && done.logs.is_empty());
+        let bad = Terms { data: vec![1, 2, 3, 4], ..Terms::pay(2, MARKET, 0) }.sign(&key);
+        assert_eq!(state.ethereum(&bad), Ok(()));
+        let done = &state.evm.as_ref().unwrap().results[2];
         assert!(!done.receipt.ran && done.receipt.gas > 21_000 && done.logs.is_empty());
     }
 

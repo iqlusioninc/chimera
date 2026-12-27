@@ -492,7 +492,7 @@ impl Evm {
             topics: log.topics().iter().map(|topic| topic.0).collect(),
             data: log.data.data.0.clone(),
         });
-        let logs = if done.result.is_success() { logs.collect() } else { Vec::new() };
+        let logs = logs.collect(); // None if it failed.
         let (ran, output, created) = match done.result {
             ExecutionResult::Success { output, .. } => {
                 (true, output.data().0.clone(), output.address().map(|a| a.into_array()))
