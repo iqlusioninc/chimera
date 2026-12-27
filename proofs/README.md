@@ -102,7 +102,11 @@ Take a chain within its fault limit. Its partner can be faulty as a whole.
 | `abort_only_unlocks` | An abort releases the accounts and changes no balance. It only settles programs that were on their last try. |
 | `supply_conserved` | Payments, fees and merges never create or destroy a chain's asset, whatever the partner claims. |
 | `locks_are_live` | An account is only ever locked by the chain's one open join, for a program that its owner signed. |
-| `locks_are_paid` | When a chain joins, each program that it did not join before pays its bid for every account it uses, at no less than the minimum, and for new keys. |
+| `accepted_bid_bounds` | A chain never accepts bids below its fixed minimum, nor demands more than the current one. |
+| `asked_is_enough` | Until a chain joins again, it accepts every bid that is at least what its last join asked for. |
+| `bid_follows_demand` | From one period to the next, the minimum bid changes by at most an eighth, rounded up. It rises if joins were more than half full on average, and falls otherwise, but not below the fixed minimum. |
+| `bid_returns` | Without joins, the minimum bid returns to the fixed one. |
+| `locks_are_paid` | When a chain joins, each program that it did not join before pays its bid for every account it uses, at no less than the bid that the chain accepts then, and for new keys. |
 | `payments_are_paid` | A chain collects the fee of every payment in a block, and none is below its minimum. |
 | `keys_are_paid` | In every state that a chain can reach, it has collected the price of every key it keeps. |
 | `never_again` | Once a chain has applied the merged block that settles a request, it never joins it again, although it forgets it some time after it expired. |
@@ -161,6 +165,7 @@ join it proves, a digest to what it identifies, and a signature list to who vali
   loans. The tests in `crates/merge/src/market.rs` check that random programs conserve both assets.
 - The order of programs. The model runs them in the order of chain A's join. That joins of both chains
   follow the bids is tested.
+- The size of a program, which the minimum bid depends on. The comparison takes it from the Rust code.
 - Integer overflow, except where the Rust code checks for it. Models use natural numbers.
 - `Move`, `Replay`, `Step` and `Stable` are not part of the comparison, only `Acceptor` is. The tests
   in `crates/lane` cover crashes and rounds of the Rust code.

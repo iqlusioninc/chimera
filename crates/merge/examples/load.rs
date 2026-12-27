@@ -4,16 +4,18 @@
 //! `... -- run <merges at once> <seconds> <mode> <directory>` runs
 //! eight validators in real time, with real signatures and disks and a simulated network. Modes:
 //! `none`, `restart` (validator 5 is away for the second quarter of the time), `return` (the same
-//! while validator 1 is silent), or a flood by
+//! while validator 1 is silent), `bids` (chains charge for programs, whose owners pay up to different
+//! limits), or a flood by
 //! validator 1, which then does nothing else: `silent`, `submissions`,
 //! `resubmissions` (of a real claim), `summaries`, `requests`.
 use bytes::Bytes;
 use chimera_lane::keys::{Name, PrivateKey, name};
 use chimera_lane::{Application, Chain, Content, Graph, Have, Key, Node, Packet, Signed};
 use chimera_merge::{
+    market::Contracts,
     merger::{Host, MAX_PAYLOAD, Merger},
     state::State,
-    tx::{Asset, Block, Claim, Merge, Op, Request, Scheme, User as _, UserId},
+    tx::{Asset, Block, Claim, Fee, Merge, Op, Request, Scheme, User as _, UserId},
     validator::{CHANNELS, MAX_MESSAGE_SIZE, Setup, Validator},
 };
 use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, EncodeSize as _};
@@ -43,6 +45,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+/// Least bid in mode `bids`.
+const MIN_BID: u64 = 100;
 const VALIDATORS: usize = 8;
 const FLOODER: usize = 1;
 /// Is away for a while in mode `restart`.
@@ -66,11 +70,17 @@ fn user(asset: Asset, i: u64) -> PrivateKey {
 
 /// `pairs` pairs of users swap one unit of each asset.
 fn swap(first: u64, pairs: u64, nonce: u64) -> Request {
-    swap_known(first, pairs, nonce, |_| false)
+    swap_known(first, pairs, nonce, None, |_| false)
 }
 
 /// The same without the public keys that are `known`.
-fn swap_known(first: u64, pairs: u64, nonce: u64, known: impl Fn(&UserId) -> bool) -> Request {
+fn swap_known(
+    first: u64,
+    pairs: u64,
+    nonce: u64,
+    fee: Option<Fee>,
+    known: impl Fn(&UserId) -> bool,
+) -> Request {
     let users: Vec<[PrivateKey; 2]> =
         (first..first + pairs).map(|i| [Asset::A, Asset::B].map(|c| user(c, i))).collect();
     let ops = users.iter().flat_map(|[a, b]| {
@@ -86,7 +96,7 @@ fn swap_known(first: u64, pairs: u64, nonce: u64, known: impl Fn(&UserId) -> boo
     let keys: Vec<_> = users.iter().flatten().collect();
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();
     let expires = now.as_millis() as u64 + 3_600_000;
-    Request::sign_known(ops.collect(), nonce, None, expires, &keys, known)
+    Request::sign_known(ops.collect(), nonce, fee, expires, &keys, known)
 }
 
 fn balances(users: u64) -> BTreeMap<UserId, u64> {
@@ -368,7 +378,10 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
             validators: keys.iter().map(|k| k.public_key()).collect(),
             graph: Graph::new(0..7, 1..8).unwrap(),
             accounts: [0, 1].map(|_| balances(merges)),
-            contracts: Default::default(),
+            contracts: [0, 1].map(|_| Contracts {
+                min_bid: if attack == "bids" { MIN_BID } else { 0 },
+                ..Contracts::default()
+            }),
             block_time: Duration::from_millis(200),
             merge_timeout: Duration::from_millis(500),
             patience: Duration::from_secs(5),
@@ -376,7 +389,7 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
         };
         let traffic = TrafficLog::default();
         let quota = Quota::per_second(NZU32!(10_000));
-        let flooding = attack != "none" && attack != "restart";
+        let flooding = !["none", "restart", "bids"].contains(&attack.as_str());
         let restart = attack == "restart" || attack == "return";
         let received = Arc::new(AtomicU64::new(0));
         let start = async |i: usize| {
@@ -419,7 +432,14 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
         let mut open: HashMap<Digest, (u64, u64, Instant)> = HashMap::new();
         let ask = |i, nonce| {
             let states = watcher.bases.each_ref().map(|base| base.as_ref().unwrap().finalized());
-            let request = swap_known(i, 1, nonce, |user| {
+            // Bids a quarter more than the minimum now, up to 1 to 8 times the lowest one.
+            let bid = |chain: usize| {
+                let now = states[chain].current_bid();
+                (now + now.div_ceil(4)).min(MIN_BID * (1 + i % 8))
+            };
+            let payer = user(Asset::A, i).id();
+            let fee = (attack == "bids").then(|| Fee { payer, bid_a: bid(0), bid_b: bid(1) });
+            let request = swap_known(i, 1, nonce, fee, |user| {
                 states.iter().all(|state| state.keys().contains(user))
             });
             watcher.request(&request);
@@ -427,6 +447,7 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
         };
         open.extend((0..merges).map(|i| ask(i, 0)));
         let (mut waits, mut failed, mut seen) = (Vec::new(), 0, 0);
+        let mut bids = Vec::new(); // The minimum on both chains, whenever it changes.
         while begin.elapsed() < Duration::from_secs(seconds) {
             context.sleep(Duration::from_millis(25)).await;
             let history = watcher.merger.history(Chain::A);
@@ -440,6 +461,10 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
                 }
             }
             seen = history.height;
+            let now = watcher.bases.each_ref().map(|b| b.as_ref().unwrap().finalized().current_bid());
+            if attack == "bids" && bids.last().is_none_or(|(_, last)| *last != now) {
+                bids.push((begin.elapsed().as_secs(), now));
+            }
             let quarter = Duration::from_secs(seconds) / 4;
             if restart && !left && begin.elapsed() > quarter {
                 left = true;
@@ -473,6 +498,9 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
         );
         if let Some((_, height)) = back {
             text += &format!("  back at height {height}, caught up after {caught_up:?}, behind by {gaps:?}\n");
+        }
+        if attack == "bids" {
+            text += &format!("  minimum bids after seconds: {bids:?}\n");
         }
         let traffic = std::mem::take(&mut *traffic.0.lock().unwrap());
         for (kind, name, limit) in [

@@ -1,5 +1,6 @@
 //! Accounts of a base chain and how blocks change them.
 use crate::{
+    demand::Demand,
     market::Slot,
     merger::History,
     sync,
@@ -48,8 +49,10 @@ pub struct State {
     pub(crate) oracle: Option<UserId>,
     /// Who may withdraw fees. Never changes.
     pub(crate) treasurer: Option<UserId>,
-    /// Least bid for each slot. Never changes.
+    /// Least bid for each slot, whatever the demand. Never changes.
     pub(crate) min_bid: u64,
+    /// What joins cost on top of that.
+    pub(crate) demand: Demand,
     /// Least fee for a payment. Never changes.
     pub(crate) min_fee: u64,
     /// What it costs to add a user's key to `keys`. Never changes.
@@ -89,6 +92,7 @@ impl Default for State {
             oracle: None,
             treasurer: None,
             min_bid: 0,
+            demand: Demand::NONE,
             min_fee: 0,
             key_fee: 0,
         }
@@ -112,6 +116,7 @@ impl Write for State {
         self.oracle.write(buf);
         self.treasurer.write(buf);
         self.min_bid.write(buf);
+        self.demand.write(buf);
         self.min_fee.write(buf);
         self.key_fee.write(buf);
     }
@@ -134,6 +139,7 @@ impl EncodeSize for State {
             + self.oracle.encode_size()
             + self.treasurer.encode_size()
             + self.min_bid.encode_size()
+            + self.demand.encode_size()
             + self.min_fee.encode_size()
             + self.key_fee.encode_size()
     }
@@ -159,6 +165,7 @@ impl Read for State {
             oracle: Option::read(buf)?,
             treasurer: Option::read(buf)?,
             min_bid: u64::read(buf)?,
+            demand: Demand::read_cfg(buf, &())?,
             min_fee: u64::read(buf)?,
             key_fee: u64::read(buf)?,
         })
@@ -264,10 +271,27 @@ impl State {
         request.cost(asset)?.checked_add(self.key_fees(&request.owners())?)
     }
 
-    /// What paying for the program would change, or `None` if it bids too little or the payer does
-    /// not have enough.
-    fn pay(&self, asset: Asset, request: &Request) -> Option<Vec<(Slot, u64)>> {
-        (request.bid(asset) >= self.min_bid).then_some(())?;
+    /// Least bid that a new join should have for each slot. It rises while joins are full, and then falls
+    /// again, see [`demand`](crate::demand).
+    pub fn current_bid(&self) -> u64 {
+        self.demand.bid.max(self.min_bid)
+    }
+
+    /// Least bid that a join can have. Also accepts what was enough in the last period, because the
+    /// partner may have joined then.
+    pub(crate) fn accepted_bid(&self) -> u64 {
+        self.current_bid().min(self.demand.before).max(self.min_bid)
+    }
+
+    /// Whether a chain that joins first should pick the program, going by its bid.
+    pub(crate) fn asks_for(&self, asset: Asset, request: &Request) -> bool {
+        request.bid(asset) >= self.current_bid() || self.tries.contains_key(&request.id())
+    }
+
+    /// What paying for the program would change, or `None` if it bids less than `least` or the payer
+    /// does not have enough.
+    fn pay(&self, asset: Asset, request: &Request, least: u64) -> Option<Vec<(Slot, u64)>> {
+        (request.bid(asset) >= least).then_some(())?;
         let cost = self.price(asset, request)?;
         if cost == 0 {
             return Some(vec![]);
@@ -300,7 +324,8 @@ impl State {
         {
             return Err(Refusal::Failed);
         }
-        let paid = self.pay(asset, request).ok_or(Refusal::Failed)?;
+        // It locks nothing, and an oracle has to get through when many wait. So demand does not matter.
+        let paid = self.pay(asset, request, self.min_bid).ok_or(Refusal::Failed)?;
         let mut used = footprint.iter().map(|(_, slot)| slot).chain(paid.iter().map(|(s, _)| s));
         if used.any(|slot| self.locks.contains(slot)) {
             return Err(Refusal::Locked);
@@ -335,10 +360,19 @@ impl State {
 
     /// Whether the next join may contain this program, as far as this chain is concerned.
     pub fn ready(&self, asset: Asset, request: &Request) -> bool {
+        self.ready_at(asset, request, self.accepted_bid())
+    }
+
+    /// Whether a later join may contain it, once the minimum bid is low enough.
+    pub(crate) fn may_wait(&self, asset: Asset, request: &Request) -> bool {
+        self.ready_at(asset, request, self.min_bid)
+    }
+
+    fn ready_at(&self, asset: Asset, request: &Request, least: u64) -> bool {
         let id = request.id();
         !self.done(&id)
             && self.timely(request)
-            && (self.tries.contains_key(&id) || self.pay(asset, request).is_some())
+            && (self.tries.contains_key(&id) || self.pay(asset, request, least).is_some())
     }
 
     /// Charges a program for the next join. If the other chain left it out before, it has paid.
@@ -350,7 +384,7 @@ impl State {
         let tries = match self.tries.get(&id) {
             Some((tries, _)) => tries + 1,
             None => {
-                self.balances.extend(self.pay(asset, request)?);
+                self.balances.extend(self.pay(asset, request, self.accepted_bid())?);
                 self.keys.learn_owners(request);
                 1
             }
@@ -362,9 +396,11 @@ impl State {
     /// Locks everything that these programs touch on this chain.
     pub(crate) fn lock(&mut self, asset: Asset, programs: Vec<Program>) -> Join {
         self.joined += 1;
+        self.demand.joined(programs.iter().map(|program| &program.request));
         self.locks = programs.iter().flat_map(|p| p.request.slots(asset)).collect();
         let locked = self.locks.iter().map(|slot| (slot.clone(), self.get(slot))).collect();
-        Join { seq: self.joined, programs, locked }
+        let (asks, period) = (self.current_bid(), self.demand.period);
+        Join { seq: self.joined, programs, locked, asks, period }
     }
 
     /// Commits to running these programs in the next merged block, best bid first. If this returns
@@ -415,6 +451,7 @@ impl State {
         }
         self.time = time;
         self.height += 1;
+        self.demand.advance(self.min_bid, time);
         // This chain never runs or joins expired programs again. An open join may still settle its own.
         if self.idle(asset) {
             self.tries.retain(|_, (_, expires)| *expires >= time);

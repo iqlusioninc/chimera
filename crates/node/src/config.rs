@@ -69,7 +69,7 @@ pub struct Market {
     /// Id of the user who may withdraw the fees that the chain collects.
     pub treasurer: Option<String>,
     /// Least that a program has to bid for each balance, reserve or loan it uses, in the chain's
-    /// own asset.
+    /// own asset. Merges have to bid more while many wait.
     pub min_bid: u64,
     /// Least fee for a payment, in the chain's own asset.
     pub min_fee: u64,

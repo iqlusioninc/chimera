@@ -1,13 +1,14 @@
 //! Records random blocks and merges, including invalid ones. `proofs/check.sh` replays the record
 //! through the Lean model, so that the model and this crate cannot drift apart.
 use crate::{
+    demand::{BUSY, Demand, PERIOD},
     market::Slot,
     merger::{
         Host, Merger,
         tests::{certify, schemes},
         verify_join, verify_merge_with,
     },
-    state::{KEEP_SPENT, State},
+    state::State,
     tx::{
         Asset, Block, Claim, Fee, Join, MAX_EXPIRY, Merge, Op, Request, Scheme, Transfer,
         User as _, UserId,
@@ -20,6 +21,7 @@ use commonware_consensus::simplex::types::Finalization;
 use commonware_cryptography::{Hasher as _, Sha256, Signer as _, sha256::Digest};
 use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     time::{Duration, SystemTime},
@@ -30,8 +32,9 @@ const ASSETS: [Asset; 2] = [Asset::A, Asset::B];
 /// Requests per world. `proofs/Conform.lean` has the same number.
 const REQUESTS: u64 = 24;
 
-/// Unit of times in milliseconds, so that worlds live long enough to forget finished programs.
-const TICK: u64 = KEEP_SPENT / 3;
+/// Unit of times in milliseconds, so that worlds live long enough for bids to change and to forget
+/// finished programs.
+const TICK: u64 = PERIOD;
 
 /// Certificates are not part of the model, so every claim carries the same one.
 struct Certificate {
@@ -104,7 +107,16 @@ impl<'a> World<'a> {
             let min_bid = r.random_range(0..=1);
             let min_fee = r.random_range(0..=1);
             let key_fee = r.random_range(0..=2);
-            write!(text, " {min_bid} {min_fee} {key_fee}").unwrap();
+            // Few programs fill no block, so the first period has had a join of any size.
+            let demand = Demand {
+                bid: r.random_range(0..=4),
+                before: r.random_range(0..=4),
+                joins: 1,
+                bytes: r.random_range(0..=2 * BUSY),
+                ..Demand::NONE
+            };
+            let Demand { bid, before, joins, bytes, .. } = demand;
+            write!(text, " {min_bid} {min_fee} {key_fee} {bid} {before} {joins} {bytes}").unwrap();
             let mut balances = BTreeMap::new();
             for key in &keys {
                 // Some accounts are nearly full, so that payments to them overflow.
@@ -115,6 +127,7 @@ impl<'a> World<'a> {
             }
             let mut state = State::new(balances);
             state.min_bid = min_bid;
+            state.demand = demand;
             state.min_fee = min_fee;
             state.key_fee = key_fee;
             state
@@ -229,7 +242,7 @@ impl<'a> World<'a> {
             Some(fee) => out.extend([1, self.index(&fee.payer), fee.bid_a, fee.bid_b]),
             None => out.push(0),
         }
-        out.push(request.expires);
+        out.extend([request.expires, request.room() as u64]);
         // Whose signatures are valid. Signing again gives the same signature.
         let all: Vec<_> = self.keys.iter().collect();
         let Request { ops, nonce, fee, expires, .. } = request.clone();
@@ -252,6 +265,7 @@ impl<'a> World<'a> {
         }
         out.push(join.locked.len() as u64);
         out.extend(join.locked.iter().flat_map(|(a, v)| [self.slot(a), *v]));
+        out.extend([join.asks, join.period]);
         out
     }
 
@@ -289,6 +303,8 @@ impl<'a> World<'a> {
         out.extend(accounts.iter().map(|a| state.nonce(a)));
         out.extend(accounts.iter().map(|a| u64::from(state.keys().contains(a))));
         out.extend([state.joined, state.closed[0], state.closed[1], state.get(&Slot::Fees)]);
+        let Demand { bid, before, period, joins, bytes } = state.demand;
+        out.extend([bid, before, period, joins, bytes]);
         for id in self.requests.iter().map(Request::id) {
             let tries = state.tries.get(&id).map_or(0, |(tries, _)| *tries);
             out.extend([u64::from(tries), u64::from(state.done(&id))]);
@@ -414,6 +430,11 @@ impl<'a> World<'a> {
         }
         if let Some(state) = result {
             self.saw("block accepted");
+            match state.demand.bid.cmp(&state.demand.before) {
+                Ordering::Greater => self.saw("bid rose"),
+                Ordering::Less => self.saw("bid fell"),
+                Ordering::Equal => {}
+            }
             let before = &self.states[chain.index()].tries;
             let gone = before.iter().filter(|(id, _)| !state.tries.contains_key(id));
             if gone.filter(|(id, _)| !state.done(id)).count() > 0 {
@@ -570,7 +591,7 @@ fn trace() {
             *coverage.entry(what).or_default() += count;
         }
     }
-    let cases = coverage.len() == 22 && coverage.values().all(|n| *n >= 50);
+    let cases = coverage.len() == 24 && coverage.values().all(|n| *n >= 50);
     assert!(cases, "the traces miss cases: {coverage:?}");
     if let Some(dir) = std::env::var_os("CHIMERA_TRACE_DIR") {
         std::fs::write(std::path::Path::new(&dir).join("merges"), text).unwrap();

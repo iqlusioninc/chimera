@@ -144,9 +144,9 @@ theorem transfers_spec {c : Chain} (l : List (Transfer n)) {s s' : State n}
 theorem pay_spec {c : Chain} {s s' : State n} {r : Request n} (h : s.pay c r = some s') :
     s'.openJoin = s.openJoin ∧ s'.laneHeight = s.laneHeight ∧ s'.joined = s.joined ∧
       s'.closed = s.closed ∧ s'.spent = s.spent ∧ s'.supply = s.supply ∧ s'.tries = s.tries ∧
-      s'.minBid = s.minBid ∧ s'.keyFee = s.keyFee ∧
+      s'.acceptedBid = s.acceptedBid ∧ s'.keyFee = s.keyFee ∧
       s'.fees + s.keyFee * s.keys = s.fees + r.cost c + s.keyFee * s'.keys ∧
-      s.minBid ≤ r.bid c := by
+      s.acceptedBid ≤ r.bid c := by
   have keys := keyFees_eq s r.owns
   simp only [State.pay] at h
   split at h
@@ -184,7 +184,7 @@ theorem admitAll_spec {c : Chain} (rs : List (Request n)) {s s' : State n} {ps :
       s'.keyFee = s.keyFee ∧ ps.map (·.request) = rs ∧ (∀ r ∈ rs, r.verify = true ∧ r.id ∉ s.spent) ∧
       ((rs.map (·.id)).Nodup → 
         s'.fees + s.keyFee * s.keys = s.fees + newCost c s.tries rs + s.keyFee * s'.keys ∧
-        ∀ r ∈ rs, r.id ∈ s.tries ∨ s.minBid ≤ r.bid c) := by
+        ∀ r ∈ rs, r.id ∈ s.tries ∨ s.acceptedBid ≤ r.bid c) := by
   induction rs generalizing s ps with
   | nil =>
     simp only [State.admitAll, Option.some.injEq, Prod.mk.injEq] at h
@@ -214,10 +214,10 @@ theorem admitAll_spec {c : Chain} (rs : List (Request n)) {s s' : State n} {ps :
     obtain ⟨a1, a2, a3, a4, a5, a6, k, a7, a8, a9⟩ := ih hv
     have hpay : w.openJoin = s.openJoin ∧ w.laneHeight = s.laneHeight ∧ w.joined = s.joined ∧
         w.closed = s.closed ∧ w.spent = s.spent ∧ w.supply = s.supply ∧ w.tries = s.tries ∧
-        w.minBid = s.minBid ∧ w.keyFee = s.keyFee ∧
+        w.acceptedBid = s.acceptedBid ∧ w.keyFee = s.keyFee ∧
         w.fees + s.keyFee * s.keys =
           s.fees + (if s.tries.contains r.id then 0 else r.cost c) + s.keyFee * w.keys ∧
-        (r.id ∈ s.tries ∨ s.minBid ≤ r.bid c) := by
+        (r.id ∈ s.tries ∨ s.acceptedBid ≤ r.bid c) := by
       split at hw
       · rename_i h0
         have h0 := List.count_eq_zero.mp h0
@@ -257,7 +257,9 @@ theorem admitAll_spec {c : Chain} (rs : List (Request n)) {s s' : State n} {ps :
         · exact b10
         · have := g x hx
           simp only [List.mem_cons, ne x hx, false_or] at this
-          rw [b7, b8] at this; exact this
+          rcases this with t | t
+          · exact .inl (b7 ▸ t)
+          · exact .inr (b8 ▸ (show w.acceptedBid ≤ _ from t))
 
 theorem pay_time {c : Chain} {s s' : State n} {r : Request n} (h : s.pay c r = some s') :
     s'.time = s.time := by
@@ -365,7 +367,7 @@ theorem join_spec {c : Chain} {s s' : State n} {rs : List (Request n)} {j : Join
       (∀ p ∈ j.locked, s'.balance p.1 = p.2) ∧ (∀ id ∈ ids j.programs, id ∉ s.spent) ∧
       s'.keyFee = s.keyFee ∧
       s'.fees + s.keyFee * s.keys = s.fees + newCost c s.tries rs + s.keyFee * s'.keys ∧
-      ∀ r ∈ rs, r.id ∈ s.tries ∨ s.minBid ≤ r.bid c := by
+      ∀ r ∈ rs, r.id ∈ s.tries ∨ s.acceptedBid ≤ r.bid c := by
   simp only [State.join] at h
   split at h
   · simp at h

@@ -89,10 +89,16 @@ Locking is not free. Each chain charges for the locks on its side, in its own as
 
 - A program names a payer, who signs it too, and a bid for each chain. It pays the bid times the number of
   balances, reserves, loans and prices it uses there. Each chain has a minimum bid (`min_bid`).
+- That minimum rises with demand. If the joins of 10 seconds were more than half full on average, it rises
+  by an eighth, otherwise it falls by an eighth. It is never below `min_bid`, and stays 0 if that is 0.
+  Programs that bid less wait until it falls. If it changes between the two chains' joins, a chain still
+  accepts what was enough in the last 10 seconds. The client looks up the minimum, and bids a quarter
+  more while it is raised.
 - A chain charges when it joins, before anyone knows whether the program will succeed. **It keeps the
   fee if the program fails.** So useless requests cost as much as useful ones,
   and a program whose payer has too little locks nothing.
-- Programs that need only one chain pay the same way.
+- Programs that need only one chain pay the same way, but always at `min_bid`. They lock nothing, and an
+  oracle has to get through when many programs wait.
 - Plain payments cost a fee that the payer signs, at least the chain's `min_fee`. When a block is full,
   higher fees go first. Validators only queue payments that the payer can afford, at most 64 for each
   account.
@@ -385,9 +391,13 @@ after 0.3 s instead of 1.8 s.
   that contains a join.
 - Merged blocks run one at a time, and each chain's join locks its accounts until a merged block closes it.
   While a partner is down, that takes several rounds, and programs that arrive meanwhile wait.
-- Whoever pays can still hold a pool or a price for one merged block at a time. The minimum bid, the
-  minimum fee and the price of a key are fixed when a network starts. They do not rise with demand, so
-  they have to be high enough.
+- Whoever pays can still hold a pool or a price for one merged block at a time. The minimum bid
+  rises when joins fill up, but not if a few small programs keep asking for the same pool. The minimum
+  fee and the price of a key are fixed when a network starts. So all of them have to be high enough.
+- The minimum bid takes about a minute of full joins to double. A leader can raise it with programs of its
+  own, but pays for them.
+- A program that bids less than the partner's `min_bid` can pay the first chain for nothing. So can one that
+  bids just enough, if both chains join at once while a minimum changes.
 - One key per chain can withdraw all its fees, and it cannot be replaced. Nothing pays validators
   automatically.
 - A program pays even if it fails because one chain refuses it, or because three merges were aborted. That

@@ -58,6 +58,8 @@ pub struct ChainStatus {
     pub height: u64,
     /// Time of the last block, in milliseconds since 1970.
     pub time: u64,
+    /// Least bid for a merge now. Rises while many wait, but never below the network's `min_bid`.
+    pub current_bid: u64,
     /// Whether the chain has joined a merge that is not decided.
     pub joining: bool,
     /// Merged blocks applied.
@@ -135,6 +137,7 @@ fn status(validator: &Validator) -> Status {
         let status = ChainStatus {
             height: state.height,
             time: state.time,
+            current_bid: state.current_bid(),
             joining: !state.idle(chain.into()),
             merged_height: state.lane_height,
             synced_height: base.synced(),

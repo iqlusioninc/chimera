@@ -32,7 +32,8 @@ instance : DecidableEq (Id n) :=
   have : DecidableEq (Nat × Option (Fin n) × Nat × Nat × Nat) := inferInstance
   instDecidableEqProd
 
-/-- `Request`, with its `Fee`. Without a payer, Rust counts the bids as zero. -/
+/-- `Request`, with its `Fee`. Without a payer, Rust counts the bids as zero. `room` is `Request::room`,
+which the model cannot compute. -/
 structure Request (n : Nat) where
   ops : List (Op n)
   nonce : Nat
@@ -40,6 +41,7 @@ structure Request (n : Nat) where
   bidA : Nat
   bidB : Nat
   expires : Nat
+  room : Nat
   signers : List (Fin n)
 deriving DecidableEq
 
@@ -127,6 +129,8 @@ structure Join (n : Nat) where
   seq : Nat
   programs : List (Program n)
   locked : List (Fin n × Nat)
+  asks : Nat
+  period : Nat
 deriving DecidableEq
 
 /-- The balance a join promises for an account. -/
@@ -233,6 +237,32 @@ structure Block (n : Nat) where
   transfers : List (Transfer n)
   join : Option (Join n)
 
+/-- `Demand`. -/
+structure Demand where
+  bid : Nat
+  before : Nat
+  period : Nat
+  joins : Nat
+  bytes : Nat
+
+/-- `PERIOD`. -/
+def period : Nat := 10000
+
+/-- `BUSY`. -/
+def busy : Nat := 393216
+
+/-- `Demand::step`. -/
+def Demand.step (least : Nat) (d : Demand) : Demand :=
+  let bid := max d.bid least
+  let change := (bid + 7) / 8
+  ⟨if d.joins * busy < d.bytes then min maxU64 (bid + change) else max least (bid - change),
+    bid, d.period + 1, 0, 0⟩
+
+/-- `Demand::advance`, for a number of periods. Rust stops early if nothing changes any more. -/
+def Demand.advance (least : Nat) (d : Demand) : Nat → Demand
+  | 0 => d
+  | k + 1 => (d.step least).advance least k
+
 /-- `State`. Rust only keeps the locked slots of the open join, and counts `tries`. -/
 structure State (n : Nat) where
   balance : Fin n → Nat
@@ -250,10 +280,12 @@ structure State (n : Nat) where
   keyFee : Nat
   known : Fin n → Bool
   time : Nat
+  demand : Demand
 
 /-- `State::new`. -/
 def State.new (balance : Fin n → Nat) (minBid minFee keyFee : Nat) : State n :=
-  ⟨balance, none, 0, 0, 0, fun _ => 0, [], [], fun _ => 0, 0, minBid, minFee, keyFee, fun _ => false, 0⟩
+  ⟨balance, none, 0, 0, 0, fun _ => 0, [], [], fun _ => 0, 0, minBid, minFee, keyFee, fun _ => false, 0,
+    ⟨0, 0, 0, 0, 0⟩⟩
 
 def update {α : Type} (f : Fin n → α) (a : Fin n) (x : α) : Fin n → α :=
   fun i => if i = a then x else f i
@@ -288,9 +320,15 @@ def State.transfer (c : Chain) (s : State n) (t : Transfer n) : Option (State n)
 /-- `State::price`. -/
 def State.price (c : Chain) (s : State n) (r : Request n) : Nat := r.cost c + s.keyFees r.owns
 
-/-- `State::pay`, and learning the keys. -/
+/-- `State::current_bid`. -/
+def State.currentBid (s : State n) : Nat := max s.demand.bid s.minBid
+
+/-- `State::accepted_bid`. -/
+def State.acceptedBid (s : State n) : Nat := max (min s.currentBid s.demand.before) s.minBid
+
+/-- `State::pay` for a join, and learning the keys. -/
 def State.pay (c : Chain) (s : State n) (r : Request n) : Option (State n) :=
-  if r.bid c < s.minBid || maxU64 < s.price c r then none
+  if r.bid c < s.acceptedBid || maxU64 < s.price c r then none
   else if s.price c r = 0 then some (s.learn r.owns)
   else match r.payer with
     | none => none
@@ -329,8 +367,13 @@ def State.join (c : Chain) (s : State n) (rs : List (Request n)) : Option (State
     | none => none
     | some (s, ps) =>
       let locked := ((List.finRange n).filter (used ps c)).map fun a => (a, s.balance a)
-      let j : Join n := ⟨s.joined + 1, ps, locked⟩
-      some ({ s with openJoin := some j, joined := s.joined + 1 }, j)
+      let j : Join n := ⟨s.joined + 1, ps, locked, s.currentBid, s.demand.period⟩
+      some ({ s with
+        openJoin := some j
+        joined := s.joined + 1
+        demand := { s.demand with
+          joins := s.demand.joins + 1
+          bytes := s.demand.bytes + (rs.map (·.room)).sum } }, j)
 
 /-- The loop body in `State::settle`. -/
 def State.apply (c : Chain) (s : State n) (r : Resolution n) : State n :=
@@ -371,6 +414,7 @@ def State.begin (c : Chain) (s : State n) (time : Nat) : State n :=
   { s with
     height := s.height + 1
     time
+    demand := s.demand.advance s.minBid (time / period - s.demand.period)
     tries := if s.joined = s.closed c then s.tries.filter (!Id.expired time ·) else s.tries
     spent := s.spent.filter (!Id.expired (time - keepSpent) ·) }
 

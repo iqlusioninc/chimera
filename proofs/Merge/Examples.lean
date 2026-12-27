@@ -6,21 +6,21 @@ namespace Merge.Examples
 open HPaxos (Chain)
 
 /-- Account 0 pays 100 on chain A for 90 on chain B, and 2 per account in fees on each chain. -/
-def swap : Request 3 := ⟨[.move .A 0 1 100, .move .B 1 0 90], 7, some 2, 2, 2, 5, [0, 1, 2]⟩
+def swap : Request 3 := ⟨[.move .A 0 1 100, .move .B 1 0 90], 7, some 2, 2, 2, 5, 0, [0, 1, 2]⟩
 
 /-- Account 0 pays 950 more, which it does not have any more by then. -/
-def greedy : Request 3 := ⟨[.move .A 0 1 950, .move .B 1 0 1], 8, some 2, 1, 1, 5, [0, 1, 2]⟩
+def greedy : Request 3 := ⟨[.move .A 0 1 950, .move .B 1 0 1], 8, some 2, 1, 1, 5, 0, [0, 1, 2]⟩
 
 /-- Only chain A joins this one. -/
-def alone : Request 3 := ⟨[.move .A 1 0 1, .move .B 1 0 1], 9, some 2, 1, 1, 5, [0, 1, 2]⟩
+def alone : Request 3 := ⟨[.move .A 1 0 1, .move .B 1 0 1], 9, some 2, 1, 1, 5, 0, [0, 1, 2]⟩
 
 def balance : Chain → Fin 3 → Nat
   | .A => fun i => [1000, 0, 10][i]
   | .B => fun i => [0, 1000, 10][i]
 
 def join : Chain → Join 3
-  | .A => ⟨1, [⟨swap, false⟩, ⟨greedy, false⟩, ⟨alone, false⟩], [(0, 1000), (1, 0)]⟩
-  | .B => ⟨1, [⟨swap, false⟩, ⟨greedy, false⟩], [(0, 0), (1, 1000)]⟩
+  | .A => ⟨1, [⟨swap, false⟩, ⟨greedy, false⟩, ⟨alone, false⟩], [(0, 1000), (1, 0)], 1, 0⟩
+  | .B => ⟨1, [⟨swap, false⟩, ⟨greedy, false⟩], [(0, 0), (1, 1000)], 1, 0⟩
 
 /-- Each chain joins in its first block and applies the merge in its second. -/
 def past (c : Chain) : List (Block 3) := [⟨c, 0, 0, [], some (join c)⟩]

@@ -546,6 +546,10 @@ record!(
         programs: Vec<Program> = (RangeCfg::from(1..=MAX_ITEMS), ()),
         /// What the programs touch on this chain and its values at the lock, in order.
         locked: Vec<(Slot, u64)> = (RangeCfg::from(1..=MAX_SLOTS), ((), ())),
+        /// The minimum bid of the chain then. It accepts this much until its next join.
+        asks: u64 = (),
+        /// The period of [`demand`](crate::demand) then.
+        period: u64 = (),
     }
 );
 
@@ -790,6 +794,12 @@ impl Request {
     /// What it pays a chain, whether it succeeds or not. `None` if that is more than any balance.
     pub fn cost(&self, chain: Asset) -> Option<u64> {
         self.bid(chain).checked_mul(self.slots(chain).count() as u64)
+    }
+
+    /// Bytes that it takes up in a join, at most. Each slot adds its value there. The same on both chains,
+    /// unlike the number of slots.
+    pub fn room(&self) -> usize {
+        self.encode_size() + 48 * self.footprint().len()
     }
 
     /// Its place among others, best first. Both chains use the same order: the bid on chain A, then

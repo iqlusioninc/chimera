@@ -61,7 +61,7 @@ pub const MAX_MESSAGE: usize = 2 * MAX_PAYLOAD;
 const MAX_BODY: usize = MAX_PAYLOAD / 3;
 /// Part of that which payments and single-chain programs leave to waiting programs for both chains, if
 /// a join is due. It is the same on both chains, so that they have room for the same programs.
-const JOIN_BODY: usize = MAX_BODY / 4 * 3;
+pub(crate) const JOIN_BODY: usize = MAX_BODY / 4 * 3;
 /// Ancestors sent along with a requested block, to speed up catching up.
 const FETCH_BLOCKS: usize = 64;
 /// Blocks kept that arrived before consensus mentioned them.
@@ -611,6 +611,11 @@ impl Ledger {
             ours.sort_by_cached_key(urgency);
             let known = requests.iter().filter(|(rank, _)| !missed.contains_key(&rank.2));
             ours.extend(known.map(|(_, request)| *request).filter(|r| lead && r.local().is_none()));
+            // The partner may answer in the next period, so only start what bids enough for this one.
+            // And only what the partner accepts, or else it costs the program one of its tries.
+            ours.retain(|request| {
+                state.asks_for(asset, request) && history.enough(asset.other(), request, time)
+            });
             // Keep room for them.
             let (mut reserved, mut count) = (0, 0);
             for request in if theirs.is_empty() { &ours } else { &theirs } {
@@ -618,7 +623,7 @@ impl Ledger {
                     break;
                 }
                 if state.ready(asset, request) {
-                    reserved = JOIN_BODY.min(reserved + room(request));
+                    reserved = JOIN_BODY.min(reserved + request.room());
                     count += 1;
                 }
             }
@@ -675,7 +680,7 @@ impl Ledger {
                     for request in candidates {
                         if programs.len() < MAX_ITEMS
                             && state.ready(asset, request)
-                            && fits(room(request), MAX_BODY)
+                            && fits(request.room(), MAX_BODY)
                         {
                             programs.extend(state.admit(asset, request));
                         }
@@ -926,14 +931,8 @@ impl Ledger {
     }
 }
 
-/// Bytes that a program takes up in a join, at most. Each slot adds its value there. The same on both
-/// chains, unlike the number of slots.
-fn room(request: &Request) -> usize {
-    request.encode_size() + 48 * request.footprint().len()
-}
-
 /// Whether to keep a request for a later block. Programs that a single chain would refuse have to be
-/// sent again, and so do those that cannot pay. Otherwise they would pile up.
+/// sent again, and so do those that cannot pay. Otherwise they would pile up. The minimum bid may fall.
 fn pending(state: &State, asset: Asset, request: &Request, now: u64) -> bool {
     // The next block has the time of the clock. The last one may be much older, if the chain is new or
     // was down.
@@ -945,7 +944,7 @@ fn pending(state: &State, asset: Asset, request: &Request, now: u64) -> bool {
             Err(refusal) => matches!(refusal, Refusal::Locked | Refusal::Early),
             Ok(_) => true,
         },
-        None => request.early(state.time) || state.ready(asset, request),
+        None => request.early(state.time) || state.may_wait(asset, request),
     }
 }
 
@@ -1294,6 +1293,7 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::demand::{BUSY, Demand, PERIOD};
     use crate::market::Slot;
     use crate::merger::{
         Host,
@@ -1569,6 +1569,109 @@ mod tests {
         extend(&mut ledger, 1);
         assert!(ledger.blocks[&ledger.finalized].calls.is_empty());
         assert!(ledger.requests.contains_key(&payment(2, 1).id()));
+    }
+
+    /// While many programs wait, a low bid waits for the minimum to fall. But if the partner joined
+    /// when less was enough, this chain still does.
+    #[test]
+    fn low_bids_wait_while_demand_is_high() {
+        let clock = Arc::new(Mutex::new(100 * PERIOD));
+        let (time, mut ledger) = (clock.clone(), self::ledger());
+        let host = Host {
+            now: Box::new(move || {
+                SystemTime::UNIX_EPOCH + Duration::from_millis(*time.lock().unwrap())
+            }),
+            connect: Box::new(|_| {}),
+            patience: Duration::ZERO,
+        };
+        let verifiers = [Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0));
+        ledger.merger = Merger::new(host, verifiers, Sha256::hash(&[b"lane"]));
+        let state = ledger.states.get_mut(&genesis(Chain::A)).unwrap();
+        state.min_bid = 1;
+        state.demand = Demand { bid: 4, before: 2, period: 100, joins: 0, bytes: 0 };
+        let sign = |nonce, bid| {
+            let keys = [50, 51].map(PrivateKey::from_seed);
+            let fee = Some(Fee { payer: keys[0].id(), bid_a: bid, bid_b: 0 });
+            Request::sign_paid(request(0).ops, nonce, fee, MAX_EXPIRY, &keys.each_ref())
+        };
+        assert!(!ledger.add_request(sign(0, 0)), "never enough");
+        let [lower, low, enough] = [(1, 1), (2, 2), (3, 4)].map(|(nonce, bid)| sign(nonce, bid));
+        assert!(ledger.add_request(lower.clone()) && ledger.add_request(low.clone()));
+        assert_eq!(joined(&next(&mut ledger)), []);
+        assert!(ledger.add_request(enough.clone()));
+        assert_eq!(joined(&next(&mut ledger)), [enough.id()]);
+        ledger.requests.remove(&enough.id());
+
+        let mut partner = self::ledger();
+        partner.merger = ledger.merger.clone();
+        partner.states = ledger.states.clone();
+        partner.merger.submit(claim(Asset::B, &low).encode());
+        assert_eq!(joined(&next(&mut partner)), [low.id()], "enough in the last period");
+        // Whoever only needs this chain does not wait.
+        assert!(ledger.add_request(payment(4, 1)));
+        assert_eq!(next(&mut ledger).calls, [payment(4, 1)]);
+    }
+
+    /// Else the partner leaves it out, and it soon has no tries left.
+    #[test]
+    fn a_program_waits_until_the_partner_accepts_its_bid() {
+        let mut ledger = self::ledger();
+        let host = Host {
+            now: Box::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(100 * PERIOD)),
+            connect: Box::new(|_| {}),
+            patience: Duration::ZERO,
+        };
+        let verifiers = [Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0));
+        ledger.merger = Merger::new(host, verifiers, Sha256::hash(&[b"lane"]));
+        let sign = |nonce, bid_b| {
+            let keys = [50, 51].map(PrivateKey::from_seed);
+            let fee = Some(Fee { payer: keys[0].id(), bid_a: 0, bid_b });
+            Request::sign_paid(request(0).ops, nonce, fee, MAX_EXPIRY, &keys.each_ref())
+        };
+        let picked = |ledger: &mut Ledger, asks, period| {
+            ledger.merger.note_asks(Asset::B, asks, period);
+            joined(&next(ledger))
+        };
+        let [low, enough] = [(1, 3), (2, 4)].map(|(nonce, bid)| sign(nonce, bid));
+        assert!(ledger.add_request(low.clone()));
+        assert_eq!(picked(&mut ledger, 4, 100), []);
+        assert!(ledger.add_request(enough.clone()));
+        assert_eq!(picked(&mut ledger, 4, 100), [enough.id()]);
+        assert!(ledger.requests.contains_key(&low.id()), "it waits");
+        ledger.requests.remove(&enough.id());
+        assert_eq!(picked(&mut ledger, 4, 96), [low.id()], "long ago");
+    }
+
+    #[test]
+    fn low_bids_go_on_when_demand_falls() {
+        let mut state = State::new([50, 51].map(|s| (PrivateKey::from_seed(s).id(), 10)).into());
+        state.min_bid = 1;
+        state.demand = Demand { bid: 4, before: 4, period: 0, joins: 1, bytes: 1 };
+        let program = |bid| {
+            let keys = [50, 51].map(PrivateKey::from_seed);
+            let fee = Some(Fee { payer: keys[0].id(), bid_a: bid, bid_b: 0 });
+            Request::sign_paid(request(0).ops, bid, fee, MAX_EXPIRY, &keys.each_ref())
+        };
+        // Accepted is what was enough in this period or the last.
+        for (period, asked, accepted) in [(0, 4, 4), (1, 3, 3), (2, 2, 2), (3, 1, 1), (9, 1, 1)] {
+            let mut state = state.clone();
+            assert!(state.begin(Asset::A, period * PERIOD));
+            assert_eq!(state.current_bid(), asked, "period {period}");
+            for bid in 0..=4 {
+                let joins = state.clone().join(Asset::A, vec![program(bid)]).is_some();
+                assert_eq!(joins, bid >= accepted, "period {period}, bid {bid}");
+                assert_eq!(state.ready(Asset::A, &program(bid)), joins);
+                assert_eq!(state.may_wait(Asset::A, &program(bid)), bid > 0);
+            }
+        }
+        // A join counts by the size of its programs, and decides about the next period.
+        let join = state.join(Asset::A, vec![program(4)]).unwrap();
+        let size = join.programs[0].request.room() as u64;
+        assert_eq!((state.demand.joins, state.demand.bytes), (2, 1 + size));
+        state.demand.bytes = 2 * BUSY + 1;
+        assert!(state.begin(Asset::A, PERIOD));
+        assert_eq!((state.current_bid(), state.accepted_bid()), (5, 4));
+        assert_eq!(State::decode_cfg(state.encode(), &()).unwrap(), state);
     }
 
     /// A program that only one chain joins cannot run, so a chain joins what its partner did.
