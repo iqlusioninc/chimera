@@ -122,7 +122,7 @@ fn a_failing_step_changes_neither_chain() {
             assert!(world.wait(chain, LIMIT, settled(1)).await);
         }
         for (state, history) in world.views(Chain::A) {
-            assert!(history.resolutions[&1].outcomes.values().eq([&false]));
+            assert!(history.resolutions[&1].outcomes.values().all(|o| !o.ran));
             assert_eq!(state.balance(&u.pool.id()), 1000);
         }
         for (state, _) in world.views(Chain::B) {
@@ -203,7 +203,7 @@ fn overlapping_requests_share_a_lock() {
         let carol = users().carol.id();
         let done = |s: &State, h: &History| {
             let ran = h.resolutions.values().flat_map(|r| r.outcomes.values());
-            ran.filter(|ran| **ran).count() == 4 && s.balance(&carol) == 20 && s.locks.is_empty()
+            ran.filter(|o| o.ran).count() == 4 && s.balance(&carol) == 20 && s.locks.is_empty()
         };
         assert!(world.wait(Chain::B, LIMIT, done).await);
         // The first may go alone, but the others do not wait for each other.
@@ -233,10 +233,8 @@ fn merges_can_leave_out_keys_that_both_chains_know() {
         // Chain B refuses this each time, so chain A gives up on it and it changes nothing.
         let early = arbitrage_known(110, 0, true);
         world.request(&early);
-        let aborted = |s: &State, h: &History| {
-            let ran = h.resolutions.values().find_map(|r| r.outcomes.get(&early.id()));
-            ran == Some(&false) && s.locks.is_empty()
-        };
+        let aborted =
+            |s: &State, h: &History| h.outcome(&early.id()) == Some(false) && s.locks.is_empty();
         assert!(world.wait(Chain::A, LIMIT, aborted).await);
         assert_eq!(world.views(Chain::B)[0].0.balance(&u.carol.id()), 0);
 

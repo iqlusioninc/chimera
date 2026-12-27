@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use chimera_lane::keys::PrivateKey;
 use chimera_merge::{
     market::PRICE_SCALE,
+    state::KEEP_SPENT,
     tx::{Asset, Fee, Op, Request, Transfer, User as _, UserId},
 };
 use commonware_codec::Encode;
@@ -20,6 +21,8 @@ use std::{
 
 /// How long to wait for a program that runs on one chain. If it fails, nobody reports that.
 const LOCAL_LIMIT: Duration = Duration::from_secs(20);
+// Else a validator might forget that the program ran before we ask.
+const _: () = assert!(LOCAL_LIMIT.as_millis() < KEEP_SPENT as u128);
 
 /// An asset on the command line.
 #[derive(Clone, Copy, Debug)]

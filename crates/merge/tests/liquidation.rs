@@ -158,7 +158,7 @@ async fn result(world: &World, request: &Request) -> (bool, u64) {
         assert!(world.wait(chain, LIMIT, |s, _| s.done(&id)).await, "{chain:?}");
     }
     let history = world.views(Chain::A).swap_remove(0).1;
-    let found = history.resolutions.iter().find_map(|(h, r)| Some((*r.outcomes.get(&id)?, *h)));
+    let found = history.resolutions.iter().find_map(|(h, r)| Some((r.outcomes.get(&id)?.ran, *h)));
     found.unwrap()
 }
 

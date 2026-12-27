@@ -429,10 +429,10 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
             context.sleep(Duration::from_millis(25)).await;
             let history = watcher.merger.history(Chain::A);
             for (_, resolution) in history.resolutions.range(seen + 1..) {
-                for (request, ran) in &resolution.outcomes {
+                for (request, outcome) in &resolution.outcomes {
                     if let Some((i, nonce, since)) = open.remove(request) {
                         waits.push(since.elapsed().as_secs_f64());
-                        failed += u64::from(!ran);
+                        failed += u64::from(!outcome.ran);
                         open.extend([ask(i, nonce + 1)]);
                     }
                 }

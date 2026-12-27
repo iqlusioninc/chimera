@@ -105,8 +105,9 @@ Take a chain within its fault limit. Its partner can be faulty as a whole.
 | `locks_are_paid` | When a chain joins, each program that it did not join before pays its bid for every account it uses, at no less than the minimum, and for new keys. |
 | `payments_are_paid` | A chain collects the fee of every payment in a block, and none is below its minimum. |
 | `keys_are_paid` | In every state that a chain can reach, it has collected the price of every key it keeps. |
-| `never_again` | Once a chain has applied the merged block that settles a request, it never joins it again. |
+| `never_again` | Once a chain has applied the merged block that settles a request, it never joins it again, although it forgets it some time after it expired. |
 | `expired_never_joins` | Once a block of a chain is later than a program allows, neither that block nor a later one joins it. |
+| `only_recent_kept` | A chain only remembers finished requests that never expire, or expired at most a minute before its last block. |
 | `can_abort_alone` | A chain's own open join is all it needs for a valid abort. |
 | `lagging_agrees` | Learning more merged blocks never changes accounts already computed. |
 | `lanes_agree` | `cross_agreement` provides the agreement that `merge_is_atomic` assumes. |

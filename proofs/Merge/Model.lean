@@ -357,12 +357,16 @@ def joinStep (c : Chain) (s : State n) : Option (Join n) → Option (State n)
     | none => none
     | some (s, j') => if j' = j then some s else none
 
+/-- `KEEP_SPENT`. -/
+def keepSpent : Nat := 60000
+
 /-- `State::begin`, for a time that is not before the last block's. -/
 def State.begin (c : Chain) (s : State n) (time : Nat) : State n :=
   { s with
     height := s.height + 1
     time
-    tries := if s.joined = s.closed c then s.tries.filter (!Id.expired time ·) else s.tries }
+    tries := if s.joined = s.closed c then s.tries.filter (!Id.expired time ·) else s.tries
+    spent := s.spent.filter (!Id.expired (time - keepSpent) ·) }
 
 /-- `State::execute`. -/
 def State.execute (c : Chain) (h : History n) (s : State n) (b : Block n) : Option (State n) :=

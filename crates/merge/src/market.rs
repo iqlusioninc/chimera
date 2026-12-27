@@ -337,7 +337,7 @@ pub fn execute(ops: &[Op], view: View) -> Option<View> {
 mod tests {
     use super::*;
     use crate::{
-        state::Refusal,
+        state::{KEEP_SPENT, Refusal},
         tx::{Fee, Keys, Request, Transfer, User as _},
     };
     use chimera_lane::keys::PrivateKey;
@@ -819,6 +819,32 @@ mod tests {
         start.closed[0] = 1;
         assert!(start.begin(Asset::A, 1501));
         assert!(start.tries.is_empty() && !start.ready(Asset::A, &merge));
+    }
+
+    #[test]
+    fn finished_programs_are_forgotten_after_they_expire() {
+        let accounts = [[(user(1), 100), (user(2), 100)].into(), BTreeMap::new()];
+        let [mut state, _] = genesis(&accounts, &Default::default()).unwrap();
+        let sign = |expires| {
+            let ops = vec![Op::Require {
+                chain: Asset::A,
+                asset: Asset::A,
+                account: user(2),
+                at_least: 0,
+            }];
+            Request::sign_until(ops, 0, None, expires, &[&key(2)], |_| false)
+        };
+        let [forever, brief] = [None, Some(1000)].map(sign);
+        assert!(state.begin(Asset::A, 1000));
+        assert!(state.call(Asset::A, &forever) && state.call(Asset::A, &brief));
+
+        // Its owner can still ask for a while.
+        assert!(state.begin(Asset::A, 1000 + KEEP_SPENT));
+        assert_eq!(state.preview(Asset::A, &brief), Err(Refusal::Repeated));
+        assert!(state.begin(Asset::A, 1001 + KEEP_SPENT));
+        assert!(!state.done(&brief.id()) && state.done(&forever.id()));
+        assert_eq!(state.preview(Asset::A, &brief), Err(Refusal::Expired));
+        assert!(!state.call(Asset::A, &brief) && !state.call(Asset::A, &forever));
     }
 
     #[test]
