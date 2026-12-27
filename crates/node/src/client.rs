@@ -263,7 +263,7 @@ impl Client {
             return Ok(request);
         }
         ensure!(request.merges(), "only a single chain's program can set a price or withdraw fees");
-        // Either chain may be down. The other one then aborts the merge.
+        // Either chain may be down. The merge then waits for it.
         let results = [Asset::A, Asset::B].map(|chain| self.post(chain, "/merge", &request));
         if results.iter().all(Result::is_err) {
             results.into_iter().collect::<Result<Vec<_>>>()?;
@@ -303,10 +303,17 @@ impl Client {
             results = views.iter().map(|v| v.merges.get(&id).copied()).collect();
             !results.is_empty() && results.iter().all(Option::is_some)
         })
-        .with_context(|| format!("merge {id} is not settled everywhere: {results:?}"))?;
+        .with_context(|| {
+            if results.iter().all(Option::is_none) {
+                return format!(
+                    "merge {id} is still waiting. It can run later without paying again"
+                );
+            }
+            format!("merge {id} is not settled everywhere: {results:?}")
+        })?;
         let executed = results.iter().filter(|r| **r == Some(true)).count();
         match executed {
-            0 => Ok("The merge had no effect: a step failed or it was aborted.".into()),
+            0 => Ok("The merge had no effect: a step failed, or one chain refused it.".into()),
             n if n == results.len() => Ok("The merge took effect on both chains.".into()),
             _ => bail!("validators disagree about merge {id}: {results:?}"),
         }

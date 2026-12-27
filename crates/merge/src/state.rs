@@ -29,7 +29,7 @@ pub struct State {
     pub(crate) closed: [u64; 2],
     /// How often this chain joined programs that are not settled yet. They have paid.
     pub(crate) tries: BTreeMap<Digest, u8>,
-    /// Requests that ran, failed or were aborted.
+    /// Requests that ran or failed.
     pub(crate) spent: BTreeSet<Digest>,
     nonces: BTreeMap<UserId, u64>,
     /// Public keys of everyone who signed something that this chain accepted.
@@ -180,7 +180,7 @@ impl State {
         held.map(|(_, amount)| u128::from(*amount)).sum()
     }
 
-    /// Whether this request ran, failed or was aborted. It then never runs again.
+    /// Whether this request ran or failed. It then never runs again.
     pub fn done(&self, request: &Digest) -> bool {
         self.spent.contains(request)
     }

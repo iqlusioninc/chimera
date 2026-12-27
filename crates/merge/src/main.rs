@@ -72,19 +72,16 @@ fn main() {
         println!("[{:5.1}s] chain B loses its quorum, and another merge is requested", clock());
         world.request(&arbitrage(1));
         world.transfer(Transfer::sign(dave, Asset::A, &id(dave), 1, 0));
-        let aborted =
-            |h: &History| h.height == 2 && h.resolutions[&2].outcomes.values().all(|ran| !ran);
+        let aborted = |h: &History| h.height == 2 && h.resolutions[&2].outcomes.is_empty();
         assert!(world.wait(Chain::A, LIMIT, |s, h| aborted(h) && s.locks.is_empty()).await);
         println!("[{:5.1}s] chain A aborted on its own and unlocked", clock());
 
         for i in 5..8 {
             world.start(i).await;
         }
-        assert!(world.wait(Chain::B, LIMIT, |s, h| aborted(h) && s.locks.is_empty()).await);
-        println!("[{:5.1}s] chain B returned and agrees on the abort", clock());
-        world.request(&arbitrage(2));
         assert!(world.wait(Chain::B, LIMIT, |s, _| s.balance(&carol_paid) == 10).await);
         assert!(world.wait(Chain::A, LIMIT, |s, h| h.height == 3 && s.locks.is_empty()).await);
-        show(&world, "a new merged block succeeds");
+        println!("[{:5.1}s] chain B returned, and the merge succeeds", clock());
+        show(&world, "both applied it");
     });
 }

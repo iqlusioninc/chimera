@@ -186,7 +186,7 @@ async fn merge(State(validator): State<Arc<Validator>>, body: String) -> Reply {
     }
 }
 
-/// Whether a request ran, failed or was aborted, in a finalized block of any of this validator's
+/// Whether a request ran or failed, in a finalized block of any of this validator's
 /// chains.
 async fn done(
     State(validator): State<Arc<Validator>>,
