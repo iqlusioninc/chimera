@@ -798,7 +798,8 @@ impl Ledger {
         self.claims.retain(|seq, _| *seq > state.closed[self.chain.index()]);
         self.transfers
             .retain(|(from, nonce, _), t| *nonce >= state.nonce(from) && state.affords(t));
-        self.requests.retain(|_, request| pending(&state, self.asset, request));
+        let now = self.merger.now();
+        self.requests.retain(|_, request| pending(&state, self.asset, request, now));
         Ok(Some(state))
     }
 
@@ -854,7 +855,8 @@ impl Ledger {
             self.ahead = newer.or_else(|| Some(snapshot.manifest.finalization.clone()));
         }
         self.executed = digest;
-        self.requests.retain(|_, request| pending(&state, self.asset, request));
+        let now = self.merger.now();
+        self.requests.retain(|_, request| pending(&state, self.asset, request, now));
         self.transfers
             .retain(|(from, nonce, _), t| *nonce >= state.nonce(from) && state.affords(t));
         self.proofs.clear();
@@ -905,7 +907,10 @@ impl Ledger {
             Some(chain) => request.verify_local(chain, state.keys()),
             None => request.verify_with(state.keys()),
         };
-        if self.requests.contains_key(&id) || !pending(state, self.asset, &request) || !signed() {
+        if self.requests.contains_key(&id)
+            || !pending(state, self.asset, &request, self.merger.now())
+            || !signed()
+        {
             return false;
         }
         if self.requests.len() >= MAX_POOL {
@@ -929,10 +934,18 @@ fn room(request: &Request) -> usize {
 
 /// Whether to keep a request for a later block. Programs that a single chain would refuse have to be
 /// sent again, and so do those that cannot pay. Otherwise they would pile up.
-fn pending(state: &State, asset: Asset, request: &Request) -> bool {
+fn pending(state: &State, asset: Asset, request: &Request, now: u64) -> bool {
+    // The next block has the time of the clock. The last one may be much older, if the chain is new or
+    // was down.
+    if request.early(now.max(state.time)) {
+        return false;
+    }
     match request.local() {
-        Some(_) => matches!(state.preview(asset, request), Ok(_) | Err(Refusal::Locked)),
-        None => state.ready(asset, request),
+        Some(_) => match state.preview(asset, request) {
+            Err(refusal) => matches!(refusal, Refusal::Locked | Refusal::Early),
+            Ok(_) => true,
+        },
+        None => request.early(state.time) || state.ready(asset, request),
     }
 }
 
@@ -1286,7 +1299,7 @@ mod tests {
         Host,
         tests::{certify, claim, request, schemes},
     };
-    use crate::tx::{Fee, Merge, Op, User as _};
+    use crate::tx::{Fee, MAX_EXPIRY, Merge, Op, User as _};
     use chimera_lane::keys::PrivateKey;
     use chimera_lane::{Application as _, Decided, block_digest};
     use commonware_cryptography::Signer as _;
@@ -1439,7 +1452,7 @@ mod tests {
         let ops = vec![Op::Move { chain, asset, from: user(50), to: user(51), amount: 1 }];
         let fee = Some(Fee { payer: user(50), bid_a: bid, bid_b: bid });
         let keys = [50, 51].map(PrivateKey::from_seed);
-        Request::sign_paid(ops, nonce, fee, &keys.each_ref())
+        Request::sign_paid(ops, nonce, fee, MAX_EXPIRY, &keys.each_ref())
     }
 
     #[test]
@@ -1536,7 +1549,7 @@ mod tests {
         // Two slots each.
         let fee = Some(Fee { payer: users[0], bid_a: 2, bid_b: 0 });
         let keys = [50, 51].map(PrivateKey::from_seed);
-        let merge = Request::sign_paid(request(0).ops, 0, fee, &keys.each_ref());
+        let merge = Request::sign_paid(request(0).ops, 0, fee, MAX_EXPIRY, &keys.each_ref());
         assert!(ledger.add_request(merge.clone()));
         assert!(ledger.add_request(payment(1, 1)));
         assert!(!ledger.add_request(payment(2, 0)), "below the minimum");
@@ -1587,7 +1600,7 @@ mod tests {
             let (from, to) = (pair[0].id(), pair[1].id());
             Op::Move { chain, asset: chain, from, to, amount: 1 }
         });
-        Request::sign(ops.collect(), nonce, &users.iter().collect::<Vec<_>>())
+        Request::sign(ops.collect(), nonce, MAX_EXPIRY, &users.iter().collect::<Vec<_>>())
     }
 
     /// What goes into chain A's next block.
@@ -1662,6 +1675,38 @@ mod tests {
         assert_eq!(check(9001 + MAX_AHEAD), Ok(true), "the time has come");
     }
 
+    /// The first block of a chain, or the first after an outage, comes long after the last one.
+    #[test]
+    fn requests_wait_by_the_clock() {
+        const NOW: u64 = 100 * MAX_EXPIRY;
+        let mut ledger = ledger();
+        let host = Host {
+            now: Box::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(NOW)),
+            connect: Box::new(|_| {}),
+            patience: Duration::ZERO,
+        };
+        let verifiers = [Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0));
+        ledger.merger = Merger::new(host, verifiers, Sha256::hash(&[b"lane"]));
+        assert_eq!(ledger.states[&ledger.finalized].time, 0);
+
+        let keys = [50, 51].map(PrivateKey::from_seed);
+        let merge = request(0).ops;
+        let mut local = merge.clone();
+        local.truncate(1);
+        let sign = |ops: &Vec<Op>, nonce, expires| {
+            Request::sign(ops.clone(), nonce, expires, &keys.each_ref())
+        };
+        let latest = NOW + MAX_EXPIRY;
+        for ops in [&merge, &local] {
+            assert!(!ledger.add_request(sign(ops, 7, latest + 1)), "too far ahead");
+        }
+        let (merge, local) = (sign(&merge, 0, latest), sign(&local, 0, latest));
+        assert!(ledger.add_request(merge.clone()) && ledger.add_request(local.clone()));
+        let block = next(&mut ledger);
+        assert_eq!(joined(&block), [merge.id()]);
+        assert_eq!(block.calls, [local]);
+    }
+
     /// Chain A does not lock accounts for a partner that is down.
     #[test]
     fn a_chain_waits_for_an_absent_partner() {
@@ -1714,7 +1759,7 @@ mod tests {
         assert_eq!(joined(&next(&mut one)), [request(1).id()]);
         // If chain A cannot run what chain B joined, it can join something else.
         for state in one.states.values_mut() {
-            state.spent.insert(request(1).id(), None);
+            state.spent.insert(request(1).id(), MAX_EXPIRY);
         }
         assert_eq!(joined(&next(&mut one)), [request(0).id()]);
         // Chain B itself was not there, so it does not wait for chain A.
@@ -1779,8 +1824,9 @@ mod tests {
         let ops: Vec<_> =
             pairs().flat_map(|(x, y)| [step(Asset::A, x, y), step(Asset::B, y, x)]).collect();
         let signers: Vec<_> = users.iter().collect();
-        let programs: Vec<_> =
-            (0..PROGRAMS).map(|nonce| Request::sign(ops.clone(), nonce, &signers)).collect();
+        let programs: Vec<_> = (0..PROGRAMS)
+            .map(|nonce| Request::sign(ops.clone(), nonce, MAX_EXPIRY, &signers))
+            .collect();
         let payer = PrivateKey::from_seed(99);
         let pay = |nonce| Transfer::sign(&payer, Asset::A, &users[0].id(), 1, nonce);
 

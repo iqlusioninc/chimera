@@ -47,7 +47,8 @@ theorem advance_time (c : Chain) (h : History n) (s : State n) (k d : Nat) :
 
 theorem execute_time {c : Chain} {h : History n} {s s' : State n} {b : Block n}
     (he : s.execute c h b = some s') : s.time ≤ b.time ∧ s'.time = b.time ∧
-      ∀ j, b.join = some j → ∀ id ∈ ids j.programs, id.expired b.time = false := by
+      ∀ j, b.join = some j → ∀ id ∈ ids j.programs,
+        id.expired b.time = false ∧ id.early b.time = false := by
   obtain ⟨m, t, hm, ht, hj, hl⟩ := execute_inv he
   obtain ⟨_, _, rfl⟩ := settle_spec hm
   have a : t.time = b.time := transfers_time _ ht
@@ -57,9 +58,8 @@ theorem execute_time {c : Chain} {h : History n} {s s' : State n} {b : Block n}
 
 theorem expired_later {id : Id n} {t t' : Nat} (h : id.expired t = true) (ht : t ≤ t') :
     id.expired t' = true := by
-  simp only [Id.expired, Option.any_eq_true, decide_eq_true_eq] at h ⊢
-  obtain ⟨e, h1, h2⟩ := h
-  exact ⟨e, h1, by omega⟩
+  simp only [Id.expired, decide_eq_true_eq] at h ⊢
+  omega
 
 theorem run_cons {c : Chain} {h : History n} {s s' : State n} {b : Block n} {l : List (Block n)} :
     run c h s (b :: l) = some s' ↔ ∃ u, s.execute c h b = some u ∧ run c h u l = some s' := by
@@ -78,7 +78,7 @@ theorem expired_not_joined {c : Chain} {h : History n} {l : List (Block n)} {s s
     intro x hx j hj hm
     simp only [List.mem_cons] at hx
     rcases hx with rfl | hx
-    · have := f j hj id hm
+    · have := (f j hj id hm).1
       rw [hb] at this; cases this
     · exact ih hr (e ▸ hb) x hx j hj hm
 
@@ -94,9 +94,25 @@ theorem expired_never_joins {c : Chain} {h : History n} {s last : State n} {b : 
   intro x hx j hj hm
   simp only [List.mem_cons] at hx
   rcases hx with rfl | hx
-  · have := f j hj id hm
+  · have := (f j hj id hm).1
     rw [hi] at this; cases this
   · exact expired_not_joined hr (e ▸ hi) x hx j hj hm
+
+/-- **No program lasts long.** Every program that a chain joins expires at most `maxExpiry` after the
+block. So the chain has to remember it for a limited time only. -/
+theorem joins_expire_soon {c : Chain} {h : History n} {s last : State n} {blocks : List (Block n)}
+    (hr : run c h s blocks = some last) : ∀ x ∈ blocks, ∀ j, x.join = some j →
+      ∀ p ∈ j.programs, x.time ≤ p.request.expires ∧ p.request.expires ≤ x.time + maxExpiry := by
+  induction blocks generalizing s with
+  | nil => simp
+  | cons b l ih =>
+    obtain ⟨u, hu, hr⟩ := run_cons.mp hr
+    intro x hx j hj p hp
+    simp only [List.mem_cons] at hx
+    rcases hx with rfl | hx
+    · have := (execute_time hu).2.2 j hj p.request.id (List.mem_map_of_mem hp)
+      exact ⟨Nat.not_lt.mp (of_decide_eq_false this.1), Nat.not_lt.mp (of_decide_eq_false this.2)⟩
+    · exact ih hr x hx j hj p hp
 
 /-- A chain counts the joins that the merged blocks it applied have closed. -/
 def Counts (h : History n) (s : State n) : Prop :=
@@ -130,7 +146,7 @@ theorem execute_spec' {c : Chain} {h : History n} {s s' : State n} {b : Block n}
     refine ⟨a.trans (by rw [cl]), fun id hi hs => ?_⟩
     rcases kept id hs with k | k
     · exact d id hi k
-    · have := e3 j hjb id hi
+    · have := (e3 j hjb id hi).1
       rw [k] at this; cases this
 
 theorem run_append {c : Chain} {h : History n} {s s' : State n} {l l' : List (Block n)} :
@@ -423,7 +439,7 @@ theorem never_again {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat} {l
   (((run_spec (run_spec (counts_new _ _ _ _ _) hr).1 hl).2 x hx).2 j hj).2 id hi hs
 
 /-- **Finished requests are forgotten.** In every state that a chain can reach, it only remembers
-those that never expire, or did so at most `keepSpent` before its last block. -/
+those that expired at most `keepSpent` before its last block, or did not yet. -/
 theorem only_recent_kept {c : Chain} {h : History n} {balance : Fin n → Nat} {bid fee key : Nat}
     {blocks : List (Block n)} {s : State n}
     (hr : run c h (.new balance bid fee key) blocks = some s) :

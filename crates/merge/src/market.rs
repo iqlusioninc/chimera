@@ -338,7 +338,7 @@ mod tests {
     use super::*;
     use crate::{
         state::{KEEP_SPENT, Refusal},
-        tx::{Fee, Keys, Request, Transfer, User as _},
+        tx::{Fee, Keys, MAX_EXPIRY, Request, Transfer, User as _},
     };
     use chimera_lane::keys::PrivateKey;
     use commonware_codec::{Decode as _, Encode as _};
@@ -373,7 +373,7 @@ mod tests {
             ops: ops.to_vec(),
             nonce: 0,
             fee: None,
-            expires: None,
+            expires: MAX_EXPIRY,
             signatures: Vec::new(),
         };
         let view = request.footprint().into_iter().map(|key| {
@@ -442,7 +442,7 @@ mod tests {
         assert_eq!(states, unhealthy, "a program that fails changes nothing");
 
         let ops = liquidation(80, 100, 84);
-        let request = Request::sign(ops.clone(), 0, &[&key(2)]);
+        let request = Request::sign(ops.clone(), 0, MAX_EXPIRY, &[&key(2)]);
         assert!(request.verify(), "only the liquidator signs");
         assert!(run(&mut states, &ops));
         let [a, b] = &states;
@@ -609,7 +609,7 @@ mod tests {
     #[test]
     fn one_chain_runs_its_own_programs() {
         let [mut state, _] = start();
-        let sign = |ops: Vec<Op>, nonce, seed| Request::sign(ops, nonce, &[&key(seed)]);
+        let sign = |ops: Vec<Op>, nonce, seed| Request::sign(ops, nonce, MAX_EXPIRY, &[&key(seed)]);
         let loan = sign(vec![borrow(80, 100)], 0, 1);
         assert_eq!(loan.local(), Some(Asset::A));
         assert!(!loan.verify(), "nothing to merge");
@@ -624,19 +624,20 @@ mod tests {
         // Only the chain's own oracle sets prices, and never in a merged block.
         let imposter = Op::SetPrice { chain: Asset::A, oracle: user(1), price: 1 };
         assert!(!state.call(Asset::A, &sign(vec![imposter.clone()], 0, 1)));
-        let both = Request::sign(vec![price(1), imposter], 0, &[&key(1), &key(9)]);
+        let both = Request::sign(vec![price(1), imposter], 0, MAX_EXPIRY, &[&key(1), &key(9)]);
         assert!(!state.call(Asset::A, &both));
         assert!(state.call(Asset::A, &sign(vec![price(840_000)], 0, 9)));
         assert_eq!(state.get(&Slot::Price), 840_000);
         // Naming the oracle is not enough, even if someone else signs and pays.
         let fee = Some(Fee { payer: user(1), bid_a: 0, bid_b: 0 });
-        let mut forged = Request::sign_paid(vec![price(1)], 1, fee, &[&key(1), &key(9)]);
+        let mut forged =
+            Request::sign_paid(vec![price(1)], 1, fee, MAX_EXPIRY, &[&key(1), &key(9)]);
         let oracle = forged.owners().iter().position(|owner| *owner == user(9)).unwrap();
         forged.signatures.remove(oracle);
         assert!(!state.call(Asset::A, &forged));
         let mut ops = liquidation(80, 100, 84);
         ops.insert(0, price(1));
-        assert!(!Request::sign(ops, 0, &[&key(2), &key(9)]).verify());
+        assert!(!Request::sign(ops, 0, MAX_EXPIRY, &[&key(2), &key(9)]).verify());
 
         // A merge holds the loan, the market and its price until it is settled.
         let merge = sign(liquidation(80, 100, 84), 0, 2);
@@ -662,7 +663,7 @@ mod tests {
             nonce += 1;
             let ops = vec![Op::Withdraw { chain, treasurer: user(seed), amount }];
             let fee = Some(Fee { payer: user(seed), bid_a: bid, bid_b: bid });
-            Request::sign_paid(ops, nonce, fee, &[&key(seed)])
+            Request::sign_paid(ops, nonce, fee, MAX_EXPIRY, &[&key(seed)])
         };
         let before = state.clone();
         assert!(!state.call(Asset::A, &withdraw(Asset::A, 1, 1, 1)), "someone else");
@@ -685,9 +686,9 @@ mod tests {
         let step = |chain| Op::Withdraw { chain, treasurer: user(8), amount: 0 };
         let balance = |chain| Op::Require { chain, asset: chain, account: user(8), at_least: 0 };
         let both = vec![step(Asset::A), balance(Asset::B)];
-        assert!(!Request::sign(both, 0, &[&key(8)]).verify());
+        assert!(!Request::sign(both, 0, MAX_EXPIRY, &[&key(8)]).verify());
         let both = vec![balance(Asset::A), balance(Asset::B)];
-        assert!(Request::sign(both, 0, &[&key(8)]).verify());
+        assert!(Request::sign(both, 0, MAX_EXPIRY, &[&key(8)]).verify());
 
         let copy = State::decode_cfg(state.encode(), &()).unwrap();
         assert_eq!(copy, state);
@@ -749,7 +750,7 @@ mod tests {
         let program = |payer: u64, nonce| {
             let fee = Some(Fee { payer: user(payer), bid_a: 1, bid_b: 0 });
             let keys = [&key(1), &key(2), &key(4)];
-            Request::sign_paid(vec![step(2), step(4)], nonce, fee, &keys)
+            Request::sign_paid(vec![step(2), step(4)], nonce, fee, MAX_EXPIRY, &keys)
         };
         assert_eq!(state.price(Asset::A, &program(1, 0)), Some(2 + 40));
         assert_eq!(start.price(Asset::A, &program(1, 0)), Some(2 + 60));
@@ -765,7 +766,13 @@ mod tests {
             let there =
                 Op::Require { chain: Asset::B, asset: Asset::B, account: user(4), at_least: 0 };
             let fee = Some(Fee { payer: user(1), bid_a: 1, bid_b: 0 });
-            Request::sign_paid(vec![step(2), there], nonce, fee, &[&key(1), &key(2), &key(4)])
+            Request::sign_paid(
+                vec![step(2), there],
+                nonce,
+                fee,
+                MAX_EXPIRY,
+                &[&key(1), &key(2), &key(4)],
+            )
         };
         let mut batch = vec![both(0), both(1)];
         batch.sort_by_key(Request::rank);
@@ -775,7 +782,7 @@ mod tests {
         // Without a fee nobody pays, so there can be no new keys.
         let mut free = start.clone();
         free.min_bid = 0;
-        let unpaid = Request::sign(vec![step(2)], 0, &[&key(2)]);
+        let unpaid = Request::sign(vec![step(2)], 0, MAX_EXPIRY, &[&key(2)]);
         assert!(!free.call(Asset::A, &unpaid));
         free.key_fee = 0;
         assert!(free.call(Asset::A, &unpaid));
@@ -793,26 +800,34 @@ mod tests {
             let step = |chain, account| Op::Require { chain, asset: chain, account, at_least: 0 };
             let ops = vec![step(Asset::A, user(2)), step(chain, user(2))];
             let fee = Some(Fee { payer: user(1), bid_a: 1, bid_b: 0 });
-            Request::sign_until(ops, 0, fee, expires, &[&key(1), &key(2)], |_| false)
+            Request::sign_known(ops, 0, fee, expires, &[&key(1), &key(2)], |_| false)
         };
         assert!(start.begin(Asset::A, 1000));
         assert!(!start.clone().begin(Asset::A, 999), "time does not go back");
-        for (expires, runs) in [(None, true), (Some(1000), true), (Some(999), false)] {
+        let latest = 1000 + MAX_EXPIRY;
+        let times = [
+            (1000, None),
+            (999, Some(Refusal::Expired)),
+            (latest, None),
+            (latest + 1, Some(Refusal::Early)),
+            (u64::MAX, Some(Refusal::Early)),
+        ];
+        for (expires, refusal) in times {
             let (call, merge) = (sign(Asset::A, expires), sign(Asset::B, expires));
-            let refusal = start.preview(Asset::A, &call).err();
-            assert_eq!(refusal, (!runs).then_some(Refusal::Expired));
+            assert_eq!(start.preview(Asset::A, &call).err(), refusal);
+            let runs = refusal.is_none();
             assert_eq!(start.clone().call(Asset::A, &call), runs);
             assert_eq!(start.ready(Asset::A, &merge), runs);
             assert_eq!(start.clone().join(Asset::A, vec![merge]).is_some(), runs);
         }
 
         // Nobody can change when it expires.
-        let mut later = sign(Asset::B, Some(999));
-        later.expires = Some(2000);
+        let mut later = sign(Asset::B, 999);
+        later.expires = 2000;
         assert!(start.clone().join(Asset::A, vec![later]).is_none());
 
         // A chain keeps the tries of an open join, and then forgets those that are over.
-        let merge = sign(Asset::B, Some(1500));
+        let merge = sign(Asset::B, 1500);
         assert!(start.join(Asset::A, vec![merge.clone()]).is_some());
         assert!(start.begin(Asset::A, 1501));
         assert!(start.tries.contains_key(&merge.id()));
@@ -832,19 +847,19 @@ mod tests {
                 account: user(2),
                 at_least: 0,
             }];
-            Request::sign_until(ops, 0, None, expires, &[&key(2)], |_| false)
+            Request::sign_known(ops, 0, None, expires, &[&key(2)], |_| false)
         };
-        let [forever, brief] = [None, Some(1000)].map(sign);
+        let [later, brief] = [1001, 1000].map(sign);
         assert!(state.begin(Asset::A, 1000));
-        assert!(state.call(Asset::A, &forever) && state.call(Asset::A, &brief));
+        assert!(state.call(Asset::A, &later) && state.call(Asset::A, &brief));
 
         // Its owner can still ask for a while.
         assert!(state.begin(Asset::A, 1000 + KEEP_SPENT));
         assert_eq!(state.preview(Asset::A, &brief), Err(Refusal::Repeated));
         assert!(state.begin(Asset::A, 1001 + KEEP_SPENT));
-        assert!(!state.done(&brief.id()) && state.done(&forever.id()));
+        assert!(!state.done(&brief.id()) && state.done(&later.id()));
         assert_eq!(state.preview(Asset::A, &brief), Err(Refusal::Expired));
-        assert!(!state.call(Asset::A, &brief) && !state.call(Asset::A, &forever));
+        assert!(!state.call(Asset::A, &brief) && !state.call(Asset::A, &later));
     }
 
     #[test]
@@ -886,7 +901,9 @@ mod tests {
         let sign = |ops: &[Op], nonce, known: &[u64]| {
             let known: Vec<_> = known.iter().map(|seed| user(*seed)).collect();
             let keys = [&key(1), &key(2)];
-            Request::sign_known(ops.to_vec(), nonce, None, &keys, |user| known.contains(user))
+            Request::sign_known(ops.to_vec(), nonce, None, MAX_EXPIRY, &keys, |user| {
+                known.contains(user)
+            })
         };
         let both = [step(Asset::A, 1), step(Asset::A, 2), step(Asset::B, 1)];
         assert!(a.clone().join(Asset::A, vec![sign(&both, 0, &[1, 2])]).is_none());

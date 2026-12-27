@@ -84,7 +84,9 @@ fn swap_known(first: u64, pairs: u64, nonce: u64, known: impl Fn(&UserId) -> boo
         [step(Asset::A, a, b), step(Asset::B, b, a)]
     });
     let keys: Vec<_> = users.iter().flatten().collect();
-    Request::sign_known(ops.collect(), nonce, None, &keys, known)
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    let expires = now.as_millis() as u64 + 3_600_000;
+    Request::sign_known(ops.collect(), nonce, None, expires, &keys, known)
 }
 
 fn balances(users: u64) -> BTreeMap<UserId, u64> {

@@ -128,7 +128,7 @@ def request : Parse (Merge.Request n) := do
   let nonce ← next
   let (payer, bidA, bidB) ← if (← next) == 0 then pure (none, 0, 0)
     else pure (some (← account), ← next, ← next)
-  let expires ← if (← next) == 0 then pure none else some <$> next
+  let expires ← next
   return ⟨ops, nonce, payer, bidA, bidB, expires, ← many account⟩
 
 def join : Parse (Merge.Join n) := do
@@ -162,7 +162,7 @@ def showJoin (j : Merge.Join n) : List Nat :=
       | .move c a b x => [0, if c = .A then 0 else 1, a.val, b.val, x]
       | .require c a x => [1, if c = .A then 0 else 1, a.val, x])
     ++ [r.nonce] ++ (match r.payer with | none => [0] | some p => [1, p.val, r.bidA, r.bidB])
-    ++ (match r.expires with | none => [0] | some e => [1, e])
+    ++ [r.expires]
     ++ counted (r.signers.map (·.val))
   j.seq :: counted' (j.programs.map fun p => request p.request ++ [flag p.last])
     ++ counted' (j.locked.map fun p => [p.1.val, p.2])

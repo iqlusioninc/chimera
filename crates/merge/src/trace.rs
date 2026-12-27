@@ -8,7 +8,10 @@ use crate::{
         verify_join, verify_merge_with,
     },
     state::{KEEP_SPENT, State},
-    tx::{Asset, Block, Claim, Fee, Join, Merge, Op, Request, Scheme, Transfer, User as _, UserId},
+    tx::{
+        Asset, Block, Claim, Fee, Join, MAX_EXPIRY, Merge, Op, Request, Scheme, Transfer,
+        User as _, UserId,
+    },
 };
 use chimera_lane::keys::PrivateKey;
 use chimera_lane::{Application as _, Chain, Decided, Key, block_digest};
@@ -175,8 +178,12 @@ impl<'a> World<'a> {
             bid_b: self.r.random_range(0..=3),
         });
         let keys: Vec<_> = self.keys.iter().collect();
-        let expires = self.r.random_ratio(1, 3).then(|| TICK * self.r.random_range(0..40));
-        let mut request = Request::sign_until(ops, nonce, fee, expires, &keys, |_| false);
+        let expires = match self.r.random_range(0..6) {
+            0..=1 => TICK * self.r.random_range(0..40),
+            2 => MAX_EXPIRY + TICK * self.r.random_range(0..40),
+            _ => MAX_EXPIRY,
+        };
+        let mut request = Request::sign_known(ops, nonce, fee, expires, &keys, |_| false);
         if self.r.random_ratio(1, 10) {
             let at = self.r.random_range(0..request.signatures.len());
             request.signatures[at].signature = self.keys[0].sign(b"other", b"message");
@@ -222,11 +229,11 @@ impl<'a> World<'a> {
             Some(fee) => out.extend([1, self.index(&fee.payer), fee.bid_a, fee.bid_b]),
             None => out.push(0),
         }
-        out.extend(request.expires.map_or(vec![0], |expires| vec![1, expires]));
+        out.push(request.expires);
         // Whose signatures are valid. Signing again gives the same signature.
         let all: Vec<_> = self.keys.iter().collect();
         let Request { ops, nonce, fee, expires, .. } = request.clone();
-        let honest = Request::sign_until(ops, nonce, fee, expires, &all, |_| false);
+        let honest = Request::sign_known(ops, nonce, fee, expires, &all, |_| false);
         let owners = request.owners();
         assert_eq!(owners.len(), request.signatures.len());
         let signatures = honest.signatures.iter().zip(&request.signatures);
@@ -315,7 +322,10 @@ impl<'a> World<'a> {
         }
         // Chain A never learns of some requests, so that chain B gives up on them.
         batch.retain(|request| {
-            let usable = !state.done(&request.id()) && !request.expired(time) && request.verify();
+            let usable = !state.done(&request.id())
+                && !request.expired(time)
+                && !request.early(time)
+                && request.verify();
             (chain == Chain::B || request.nonce % 3 != 0) && (usable || self.r.random_ratio(1, 10))
         });
         batch.sort_by_key(Request::rank);
@@ -370,6 +380,9 @@ impl<'a> World<'a> {
         if batch.iter().any(|request| request.expired(time)) {
             self.saw("expired program offered");
         }
+        if batch.iter().any(|request| request.early(time)) {
+            self.saw("program offered too early");
+        }
         let mut join = next.join(asset, batch);
         if let Some(join) = join.as_mut().filter(|_| self.r.random_ratio(1, 15)) {
             match self.r.random_range(0..3) {
@@ -407,7 +420,7 @@ impl<'a> World<'a> {
                 self.saw("tries forgotten");
             }
             for (id, expires) in &self.states[chain.index()].spent.clone() {
-                if expires.is_some_and(|expires| expires < time) {
+                if *expires < time {
                     let kept = state.done(id);
                     self.saw(if kept { "expired id kept" } else { "expired id forgotten" });
                 }
@@ -557,7 +570,7 @@ fn trace() {
             *coverage.entry(what).or_default() += count;
         }
     }
-    let cases = coverage.len() == 21 && coverage.values().all(|n| *n >= 50);
+    let cases = coverage.len() == 22 && coverage.values().all(|n| *n >= 50);
     assert!(cases, "the traces miss cases: {coverage:?}");
     if let Some(dir) = std::env::var_os("CHIMERA_TRACE_DIR") {
         std::fs::write(std::path::Path::new(&dir).join("merges"), text).unwrap();

@@ -25,11 +25,11 @@ inductive Op (n : Nat) where
 deriving DecidableEq
 
 /-- `Request::id`: the program, the nonce, the payer, both bids and when it expires. -/
-abbrev Id (n : Nat) := List (Op n) × Nat × Option (Fin n) × Nat × Nat × Option Nat
+abbrev Id (n : Nat) := List (Op n) × Nat × Option (Fin n) × Nat × Nat × Nat
 
 instance : DecidableEq (Id n) :=
-  have : DecidableEq (Option (Fin n) × Nat × Nat × Option Nat) := inferInstance
-  have : DecidableEq (Nat × Option (Fin n) × Nat × Nat × Option Nat) := inferInstance
+  have : DecidableEq (Option (Fin n) × Nat × Nat × Nat) := inferInstance
+  have : DecidableEq (Nat × Option (Fin n) × Nat × Nat × Nat) := inferInstance
   instDecidableEqProd
 
 /-- `Request`, with its `Fee`. Without a payer, Rust counts the bids as zero. -/
@@ -39,14 +39,20 @@ structure Request (n : Nat) where
   payer : Option (Fin n)
   bidA : Nat
   bidB : Nat
-  expires : Option Nat
+  expires : Nat
   signers : List (Fin n)
 deriving DecidableEq
 
 def Request.id (r : Request n) : Id n := (r.ops, r.nonce, r.payer, r.bidA, r.bidB, r.expires)
 
 /-- `Request::expired`, which only depends on the id. -/
-def Id.expired (time : Nat) (id : Id n) : Bool := id.2.2.2.2.2.any (· < time)
+def Id.expired (time : Nat) (id : Id n) : Bool := decide (id.2.2.2.2.2 < time)
+
+/-- `MAX_EXPIRY`. -/
+def maxExpiry : Nat := 86400000
+
+/-- `Request::early`, which only depends on the id. -/
+def Id.early (time : Nat) (id : Id n) : Bool := decide (time + maxExpiry < id.2.2.2.2.2)
 
 def Op.touches (c : Chain) (a : Fin n) : Op n → Bool
   | .move x s d _ => x == c && (s == a || d == a)
@@ -299,7 +305,7 @@ def maxTries : Nat := 3
 
 /-- `State::admit`. -/
 def State.admit (c : Chain) (s : State n) (r : Request n) : Option (State n × Program n) :=
-  if s.spent.contains r.id || !r.verify || r.id.expired s.time then none
+  if s.spent.contains r.id || !r.verify || r.id.expired s.time || r.id.early s.time then none
   else
     let tries := s.tries.count r.id
     match if tries = 0 then s.pay c r else some s with

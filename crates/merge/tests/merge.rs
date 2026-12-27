@@ -6,7 +6,7 @@ use chimera_merge::{
     merger::History,
     sim::World,
     state::State,
-    tx::{Asset, Op, Request, Transfer, User as _},
+    tx::{Asset, MAX_EXPIRY, Op, Request, Transfer, User as _},
 };
 use commonware_cryptography::Signer as _;
 use commonware_runtime::{
@@ -63,7 +63,7 @@ fn arbitrage_known(price: u64, nonce: u64, known: bool) -> Request {
         step(Asset::B, &u.maker, &u.carol, price),
         step(Asset::B, &u.carol, &u.pool, 105),
     ];
-    Request::sign_known(ops, nonce, None, &[&u.pool, &u.maker, &u.carol], |_| known)
+    Request::sign_known(ops, nonce, None, MAX_EXPIRY, &[&u.pool, &u.maker, &u.carol], |_| known)
 }
 
 fn run<F: Future<Output = ()>>(seed: u64, test: impl FnOnce(Context) -> F) {
@@ -164,9 +164,9 @@ fn only_locked_accounts_wait_for_a_dead_partner() {
         // This one does not wait that long.
         let now = context.current().duration_since(SystemTime::UNIX_EPOCH).unwrap();
         let Request { ops, .. } = arbitrage(110, 2);
-        let expires = Some(now.as_millis() as u64 + 60_000);
+        let expires = now.as_millis() as u64 + 60_000;
         let keys = [&u.pool, &u.maker, &u.carol];
-        let brief = Request::sign_until(ops, 2, None, expires, &keys, |_| false);
+        let brief = Request::sign_known(ops, 2, None, expires, &keys, |_| false);
         world.request(&brief);
         for _ in 0..60 {
             context.sleep(Duration::from_secs(5)).await;
@@ -269,7 +269,7 @@ fn a_program_needs_every_owner_and_both_chains() {
     assert!(!altered.verify(), "signatures cover the terms");
     let (from, to) = (u.pool.id(), u.carol.id());
     let one_sided = vec![Op::Move { chain: Asset::A, asset: Asset::A, from, to, amount: 1 }];
-    assert!(!Request::sign(one_sided, 0, &[&u.pool, &u.carol]).verify());
+    assert!(!Request::sign(one_sided, 0, MAX_EXPIRY, &[&u.pool, &u.carol]).verify());
 }
 
 /// Power loss on every machine at once, at many points around a merge. Whatever was not made

@@ -8,7 +8,7 @@ use chimera_lane::keys::PrivateKey;
 use chimera_merge::{
     market::PRICE_SCALE,
     state::KEEP_SPENT,
-    tx::{Asset, Fee, Op, Request, Transfer, User as _, UserId},
+    tx::{Asset, Fee, MAX_EXPIRY, Op, Request, Transfer, User as _, UserId},
 };
 use commonware_codec::Encode;
 use commonware_formatting::hex;
@@ -21,6 +21,8 @@ use std::{
 
 /// How long to wait for a program that runs on one chain. If it fails, nobody reports that.
 const LOCAL_LIMIT: Duration = Duration::from_secs(20);
+/// Largest `expires_in`. Chains allow an hour more, in case their clocks are behind.
+const MAX_EXPIRES_IN: u64 = MAX_EXPIRY / 1000 - 3600;
 // Else a validator might forget that the program ran before we ask.
 const _: () = assert!(LOCAL_LIMIT.as_millis() < KEEP_SPENT as u128);
 
@@ -59,8 +61,8 @@ pub struct FeeArgs {
     /// The same for chain B.
     #[arg(long)]
     pub bid_b: Option<u64>,
-    /// Seconds after which no chain starts the program any more. 0 if it may wait forever.
-    #[arg(long, default_value_t = 600)]
+    /// Seconds after which no chain starts the program any more, at most 23 hours.
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=MAX_EXPIRES_IN))]
     pub expires_in: u64,
 }
 
@@ -252,13 +254,8 @@ impl Client {
         let steps = ops.iter().map(|text| self.op(text.as_ref())).collect::<Result<_>>()?;
         // Signs only for those who have to agree.
         let least = |chain| self.network.markets.get(name(chain)).map_or(0, |m| m.min_bid);
-        let expires = match fee.expires_in {
-            0 => None,
-            seconds => {
-                let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis();
-                Some((now as u64).saturating_add(seconds.saturating_mul(1000)))
-            }
-        };
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis();
+        let expires = (now as u64).saturating_add(fee.expires_in.saturating_mul(1000));
         let fee = Fee {
             payer: self.public(&fee.payer)?,
             bid_a: fee.bid_a.unwrap_or(least(Asset::A)),
@@ -270,7 +267,7 @@ impl Client {
         let known = self.known(chains);
         let known = |user: &UserId| known.contains(&hex(&user.encode()));
         let (ops, nonce) = (unsigned.ops, rand::random());
-        let request = Request::sign_until(ops, nonce, Some(fee), expires, &keys, known);
+        let request = Request::sign_known(ops, nonce, Some(fee), expires, &keys, known);
         if let Some(chain) = request.local() {
             self.post(chain, "/merge", &request)?;
             return Ok(request);
@@ -325,7 +322,7 @@ impl Client {
         })
         .with_context(|| {
             if results.iter().all(Option::is_none) {
-                return format!("merge {id} is still waiting. It can run later, unless it expires");
+                return format!("merge {id} is still waiting. It can run until it expires");
             }
             format!("merge {id} is not settled everywhere: {results:?}")
         })?;
