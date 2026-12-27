@@ -145,7 +145,8 @@ pub struct Contracts {
     pub oracle: Option<UserId>,
     /// Who may withdraw the fees. Without one, they stay where they are.
     pub treasurer: Option<UserId>,
-    /// Least that a program has to bid for each slot it uses on this chain.
+    /// Least that a program has to bid for each slot it uses on this chain. A merge may have to bid more
+    /// while many wait, see [`demand`](crate::demand).
     pub min_bid: u64,
     /// Least fee for a payment.
     pub min_fee: u64,

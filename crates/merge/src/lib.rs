@@ -26,6 +26,7 @@
 //! a whole network in one process, and the `chimera-node` crate runs real ones.
 
 pub mod base;
+pub mod demand;
 pub mod market;
 pub mod merger;
 pub mod sim;

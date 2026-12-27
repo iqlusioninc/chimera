@@ -55,7 +55,8 @@ pub struct FeeArgs {
     #[arg(long)]
     pub payer: String,
     /// Amount of asset A for each balance, reserve or loan that the program uses on chain A. Higher
-    /// bids go first. Defaults to the least that the chain accepts.
+    /// bids go first. Defaults to the least that the chain accepts, and a quarter more while that rises
+    /// because many merges wait.
     #[arg(long)]
     pub bid_a: Option<u64>,
     /// The same for chain B.
@@ -256,15 +257,23 @@ impl Client {
         let least = |chain| self.network.markets.get(name(chain)).map_or(0, |m| m.min_bid);
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis();
         let expires = (now as u64).saturating_add(fee.expires_in.saturating_mul(1000));
-        let fee = Fee {
-            payer: self.public(&fee.payer)?,
-            bid_a: fee.bid_a.unwrap_or(least(Asset::A)),
-            bid_b: fee.bid_b.unwrap_or(least(Asset::B)),
-        };
+        let payer = self.public(&fee.payer)?;
         let keys: Vec<_> = self.users.values().collect();
         let unsigned = Request { ops: steps, nonce: 0, fee: None, expires, signatures: Vec::new() };
         let chains: BTreeSet<_> = unsigned.footprint().into_iter().map(|(c, _)| c).collect();
-        let known = self.known(chains);
+        let bid = |chain| {
+            // Only merges pay more when many wait.
+            let views = if chains.len() > 1 { self.views(chain) } else { Vec::new() };
+            let now = views.iter().map(|view| view.current_bid).max().unwrap_or(0);
+            let least = least(chain);
+            if now > least { now.saturating_add(now.div_ceil(4)) } else { least }
+        };
+        let fee = Fee {
+            payer,
+            bid_a: fee.bid_a.unwrap_or_else(|| bid(Asset::A)),
+            bid_b: fee.bid_b.unwrap_or_else(|| bid(Asset::B)),
+        };
+        let known = self.known(chains.iter().copied());
         let known = |user: &UserId| known.contains(&hex(&user.encode()));
         let (ops, nonce) = (unsigned.ops, rand::random());
         let request = Request::sign_known(ops, nonce, Some(fee), expires, &keys, known);
@@ -370,8 +379,10 @@ impl Client {
                         text + locked
                     })
                     .collect();
-                let (height, merged) = (view.height, view.merged_height);
-                println!("  chain {chain}: height {height}, merged blocks {merged}");
+                let (height, merged, bid) = (view.height, view.merged_height, view.current_bid);
+                println!(
+                    "  chain {chain}: height {height}, merged blocks {merged}, minimum bid {bid}"
+                );
                 println!("    {}", accounts.join(", "));
                 let Market { reserves: [a, b], cash, price, abroad, fees } = view.market;
                 let price = price as f64 / PRICE_SCALE as f64;

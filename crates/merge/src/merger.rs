@@ -1,5 +1,8 @@
 //! The lane application: decides what goes into merged blocks and what they do.
-use crate::tx::{Asset, Claim, Join, Merge, Request, Scheme, View};
+use crate::{
+    demand,
+    tx::{Asset, Claim, Join, Merge, Request, Scheme, View},
+};
 use bytes::Bytes;
 use chimera_lane::{Application, Chain, Decided, Key, Submission};
 use commonware_codec::{Decode as _, DecodeExt as _, Encode as _};
@@ -46,6 +49,8 @@ pub(crate) struct Missed {
     pub(crate) request: Arc<Request>,
     /// How often that happened.
     pub(crate) times: u32,
+    /// Which chains joined it, so it has paid them.
+    joined: [bool; 2],
     /// Executed merges since the last time.
     age: u64,
 }
@@ -67,9 +72,25 @@ pub struct History {
     missed: BTreeMap<Digest, Missed>,
     /// The chain that did not join the last merged block, which was aborted.
     absent: Option<Asset>,
+    /// The minimum bid that each chain asked for in its last closed join, and the period of that. Only
+    /// a preference too.
+    asks: [(u64, u64); 2],
 }
 
 impl History {
+    /// Nothing is decided yet.
+    fn new(genesis: Digest) -> Self {
+        Self {
+            height: 0,
+            tips: BTreeMap::from([(0, genesis)]),
+            resolutions: BTreeMap::new(),
+            closed: [0; 2],
+            missed: BTreeMap::new(),
+            absent: None,
+            asks: [(0, 0); 2],
+        }
+    }
+
     /// Whether a request took effect, or `None` if it is not settled or that was long ago.
     pub fn outcome(&self, request: &Digest) -> Option<bool> {
         self.resolutions.values().find_map(|r| r.outcomes.get(request).map(|o| o.ran))
@@ -80,25 +101,53 @@ impl History {
         &self.missed
     }
 
-    /// Notes which programs the merge could not run, because one chain left them out or never joined.
+    /// Whether the chain accepts the program's bid at this time, as far as its last join tells.
+    pub(crate) fn enough(&self, chain: Asset, request: &Request, time: u64) -> bool {
+        let (asks, period) = self.asks[chain as usize];
+        request.bid(chain) >= demand::enough(asks, period, time)
+    }
+
+    /// Whether a chain that joins first should pick this missed program. Chains that join at the same
+    /// time have to agree on that, or else it is missed again. So both only go by merged blocks.
+    pub(crate) fn retry(&self, missed: &Missed, time: u64) -> bool {
+        [Asset::A, Asset::B]
+            .into_iter()
+            .all(|chain| missed.joined[chain as usize] || self.enough(chain, &missed.request, time))
+    }
+
+    /// Notes what the chains asked for, and which programs the merge could not run, because one chain
+    /// left them out or never joined.
     fn miss(&mut self, merge: &Merge, outcomes: &BTreeMap<Digest, Outcome>) {
         let (joins, passed) = match merge {
             Merge::Execute { a, b } => (vec![a, b], 1),
             // While a chain is absent, nobody could pick a program that it missed before.
             Merge::Abort(claim) => (vec![claim], 0),
         };
+        for claim in &joins {
+            if let Some(join) = claim.join() {
+                self.asks[claim.chain() as usize] = (join.asks, join.period);
+            }
+        }
         self.missed.retain(|id, missed| {
             missed.age += passed;
             !outcomes.contains_key(id) && missed.age < KEEP_MISSED
         });
-        for program in joins.into_iter().filter_map(Claim::join).flat_map(|j| &j.programs) {
+        let programs = joins.into_iter().filter_map(|claim| Some((claim.chain(), claim.join()?)));
+        for (chain, program) in
+            programs.flat_map(|(chain, join)| join.programs.iter().map(move |p| (chain, p)))
+        {
             let id = program.request.id();
             if !outcomes.contains_key(&id) {
                 let request = || Arc::new(program.request.clone());
                 let missed = self.missed.entry(id);
-                let missed =
-                    missed.or_insert_with(|| Missed { request: request(), times: 0, age: 0 });
+                let missed = missed.or_insert_with(|| Missed {
+                    request: request(),
+                    times: 0,
+                    joined: [false; 2],
+                    age: 0,
+                });
                 missed.times += 1;
+                missed.joined[chain as usize] = true;
                 missed.age = 0;
             }
         }
@@ -140,14 +189,7 @@ pub struct Merger(Arc<Mutex<Inner>>);
 impl Merger {
     /// Creates an application with no history.
     pub fn new(host: Host, verifiers: [Scheme; 2], genesis: Digest) -> Self {
-        let history = History {
-            height: 0,
-            tips: BTreeMap::from([(0, genesis)]),
-            resolutions: BTreeMap::new(),
-            closed: [0; 2],
-            missed: BTreeMap::new(),
-            absent: None,
-        };
+        let history = History::new(genesis);
         let histories = [history.clone(), history];
         let (claims, progress, connected) = (BTreeMap::new(), [None; 2], false);
         let inner = Inner { host, verifiers, histories, claims, progress, connected };
@@ -166,6 +208,14 @@ impl Merger {
     /// Reads the merged blocks decided by `chain` without copying them.
     pub(crate) fn with_history<T>(&self, chain: Chain, read: impl FnOnce(&History) -> T) -> T {
         read(&self.lock().histories[chain.index()])
+    }
+
+    /// As if this chain had asked for that in its last join.
+    #[cfg(test)]
+    pub(crate) fn note_asks(&self, chain: Asset, asks: u64, period: u64) {
+        for history in &mut self.lock().histories {
+            history.asks[chain as usize] = (asks, period);
+        }
     }
 
     /// Reads the merged blocks decided by `chain`, along with the partner's open join, if it has one
@@ -481,15 +531,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn missed_programs_are_noted_for_a_while() {
-        let mut history = History {
-            height: 0,
-            tips: BTreeMap::new(),
-            resolutions: BTreeMap::new(),
-            closed: [0; 2],
-            missed: BTreeMap::new(),
-            absent: None,
+    fn what_chains_ask_for_is_noted() {
+        let mut history = History::new(Sha256::hash(&[]));
+        let asking = |chain, asks, period| {
+            let mut claim = claim(chain, &request(0));
+            let join = claim.block.join.as_mut().unwrap();
+            (join.asks, join.period) = (asks, period);
+            claim
         };
+        let (a, b) = (asking(Asset::A, 3, 7), asking(Asset::B, 4, 8));
+        history.miss(&Merge::Execute { a, b }, &BTreeMap::new());
+        assert_eq!(history.asks, [(3, 7), (4, 8)]);
+        history.miss(&Merge::Abort(asking(Asset::B, 5, 9)), &BTreeMap::new());
+        assert_eq!(history.asks, [(3, 7), (5, 9)]);
+    }
+
+    #[test]
+    fn missed_programs_need_not_pay_twice() {
+        let keys = [50, 51].map(PrivateKey::from_seed);
+        let fee = Some(Fee { payer: keys[0].id(), bid_a: 3, bid_b: 4 });
+        let program =
+            Request::sign_paid(request(0).ops, 0, fee, request(0).expires, &keys.each_ref());
+        let mut history = History::new(Sha256::hash(&[]));
+        let mut retries = |chain| {
+            history.miss(&Merge::Abort(claim(chain, &program)), &BTreeMap::new());
+            let missed = history.missed()[&program.id()].clone();
+            [(3, 4), (4, 4), (3, 5), (4, 5)].map(|(a, b)| {
+                history.asks = [(a, 100), (b, 100)];
+                history.retry(&missed, 100 * demand::PERIOD)
+            })
+        };
+        assert_eq!(retries(Asset::A), [true, true, false, false], "chain B still wants its fee");
+        assert_eq!(retries(Asset::B), [true; 4], "it has paid both");
+    }
+
+    #[test]
+    fn missed_programs_are_noted_for_a_while() {
+        let mut history = History::new(Sha256::hash(&[]));
         let programs = [0, 1, 2].map(request);
         let mut note = |merge: Merge| {
             history.miss(&merge, &resolve(&merge).outcomes);

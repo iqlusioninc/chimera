@@ -365,14 +365,94 @@ theorem can_abort_alone {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat
   cases c <;> simp [History.fits, Merged.claim, e]
 
 /-- **Locking is not free.** Every program in a join has paid for all that it locks, at no less than
-the chain's lowest price, unless the chain joined it before. This does not depend on what the program
-does later. -/
+the lowest bid that the chain accepts now, unless the chain joined it before. This does not depend on
+what the program does later. -/
 theorem locks_are_paid {c : Chain} {s s' : State n} {rs : List (Request n)} {j : Join n}
     (h : s.join c rs = some (s', j)) :
     s'.fees + s.keyFee * s.keys = s.fees + newCost c s.tries rs + s.keyFee * s'.keys ∧
-      ∀ r ∈ rs, r.id ∈ s.tries ∨ s.minBid * (footprint r.ops c).length ≤ r.cost c := by
+      ∀ r ∈ rs, r.id ∈ s.tries ∨ s.acceptedBid * (footprint r.ops c).length ≤ r.cost c := by
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, a, b⟩ := join_spec h
   exact ⟨a, fun r hr => (b r hr).imp id fun h => Nat.mul_le_mul_right _ h⟩
+
+/-- A chain never accepts less than its fixed minimum, nor more than the current one. -/
+theorem accepted_bid_bounds (s : State n) :
+    s.minBid ≤ s.acceptedBid ∧ s.acceptedBid ≤ s.currentBid := by
+  simp only [State.acceptedBid, State.currentBid]; omega
+
+/-- **A join says what is enough.** Until a chain joins again, it accepts every bid that is at least what
+its last join asked for. So a chain that joins first can tell what its partner will accept. -/
+theorem asked_is_enough {c : Chain} {s s' : State n} {rs : List (Request n)} {j : Join n}
+    (h : s.join c rs = some (s', j)) (k : Nat) :
+    { s' with demand := s'.demand.advance s'.minBid k }.acceptedBid ≤ j.asks := by
+  have idle : ∀ (least top k : Nat) (d : Demand), d.joins = 0 → d.bytes = 0 → least ≤ top →
+      min (max d.bid least) d.before ≤ top →
+      max d.bid least ≤ top + (max d.bid least + 7) / 8 →
+      max (min (max (d.advance least k).bid least) (d.advance least k).before) least ≤ top := by
+    intro least top k
+    induction k with
+    | zero => intro d _ _ _ _ _; rw [Demand.advance]; omega
+    | succ k ih =>
+      intro d hj hb hl _ h
+      have e : d.step least = ⟨max least (max d.bid least - (max d.bid least + 7) / 8),
+          max d.bid least, d.period + 1, 0, 0⟩ := by
+        simp only [Demand.step, hj, hb, Nat.zero_mul, Nat.lt_irrefl, ite_false]
+      rw [Demand.advance, e]
+      exact ih _ rfl rfl hl (by dsimp only; omega) (by dsimp only; omega)
+  simp only [State.join] at h
+  split at h
+  · simp at h
+  split at h
+  · simp at h
+  rename_i u ps _
+  simp only [Option.some.injEq, Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl⟩ := h
+  simp only [State.acceptedBid, State.currentBid]
+  cases k with
+  | zero => rw [Demand.advance]; dsimp only; omega
+  | succ k =>
+    rw [Demand.advance]
+    apply idle
+    · rw [Demand.step]
+    · rw [Demand.step]
+    · omega
+    all_goals
+      simp only [Demand.step]
+      generalize maxU64 = top
+      split <;> omega
+
+/-- **The minimum bid follows demand.** From one period to the next it changes by an eighth at most,
+rounded up, and never falls below the fixed minimum. If joins were more than half full on average, it
+rises, unless it is zero or cannot get any higher. Otherwise it falls, unless it is as low as it gets. -/
+theorem bid_follows_demand (least : Nat) (d : Demand) (h : max d.bid least ≤ maxU64) :
+    let bid := max d.bid least
+    let next := (d.step least).bid
+    least ≤ next ∧ next ≤ bid + (bid + 7) / 8 ∧ bid ≤ next + (bid + 7) / 8 ∧
+      (d.joins * busy < d.bytes → bid ≤ next ∧ (0 < bid → bid < maxU64 → bid < next)) ∧
+      (d.bytes ≤ d.joins * busy → next ≤ bid ∧ (least < bid → next < bid)) := by
+  simp only [Demand.step]
+  generalize maxU64 = top at h ⊢
+  split <;> omega
+
+/-- **It comes down again.** Without joins, the minimum bid returns to the fixed one. -/
+theorem bid_returns (least : Nat) (d : Demand) (h : d.joins = 0) (hb : d.bytes = 0) :
+    ∀ k, d.bid ≤ least + k → (d.advance least (k + 1)).bid = least := by
+  have fall : ∀ d : Demand, d.joins = 0 → d.bytes = 0 →
+      (d.step least).bid = max least (max d.bid least - (max d.bid least + 7) / 8) := by
+    intro d h hb
+    simp only [Demand.step, h, hb, Nat.zero_mul, Nat.lt_irrefl, ite_false]
+  intro k
+  induction k generalizing d with
+  | zero =>
+    intro hk
+    rw [Demand.advance, Demand.advance, fall d h hb]; omega
+  | succ k ih =>
+    intro hk
+    rw [Demand.advance]
+    have hs := fall d h hb
+    have hj : (d.step least).joins = 0 := by rw [Demand.step]
+    have hy : (d.step least).bytes = 0 := by rw [Demand.step]
+    generalize d.step least = e at hs hj hy ⊢
+    exact ih e hj hy (by omega)
 
 /-- **Payments are not free.** The chain collects the fees of all payments in a block, and none is
 below its minimum. -/

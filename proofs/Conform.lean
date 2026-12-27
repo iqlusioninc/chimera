@@ -129,11 +129,12 @@ def request : Parse (Merge.Request n) := do
   let (payer, bidA, bidB) ← if (← next) == 0 then pure (none, 0, 0)
     else pure (some (← account), ← next, ← next)
   let expires ← next
-  return ⟨ops, nonce, payer, bidA, bidB, expires, ← many account⟩
+  let room ← next
+  return ⟨ops, nonce, payer, bidA, bidB, expires, room, ← many account⟩
 
 def join : Parse (Merge.Join n) := do
   return ⟨← next, ← many (do return ⟨← request, (← next) == 1⟩),
-    ← many (do return (← account, ← next))⟩
+    ← many (do return (← account, ← next)), ← next, ← next⟩
 
 def merged : Parse (Merge.Merged n) := do
   if (← next) == 0 then return .execute (← join) (← join)
@@ -141,6 +142,10 @@ def merged : Parse (Merge.Merged n) := do
 
 def transfer : Parse (Merge.Transfer n) := do
   return ⟨← chain, ← account, ← account, ← next, ← next, ← next, (← next) == 1⟩
+
+/-- What a chain starts with, in period 0. -/
+def demand : Parse Merge.Demand := do
+  return ⟨← next, ← next, 0, ← next, ← next⟩
 
 def put {α : Type} (f : Chain → α) (c : Chain) (x : α) : Chain → α := fun c' =>
   if c' = c then x else f c'
@@ -154,6 +159,7 @@ def showState (c : Chain) (s : Merge.State n) : List Nat :=
   let spent := s.spent.map (·.2.1)
   all.map s.balance ++ all.map (fun a => flag (s.locks c a)) ++ [s.laneHeight, s.height, s.time]
     ++ all.map s.nonce ++ all.map (fun a => flag (s.known a)) ++ [s.joined, s.closed .A, s.closed .B, s.fees]
+    ++ [s.demand.bid, s.demand.before, s.demand.period, s.demand.joins, s.demand.bytes]
     ++ (List.range requests).flatMap fun i => [tries.count i, flag (spent.contains i)]
 
 def showJoin (j : Merge.Join n) : List Nat :=
@@ -162,10 +168,10 @@ def showJoin (j : Merge.Join n) : List Nat :=
       | .move c a b x => [0, if c = .A then 0 else 1, a.val, b.val, x]
       | .require c a x => [1, if c = .A then 0 else 1, a.val, x])
     ++ [r.nonce] ++ (match r.payer with | none => [0] | some p => [1, p.val, r.bidA, r.bidB])
-    ++ [r.expires]
+    ++ [r.expires, r.room]
     ++ counted (r.signers.map (·.val))
   j.seq :: counted' (j.programs.map fun p => request p.request ++ [flag p.last])
-    ++ counted' (j.locked.map fun p => [p.1.val, p.2])
+    ++ counted' (j.locked.map fun p => [p.1.val, p.2]) ++ [j.asks, j.period]
 where counted' (l : List (List Nat)) : List Nat := l.length :: l.flatten
 
 def showView (v : Merge.View n) : List Nat :=
@@ -179,13 +185,17 @@ def stepMerge (s : Chains) (tag : String) : Parse (Chains × List Nat) := do
     let bidA ← next
     let feeA ← next
     let keyA ← next
+    let demandA ← demand
     let a := (← times next n).toArray
     let bidB ← next
     let feeB ← next
     let keyB ← next
+    let demandB ← demand
     let b := (← times next n).toArray
-    return (⟨n, fun | .A => .new (fun i => a[i]!) bidA feeA keyA | .B => .new (fun i => b[i]!) bidB feeB keyB,
-      fun _ => .empty⟩, [])
+    let state : Chain → Merge.State n
+      | .A => { Merge.State.new (fun i => a[i]!) bidA feeA keyA with demand := demandA }
+      | .B => { Merge.State.new (fun i => b[i]!) bidB feeB keyB with demand := demandB }
+    return (⟨n, state, fun _ => .empty⟩, [])
   | "J" =>
     let c ← chain
     let rs ← many request
