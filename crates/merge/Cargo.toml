@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+alloy-rlp.workspace = true
 bytes.workspace = true
 chimera-lane.workspace = true
 commonware-actor.workspace = true
@@ -26,6 +27,9 @@ futures.workspace = true
 rand.workspace = true
 revm.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+k256.workspace = true
 
 [lints]
 workspace = true

@@ -27,6 +27,7 @@
 
 pub mod base;
 pub mod demand;
+pub mod eth;
 pub mod evm;
 pub mod market;
 pub mod merger;

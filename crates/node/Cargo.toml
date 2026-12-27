@@ -26,6 +26,7 @@ commonware-stream.workspace = true
 commonware-utils.workspace = true
 futures.workspace = true
 rand.workspace = true
+revm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

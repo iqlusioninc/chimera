@@ -1,5 +1,8 @@
 //! One validator process.
-use crate::config::{self, Network, parse};
+use crate::{
+    config::{self, Network, parse},
+    rpc,
+};
 use anyhow::{Context as _, Result, bail, ensure};
 use axum::{
     Json, Router,
@@ -217,7 +220,7 @@ async fn merge(State(validator): State<Arc<Validator>>, body: String) -> Reply {
 }
 
 /// A chain of this validator that has an EVM.
-fn evm(validator: &Validator, chain: &str) -> Result<chimera_merge::state::State, StatusCode> {
+fn evm(validator: &Validator, chain: &str) -> Result<Arc<chimera_merge::state::State>, StatusCode> {
     let index = config::index(chain).map_err(|_| StatusCode::BAD_REQUEST)?;
     let state = validator.bases[index].as_ref().map(|base| base.finalized());
     state.filter(|state| state.evm.is_some()).ok_or(StatusCode::NOT_FOUND)
@@ -355,6 +358,7 @@ pub fn run(dir: &Path, index: usize, listen: Option<SocketAddr>) -> Result<()> {
             .route("/done/{request}", get(done))
             .route("/evm/{chain}/receipt/{program}", get(receipt))
             .route("/evm/{chain}/view", post(view))
+            .route("/rpc/{chain}", post(rpc::serve).options(rpc::preflight))
             .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
             .with_state(Arc::new(validator));
         let listener = tokio::net::TcpListener::bind(member.api)

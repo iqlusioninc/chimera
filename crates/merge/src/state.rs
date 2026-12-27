@@ -1,6 +1,7 @@
 //! Accounts of a base chain and how blocks change them.
 use crate::{
     demand::Demand,
+    eth::Transaction,
     evm::Evm,
     market::Slot,
     merger::History,
@@ -12,7 +13,10 @@ use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize as _, RangeCfg, Read, ReadExt as _, Write,
 };
 use commonware_cryptography::sha256::Digest;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// How long a chain remembers that a program ran after it expired, in milliseconds. It could forget it at
 /// once, but its owner may still want to know.
@@ -394,7 +398,7 @@ impl State {
         if let Some(call) = request.evm() {
             // Whether it works, and what it touches, only shows when it runs.
             let evm = self.evm.as_ref().ok_or(Refusal::Failed)?;
-            if !evm.affords(&call) {
+            if !evm.affords(&call, evm.rules.gas_price) {
                 return Err(Refusal::Failed);
             }
             if !evm.has_room(&call) {
@@ -416,16 +420,36 @@ impl State {
         }
         let before: Vec<_> = view.keys().map(|(_, slot)| (slot.clone(), self.get(slot))).collect();
         self.set(view.into_iter().map(|((_, slot), value)| (slot, value)));
-        if let (Some(call), Some(evm)) = (request.evm(), &mut self.evm)
-            && !evm.run(request.id(), &call, &self.locks, (self.height, self.time))
-        {
-            self.set(before);
-            return false;
+        if let (Some(call), Some(evm)) = (request.evm(), &mut self.evm) {
+            let (id, price, when) = (request.id(), evm.rules.gas_price, (self.height, self.time));
+            if evm.run(id, &call, price, &self.locks, when).is_err() {
+                self.set(before);
+                return false;
+            }
+            evm.keep_receipt();
         }
         self.claim_all(asset, request);
         self.keys.learn_owners(request);
         self.spent.insert(request.id(), request.expires);
         true
+    }
+
+    /// Runs a transaction that a wallet signed, or changes nothing if it cannot run now.
+    pub fn ethereum(&mut self, tx: &Transaction) -> Result<(), Refusal> {
+        let evm = self.evm.as_mut().filter(|evm| evm.rules.wallets).ok_or(Refusal::Failed)?;
+        if tx.chain_id != evm.rules.chain_id {
+            return Err(Refusal::Failed);
+        }
+        let price = tx.price(evm.rules.gas_price).ok_or(Refusal::Failed)?;
+        let from = tx.sender().ok_or(Refusal::Failed)?;
+        match tx.nonce.cmp(&evm.nonce(&from)) {
+            Ordering::Less => return Err(Refusal::Repeated),
+            Ordering::Greater => return Err(Refusal::Early),
+            Ordering::Equal => {}
+        }
+        evm.run(tx.hash, &tx.call(from), price, &self.locks, (self.height, self.time))?;
+        self.claim([UserId::wallet(from)].into_iter());
+        Ok(())
     }
 
     /// Whether no join is open, so that the chain can make the next one.
@@ -564,6 +588,7 @@ impl State {
         }
         let valid = block.transfers.iter().all(|t| self.transfer(asset, t))
             && block.calls.iter().all(|call| self.call(asset, call))
+            && block.ethereum.iter().all(|tx| self.ethereum(tx).is_ok())
             && block.join.as_ref().is_none_or(|join| {
                 let requests = join.programs.iter().map(|p| p.request.clone()).collect();
                 self.join(asset, requests).as_ref() == Some(join)

@@ -135,6 +135,9 @@ impl Client {
     }
 
     fn public(&self, user: &str) -> Result<UserId> {
+        if user.starts_with("0x") {
+            return config::user(user);
+        }
         Ok(self.key(user)?.id())
     }
 

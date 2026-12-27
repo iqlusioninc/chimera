@@ -10,6 +10,7 @@ license = "Apache-2.0"
 repository = "https://github.com/iqlusioninc/chimera"
 
 [workspace.dependencies]
+alloy-rlp = { version = "0.3", default-features = false }
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 bytes = "1"
@@ -32,6 +33,7 @@ commonware-storage = "2026.12.0"
 commonware-stream = "2026.12.0"
 commonware-utils = "2026.12.0"
 futures = "0.3"
+k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 rand = "0.10"
 revm = { version = "43.0.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
