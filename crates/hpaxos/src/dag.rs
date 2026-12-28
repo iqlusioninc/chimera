@@ -89,6 +89,8 @@ pub struct Outcome<D> {
 #[derive(Clone, Debug)]
 pub struct Dag<D> {
     graph: Graph,
+    /// The value that a chain can decide without [`Graph::needed`] shared validators.
+    abort: Option<D>,
     index: HashMap<D, usize>,
     messages: Vec<Message<D>>,
     info: Vec<Info<D>>,
@@ -100,11 +102,24 @@ impl<D: Copy + Ord + Hash + fmt::Debug> Dag<D> {
     pub fn new(graph: Graph) -> Self {
         Self {
             graph,
+            abort: None,
             index: HashMap::new(),
             messages: Vec::new(),
             info: Vec::new(),
             decided: [None; 2],
         }
+    }
+
+    /// Names the value that aborts. There can only be one, or a chain could decide two of them.
+    pub fn aborting(mut self, value: D) -> Self {
+        assert!(self.messages.is_empty(), "has to be known before the first message");
+        self.abort = Some(value);
+        self
+    }
+
+    /// Whether these validators are enough for `chain` to decide `value`.
+    fn decides(&self, chain: Chain, value: D, signers: &Bits) -> bool {
+        self.graph.decides(chain, self.abort == Some(value), signers)
     }
 
     /// The trust assumptions.
@@ -198,7 +213,7 @@ impl<D: Copy + Ord + Hash + fmt::Debug> Dag<D> {
             past.iter().copied().filter(|&i| self.info[i].ballot == ballot).collect();
         let first = current.len() == 1; // only the proposal itself
         let fresh = Chain::ALL.map(|c| first && self.is_fresh(c, ballot, &caught, &past));
-        let depth = Chain::ALL.map(|c| self.depth(c, &current));
+        let depth = Chain::ALL.map(|c| self.depth(c, ballot.value, &current));
         if !first && depth == [0; 2] {
             return Err(InsertError::Invalid("vote proves nothing new"));
         }
@@ -242,7 +257,7 @@ impl<D: Copy + Ord + Hash + fmt::Debug> Dag<D> {
     }
 
     /// Quorum rounds visible in `current`, the earlier messages of one ballot.
-    fn depth(&self, chain: Chain, current: &[usize]) -> u8 {
+    fn depth(&self, chain: Chain, value: D, current: &[usize]) -> u8 {
         let c = chain.index();
         (1..=self.graph.max_depth(chain))
             .take_while(|&d| {
@@ -254,7 +269,7 @@ impl<D: Copy + Ord + Hash + fmt::Debug> Dag<D> {
                     })
                     .map(|&i| self.messages[i].signer)
                     .collect();
-                self.graph.is_quorum(chain, &signers)
+                self.decides(chain, value, &signers)
             })
             .last()
             .unwrap_or(0)
@@ -271,7 +286,7 @@ impl<D: Copy + Ord + Hash + fmt::Debug> Dag<D> {
                 .filter(|&i| self.info[i].ballot == ballot && self.info[i].depth[c] >= goal)
                 .map(|i| self.messages[i].signer)
                 .collect();
-            if self.graph.is_quorum(chain, &signers) {
+            if self.decides(chain, ballot.value, &signers) {
                 let caught = self.known_caught();
                 let partner_bound = self.graph.connected(chain, chain.other(), &caught);
                 self.decided[c] = Some(Outcome { ballot, partner_bound });

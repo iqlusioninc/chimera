@@ -496,6 +496,11 @@ impl State {
         Ok(())
     }
 
+    /// Number of joins of each chain that are closed.
+    pub fn closed(&self) -> [u64; 2] {
+        self.closed
+    }
+
     /// Whether no join is open, so that the chain can make the next one.
     pub fn idle(&self, asset: Asset) -> bool {
         self.joined == self.closed[asset as usize]
@@ -629,6 +634,9 @@ impl State {
                     evm.settled(id, outcome.ran);
                 }
             }
+            if resolution.skips {
+                self.skip(asset);
+            }
             for (closed, closes) in self.closed.iter_mut().zip(resolution.closes) {
                 *closed += u64::from(closes);
             }
@@ -652,6 +660,22 @@ impl State {
         }
         self.lane_height = to;
         true
+    }
+
+    /// Prepares for a merged block that closes this chain's next join without knowing it.
+    fn skip(&mut self, asset: Asset) {
+        if self.idle(asset) {
+            self.joined += 1; // Nobody can use this number any more.
+            return;
+        }
+        // Only the open join can contain a program on its last try.
+        let last = |_: &Digest, (tries, _): &mut (u8, u64)| *tries >= MAX_TRIES;
+        for (id, (_, expires)) in self.tries.extract_if(.., last) {
+            self.spent.insert(id, expires);
+            if let Some(evm) = &mut self.evm {
+                evm.settled(&id, false);
+            }
+        }
     }
 
     /// Starts the next block, after [`Self::settle`]. Returns whether its time is possible.

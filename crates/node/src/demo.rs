@@ -76,6 +76,14 @@ pub fn demo(dir: Option<PathBuf>, port: u16) -> Result<()> {
     play(dir, port, vec![], scenario)
 }
 
+/// Merges chains that share only two of their four validators each, and stops one of the two.
+pub fn halves(dir: Option<PathBuf>, port: u16) -> Result<()> {
+    let faulty_shared = Some(0);
+    let (evm, wallet) = (vec![], vec![]);
+    let shape = Shape { only_a: 2, shared: 2, only_b: 2, faulty_shared, port, evm, wallet };
+    play_with(dir, &shape, merge_halves)
+}
+
 /// Liquidates a loan on chain A with the swap pool on chain B.
 pub fn liquidation(dir: Option<PathBuf>, port: u16, evm: bool) -> Result<()> {
     if evm {
@@ -85,12 +93,20 @@ pub fn liquidation(dir: Option<PathBuf>, port: u16, evm: bool) -> Result<()> {
 }
 
 fn play(dir: Option<PathBuf>, port: u16, evm: Vec<AssetArg>, scenario: Scenario) -> Result<()> {
+    let (faulty_shared, wallet) = (None, vec![]);
+    let shape = Shape { only_a: 1, shared: 6, only_b: 1, faulty_shared, port, evm, wallet };
+    play_with(dir, &shape, scenario)
+}
+
+fn play_with(dir: Option<PathBuf>, shape: &Shape, scenario: Scenario) -> Result<()> {
     let dir = dir.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("chimera-demo-{}", std::process::id()))
     });
-    config::init(&dir, &Shape { only_a: 1, shared: 6, only_b: 1, port, evm, wallet: vec![] })?;
+    config::init(&dir, shape)?;
+    let count = shape.only_a + shape.shared + shape.only_b;
     println!("Network files and logs: {}", dir.display());
-    let mut processes = Processes { dir: dir.clone(), children: (0..8).map(|_| None).collect() };
+    let mut processes =
+        Processes { dir: dir.clone(), children: (0..count).map(|_| None).collect() };
     scenario(&dir, &mut processes).inspect_err(|_| {
         if let Err(exited) = processes.check() {
             eprintln!("{exited}");
@@ -179,6 +195,65 @@ fn scenario(dir: &Path, processes: &mut Processes) -> Result<()> {
     show(&client, "at the end")?;
     for asset in [Asset::A, Asset::B] {
         let supply = if asset == Asset::A { 11_412 } else { 1212 };
+        for view in client.views(asset) {
+            let total: u64 = view.accounts.values().map(|a| a.balance).sum();
+            ensure!(total + view.market.fees == supply, "asset {asset:?} was created or destroyed");
+        }
+    }
+    processes.check()?;
+    say("done, stopping the validators");
+    Ok(())
+}
+
+fn merge_halves(dir: &Path, processes: &mut Processes) -> Result<()> {
+    let start = Instant::now();
+    let say = |text: &str| println!("[{:5.1}s] {text}", start.elapsed().as_secs_f64());
+    for i in 0..6 {
+        processes.start(i)?;
+    }
+    let client = Client::open(dir)?;
+    let ready = || {
+        let statuses = client.statuses();
+        statuses.len() == 6 && statuses.iter().all(|(_, s)| s.chains.values().all(|c| c.height > 2))
+    };
+    wait(LIMIT, ready).context("the chains did not start")?;
+    say("started chain A with validators 0 to 3, and chain B with 2 to 5");
+    let arbitrage = [
+        "move A 100 pool carol",
+        "move A 100 carol maker",
+        "move B 110 maker carol",
+        "move B 105 carol pool",
+    ];
+    let merge = || -> Result<()> {
+        let request = client.merge(&arbitrage, &FeeArgs::least("dave"))?;
+        let result = client.outcome(&request, LIMIT)?;
+        ensure!(result.contains("took effect"), "the merge must succeed: {result}");
+        say(&result);
+        Ok(())
+    };
+    merge()?;
+
+    processes.kill(2);
+    say("killed validator 2, one of the two that both chains need for a merge");
+    let heights =
+        || [Asset::A, Asset::B].map(|c| client.views(c).iter().map(|v| v.merged_height).max());
+    let before = heights();
+    client.merge(&arbitrage, &FeeArgs::least("dave"))?;
+    for asset in [Asset::A, Asset::B] {
+        let locked = || client.account(asset, "pool").is_ok_and(|a| a.locked);
+        wait(LIMIT, locked).with_context(|| format!("chain {asset:?} did not join"))?;
+    }
+    say("both chains joined another merge and locked its accounts, but cannot execute it");
+    wait(LIMIT, || heights().iter().zip(before).all(|(now, before)| *now > before))
+        .context("the chains did not give up")?;
+    ensure!(client.account(Asset::B, "carol")?.balance == 5, "nothing may have run");
+    say("each chain gave up on it with its own quorum");
+
+    processes.start(2)?;
+    wait(LIMIT, || client.statuses().len() == 6).context("restart failed")?;
+    say("restarted validator 2");
+    merge()?;
+    for (asset, supply) in [(Asset::A, 11_412), (Asset::B, 1212)] {
         for view in client.views(asset) {
             let total: u64 = view.accounts.values().map(|a| a.balance).sum();
             ensure!(total + view.market.fees == supply, "asset {asset:?} was created or destroyed");

@@ -1,6 +1,6 @@
 //! Two real Simplex chains producing merged blocks on request.
-use chimera_lane::Chain;
 use chimera_lane::keys::PrivateKey;
+use chimera_lane::{Chain, Graph};
 use chimera_merge::{
     market::Slot,
     merger::History,
@@ -534,5 +534,94 @@ fn a_waiting_merge_survives_pruning_and_a_restart() {
             world.start(i).await;
         }
         assert!(world.wait(Chain::A, LIMIT, settled(1)).await, "locked forever");
+    });
+}
+
+/// Chain A is 0..4 and chain B is 2..6. Both shared validators have to vote for a merge.
+async fn half_shared(context: &Context) -> World {
+    let u = users();
+    let accounts = [BTreeMap::from([(u.pool.id(), 1000)]), BTreeMap::from([(u.maker.id(), 1000)])];
+    let graph = Graph::with_few_shared(0..4, 2..6, 0).unwrap();
+    let mut world = World::with_graph(context, accounts, Default::default(), graph, 6).await;
+    for i in 0..6 {
+        world.start(i).await;
+    }
+    world
+}
+
+#[test]
+fn chains_that_share_half_of_their_validators_merge() {
+    run(20, |context| async move {
+        let world = half_shared(&context).await;
+        let u = users();
+        for nonce in 0..3 {
+            world.request(&arbitrage(110, nonce));
+            let id = arbitrage(110, nonce).id();
+            for chain in Chain::ALL {
+                let ran =
+                    |s: &State, h: &History| h.outcome(&id) == Some(true) && s.locks.is_empty();
+                assert!(world.wait(chain, LIMIT, ran).await);
+            }
+        }
+        assert!(world.views(Chain::A).iter().all(|(s, _)| s.balance(&u.pool.id()) == 700));
+        assert_supply(&world);
+    });
+}
+
+#[test]
+fn half_shared_chains_release_locks_without_a_shared_validator() {
+    run(21, |context| async move {
+        let mut world = half_shared(&context).await;
+        world.set_patience(Duration::from_secs(3));
+        // Validator 2 belongs to both chains. Each still has a quorum without it.
+        world.stop(2).await;
+        world.request(&arbitrage(110, 0));
+        let skipped = |s: &State, h: &History| {
+            h.height >= 1
+                && s.lane_height >= 1
+                && s.closed() == h.closed
+                && h.closed[0] == h.closed[1]
+        };
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, |s, _| !s.locks.is_empty()).await, "{chain:?} joins");
+            assert!(world.wait(chain, LIMIT, skipped).await, "{chain:?} gives up");
+        }
+        let id = arbitrage(110, 0).id();
+        assert!(world.views(Chain::A).iter().all(|(_, h)| h.outcome(&id) != Some(true)));
+        // Once it is back, the chains merge again.
+        world.start(2).await;
+        world.request(&arbitrage(110, 1));
+        let id = arbitrage(110, 1).id();
+        for chain in Chain::ALL {
+            let ran = |s: &State, h: &History| h.outcome(&id) == Some(true) && s.locks.is_empty();
+            assert!(world.wait(chain, LIMIT, ran).await, "{chain:?} merges");
+        }
+        assert_supply(&world);
+        let [a, b] = Chain::ALL.map(|c| world.views(c)[0].1.closed);
+        assert_eq!(a, b);
+    });
+}
+
+#[test]
+fn half_shared_chains_release_locks_without_the_partner() {
+    run(22, |context| async move {
+        let mut world = half_shared(&context).await;
+        // Chain B has no quorum without these. Chain A has all of its validators.
+        for i in 4..6 {
+            world.stop(i).await;
+        }
+        world.request(&arbitrage(110, 0));
+        assert!(world.wait(Chain::A, LIMIT, |s, _| s.locks.len() == 3).await);
+        assert!(world.wait(Chain::A, LIMIT, settled(1)).await);
+        for i in 4..6 {
+            world.start(i).await;
+        }
+        // Chain B never made its first join, and continues with the second one.
+        let id = arbitrage(110, 0).id();
+        for chain in Chain::ALL {
+            let ran = |s: &State, h: &History| h.outcome(&id) == Some(true) && s.locks.is_empty();
+            assert!(world.wait(chain, LIMIT, ran).await, "{chain:?} merges");
+        }
+        assert_supply(&world);
     });
 }

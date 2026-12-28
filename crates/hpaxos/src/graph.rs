@@ -72,6 +72,8 @@ pub struct Graph {
     chains: [Members; 2],
     shared: Bits,
     cross_faults: usize,
+    /// Shared validators that every value except the abort needs, whatever the chain.
+    needed: usize,
     max_depth: [u8; 2],
 }
 
@@ -84,13 +86,7 @@ impl Graph {
         a: impl IntoIterator<Item = usize>,
         b: impl IntoIterator<Item = usize>,
     ) -> Result<Self, GraphError> {
-        let members = |set: Bits| {
-            let n = set.len();
-            let faults = n.checked_sub(1).ok_or(GraphError::Empty)? / 3;
-            Ok(Members { set, faults, quorum: n - faults })
-        };
-        let chains = [members(a.into_iter().collect())?, members(b.into_iter().collect())?];
-        let shared: Bits = chains[0].set.iter().filter(|i| chains[1].set.contains(*i)).collect();
+        let (chains, shared) = Self::members(a, b)?;
         // A quorum of either chain can miss at most that chain's `f` shared validators.
         let missed = chains[0].faults + chains[1].faults;
         let Some(cross_faults) = shared.len().checked_sub(missed + 1) else {
@@ -99,9 +95,48 @@ impl Graph {
                 required: missed + 1,
             });
         };
-        let mut graph = Self { chains, shared, cross_faults, max_depth: [1; 2] };
+        Ok(Self::finish(chains, shared, cross_faults, 0))
+    }
+
+    /// Like [`Self::new`], for chains that share fewer validators. They still agree if up to
+    /// `cross_faults` of those are faulty.
+    ///
+    /// Every value except one, which aborts, then also needs votes of [`Self::needed`] shared
+    /// validators. So a chain cannot always decide alone. See `docs/low-overlap.md`.
+    pub fn with_few_shared(
+        a: impl IntoIterator<Item = usize>,
+        b: impl IntoIterator<Item = usize>,
+        cross_faults: usize,
+    ) -> Result<Self, GraphError> {
+        let (chains, shared) = Self::members(a, b)?;
+        // A quorum that aborts can miss `f` shared validators, so one that does not needs more.
+        let faults = chains[0].faults.max(chains[1].faults);
+        let needed = faults.saturating_add(cross_faults).saturating_add(1);
+        if needed > shared.len() {
+            let shared = shared.len();
+            return Err(GraphError::InsufficientOverlap { shared, required: needed });
+        }
+        Ok(Self::finish(chains, shared, cross_faults, needed))
+    }
+
+    fn members(
+        a: impl IntoIterator<Item = usize>,
+        b: impl IntoIterator<Item = usize>,
+    ) -> Result<([Members; 2], Bits), GraphError> {
+        let members = |set: Bits| {
+            let n = set.len();
+            let faults = n.checked_sub(1).ok_or(GraphError::Empty)? / 3;
+            Ok(Members { set, faults, quorum: n - faults })
+        };
+        let chains = [members(a.into_iter().collect())?, members(b.into_iter().collect())?];
+        let shared = chains[0].set.iter().filter(|i| chains[1].set.contains(*i)).collect();
+        Ok((chains, shared))
+    }
+
+    fn finish(chains: [Members; 2], shared: Bits, cross_faults: usize, needed: usize) -> Self {
+        let mut graph = Self { chains, shared, cross_faults, needed, max_depth: [1; 2] };
         graph.max_depth = Chain::ALL.map(|c| graph.compute_max_depth(c));
-        Ok(graph)
+        graph
     }
 
     /// Returns whether validator `i` belongs to `chain`.
@@ -122,6 +157,17 @@ impl Graph {
     /// Faulty *shared* validators tolerated before the chains may decide different values.
     pub fn cross_faults(&self) -> usize {
         self.cross_faults
+    }
+
+    /// Shared validators that have to vote for any value except the abort. Zero if a quorum of either
+    /// chain is always enough.
+    pub fn needed(&self) -> usize {
+        self.needed
+    }
+
+    /// Returns whether `signers` are enough for `chain` to decide a value, which may be the abort.
+    pub fn decides(&self, chain: Chain, aborts: bool, signers: &Bits) -> bool {
+        self.is_quorum(chain, signers) && (aborts || self.shared.common(signers) >= self.needed)
     }
 
     /// Returns whether `signers` include a quorum of `chain`.
@@ -180,6 +226,61 @@ mod tests {
         let same = Graph::new(0..4, 0..4).unwrap();
         assert_eq!((same.cross_faults(), same.max_depth(Chain::A)), (1, 1));
         assert_eq!(Graph::new(0..0, 0..4).unwrap_err(), GraphError::Empty);
+    }
+
+    #[test]
+    fn few_shared_thresholds() {
+        // The table in docs/low-overlap.md.
+        for (shared, survives, needed) in
+            [(34, 0, 34), (40, 3, 37), (50, 8, 42), (50, 14, 48), (67, 16, 50), (80, 23, 57)]
+        {
+            let split = 100 - shared;
+            let g = Graph::with_few_shared(0..100, split..split + 100, survives).unwrap();
+            assert_eq!((g.needed(), g.cross_faults()), (needed, survives));
+        }
+        assert_eq!(
+            Graph::with_few_shared(0..100, 67..167, 0).unwrap_err(),
+            GraphError::InsufficientOverlap { shared: 33, required: 34 }
+        );
+        assert_eq!(Graph::new(0..100, 33..133).unwrap().needed(), 0);
+    }
+
+    /// Two quorums for different values must have a correct validator in common, unless both would
+    /// be aborts. There is only one of those.
+    #[test]
+    fn few_shared_quorums_meet() {
+        for (a, b, survives) in [
+            (0..4, 2..6, 0),
+            (0..4, 1..5, 1),
+            (0..4, 0..4, 2),
+            (0..7, 4..11, 0),
+            (0..7, 3..10, 1),
+            (0..5, 3..7, 0),
+            (0..4, 0..7, 0),
+            (0..7, 3..7, 1),
+        ] {
+            let n = a.end.max(b.end);
+            let g = Graph::with_few_shared(a, b, survives).unwrap();
+            let sets: Vec<Bits> =
+                (0..1u32 << n).map(|m| (0..n).filter(|i| m >> i & 1 == 1).collect()).collect();
+            let smallest = |c, aborts| {
+                let decides = |m: &u32| g.decides(c, aborts, &sets[*m as usize]);
+                let least = |m: &u32| (0..n).all(|i| m >> i & 1 == 0 || !decides(&(m & !(1 << i))));
+                (0..1u32 << n).filter(|m| decides(m) && least(m)).collect::<Vec<_>>()
+            };
+            let quorums = Chain::ALL.map(|c| [false, true].map(|aborts| smallest(c, aborts)));
+            let mut tight = false;
+            for (aborts, theirs) in [(false, false), (false, true), (true, false)] {
+                for p in &quorums[0][usize::from(aborts)] {
+                    for q in &quorums[1][usize::from(theirs)] {
+                        let common = (p & q).count_ones() as usize;
+                        assert!(common > survives);
+                        tight |= common == survives + 1;
+                    }
+                }
+            }
+            assert!(tight, "it could survive more");
+        }
     }
 
     /// The trust graph must satisfy the two conditions HPaxos relies on. Checked by brute force.

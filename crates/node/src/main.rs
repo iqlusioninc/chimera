@@ -156,6 +156,16 @@ enum Command {
         #[arg(long, default_value_t = 9400)]
         port: u16,
     },
+    /// Start a network of processes whose chains share only half of their validators. They merge, and give up when
+    /// a shared validator is missing.
+    Halves {
+        /// Directory for the network. It must not exist. Defaults to a new temporary directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// First port to use.
+        #[arg(long, default_value_t = 9400)]
+        port: u16,
+    },
     /// Start a network of processes, and liquidate a loan on one chain with a swap on the other.
     Liquidation {
         /// Directory for the network. It must not exist. Defaults to a new temporary directory.
@@ -228,6 +238,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Demo { dir, port } => demo::demo(dir, port),
+        Command::Halves { dir, port } => demo::halves(dir, port),
         Command::Liquidation { dir, port, evm } => demo::liquidation(dir, port, evm),
     }
 }

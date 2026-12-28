@@ -99,6 +99,7 @@ impl<'a> World<'a> {
         let mut keys: Vec<_> = (0..n).map(|_| PrivateKey::from_seed(r.random())).collect();
         keys.sort_by_key(|k| k.id()); // So that the numbers are in the same order.
         let host = Host {
+            skips: false,
             now: Box::new(|| SystemTime::UNIX_EPOCH),
             connect: Box::new(|_| {}),
             patience: Duration::ZERO,
@@ -280,6 +281,7 @@ impl<'a> World<'a> {
             Merge::Abort(claim) => {
                 [vec![1, claim.chain() as u64], self.show_join(claim.join().unwrap())].concat()
             }
+            Merge::Skip => unreachable!("not in the model"),
         }
     }
 
@@ -472,6 +474,7 @@ impl<'a> World<'a> {
         let closes = |merge: &Merge| match merge {
             Merge::Execute { a, b } => [a, b][from].join() == Some(&join),
             Merge::Abort(claim) => claim.chain() == ASSETS[from] && claim.join() == Some(&join),
+            Merge::Skip => false,
         };
         if self.lane.iter().any(closes) && self.r.random_ratio(3, 4) {
             return; // Repeated merges have no effect.

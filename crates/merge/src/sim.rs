@@ -20,6 +20,7 @@ use commonware_runtime::{
 use commonware_utils::{NZU16, NZU32, NZUsize, TryCollect as _, ordered::Set, probability};
 use std::{
     collections::BTreeMap,
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -27,7 +28,7 @@ use std::{
     time::Duration,
 };
 
-/// Number of validators. Chain A is 0..7 and chain B is 1..8, so six are shared.
+/// Number of validators, unless a test chooses. Chain A is 0..7 and chain B is 1..8, so six are shared.
 pub const VALIDATORS: usize = 8;
 
 type Sender = simulated::Sender<Name, Context>;
@@ -56,12 +57,24 @@ impl World {
         accounts: [BTreeMap<UserId, u64>; 2],
         contracts: [Contracts; 2],
     ) -> Self {
-        let keys: Vec<_> = (0..VALIDATORS as u64).map(PrivateKey::from_seed).collect();
+        let graph = Graph::new(0..7, 1..8).expect("valid overlap");
+        Self::with_graph(context, accounts, contracts, graph, VALIDATORS).await
+    }
+
+    /// The same with these validators.
+    pub async fn with_graph(
+        context: &Context,
+        accounts: [BTreeMap<UserId, u64>; 2],
+        contracts: [Contracts; 2],
+        graph: Graph,
+        count: usize,
+    ) -> Self {
+        let keys: Vec<_> = (0..count as u64).map(PrivateKey::from_seed).collect();
         let validators = keys.iter().map(|k| k.public_key()).collect();
         let peers: Vec<_> = keys.iter().map(|k| name(&k.public_key())).collect();
         let config = simulated::Config {
             max_size: MAX_MESSAGE_SIZE,
-            max_peers_per_set: NZUsize!(VALIDATORS),
+            max_peers_per_set: NonZeroUsize::new(count).expect("has validators"),
             disconnect_on_block: true,
             tracked_peer_sets: NZUsize!(1),
         };
@@ -83,7 +96,7 @@ impl World {
             keys,
             setup: Setup {
                 validators,
-                graph: Graph::new(0..7, 1..8).expect("valid overlap"),
+                graph,
                 accounts,
                 contracts,
                 block_time: Duration::from_millis(100),
@@ -92,7 +105,7 @@ impl World {
                 checkpoint: 16,
             },
             oracle,
-            validators: (0..VALIDATORS).map(|_| None).collect(),
+            validators: (0..count).map(|_| None).collect(),
             peer_sets: Arc::new(AtomicU64::new(1)),
             starts: 0,
         }
@@ -188,8 +201,8 @@ impl World {
                 .try_collect()
                 .expect("distinct keys")
         };
-        let narrow = set((0..VALIDATORS).filter(|&j| self.setup.neighbors(i, j)).collect());
-        let wide = set((0..VALIDATORS).collect());
+        let narrow = set((0..self.keys.len()).filter(|&j| self.setup.neighbors(i, j)).collect());
+        let wide = set((0..self.keys.len()).collect());
         let ids = self.peer_sets.clone();
         Box::new(move |merging| {
             let peers = if merging { wide.clone() } else { narrow.clone() };
@@ -222,7 +235,7 @@ impl World {
         limit: Duration,
         check: impl Fn(&State, &History) -> bool,
     ) -> bool {
-        let members = (0..VALIDATORS)
+        let members = (0..self.keys.len())
             .filter(|&i| self.setup.graph.is_member(chain, i) && self.validators[i].is_some())
             .count();
         let end = self.context.current() + limit;

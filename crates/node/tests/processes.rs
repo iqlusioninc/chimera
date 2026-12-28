@@ -28,3 +28,8 @@ fn separate_processes_liquidate_a_loan() {
 fn separate_processes_liquidate_a_loan_with_an_evm() {
     play("liquidation", "19600", &["--evm"]);
 }
+
+#[test]
+fn separate_processes_merge_with_half_of_the_validators_shared() {
+    play("halves", "19700", &[]);
+}

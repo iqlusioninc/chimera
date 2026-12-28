@@ -5,6 +5,9 @@
 //! faults cannot make it contradict itself. The two chains decide the same value as long as few
 //! enough of their *shared* validators are faulty (see [`Graph::cross_faults`]).
 //!
+//! Chains that share too few validators for that can use [`Graph::with_few_shared`]. Then every value
+//! but one, which aborts, needs votes of enough shared validators.
+//!
 //! This crate is the pure state machine: no networking, clocks, signatures, or storage.
 //!
 //! - [`Graph`] holds the trust assumptions.

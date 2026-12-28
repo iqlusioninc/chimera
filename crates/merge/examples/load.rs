@@ -148,6 +148,7 @@ fn costs() {
         (0..VALIDATORS as u64).map(|i| PrivateKey::from_seed(i).public_key()).collect();
     let genesis = Sha256::hash(&[b"genesis"]);
     let host = || Host {
+        skips: false,
         now: Box::new(move || start),
         connect: Box::new(|_| {}),
         patience: Duration::from_secs(10),

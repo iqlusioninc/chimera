@@ -829,6 +829,10 @@ pub enum Merge {
     },
     /// The partner did not join in time, so release what the chain that did has locked.
     Abort(Claim),
+    /// Closes the next join of both chains, whether they made it yet or not. Replaces [`Self::Abort`]
+    /// where chains share few validators. There, all aborts have to be the same value, so it cannot
+    /// say what it aborts.
+    Skip,
 }
 
 impl Write for Merge {
@@ -843,6 +847,7 @@ impl Write for Merge {
                 1u8.write(buf);
                 claim.write(buf);
             }
+            Self::Skip => 2u8.write(buf),
         }
     }
 }
@@ -852,6 +857,7 @@ impl EncodeSize for Merge {
         1 + match self {
             Self::Execute { a, b } => a.encode_size() + b.encode_size(),
             Self::Abort(claim) => claim.encode_size(),
+            Self::Skip => 0,
         }
     }
 }
@@ -862,6 +868,7 @@ impl Read for Merge {
         match u8::read(buf)? {
             0 => Ok(Self::Execute { a: Claim::read(buf)?, b: Claim::read(buf)? }),
             1 => Ok(Self::Abort(Claim::read(buf)?)),
+            2 => Ok(Self::Skip),
             tag => Err(Error::InvalidEnum(tag)),
         }
     }

@@ -44,6 +44,9 @@ pub struct Resolution {
     pub words: Words,
     /// Calls that took effect, in order.
     pub calls: Vec<Called>,
+    /// Whether nobody knows from it what the chains had joined. Then each chain settles the programs
+    /// of its own join, and does not use the number of a join that it did not make.
+    pub skips: bool,
 }
 
 /// Executed merges after which a missed program is forgotten, unless it was missed again.
@@ -134,7 +137,13 @@ impl History {
             Merge::Execute { a, b } => (vec![a, b], 1),
             // While a chain is absent, nobody could pick a program that it missed before.
             Merge::Abort(claim) => (vec![claim], 0),
+            Merge::Skip => (vec![], 0),
         };
+        self.note(joins, passed, outcomes);
+    }
+
+    /// The same for these joins, with the number of executed merges that this is.
+    fn note(&mut self, joins: Vec<&Claim>, passed: u64, outcomes: &BTreeMap<Digest, Outcome>) {
         for claim in &joins {
             if let Some(join) = claim.join() {
                 self.asks[claim.chain() as usize] = (join.asks, join.period);
@@ -180,6 +189,9 @@ pub struct Host {
     pub connect: Box<dyn Fn(bool) + Send>,
     /// How long to wait for the partner's join before proposing to abort.
     pub patience: Duration,
+    /// Whether the chains share so few validators that there is only one way to abort, which is
+    /// [`Merge::Skip`].
+    pub skips: bool,
 }
 
 struct Inner {
@@ -328,6 +340,7 @@ pub(crate) fn verify_merge_with(merge: &Merge, valid: impl Fn(&Claim) -> bool) -
             (a.chain(), b.chain()) == (Asset::A, Asset::B) && valid(a) && valid(b)
         }
         Merge::Abort(claim) => valid(claim),
+        Merge::Skip => true,
     }
 }
 
@@ -349,7 +362,12 @@ fn resolve(merge: &Merge) -> Resolution {
             let programs = &claim.join().expect("verified").programs;
             outcomes.extend(programs.iter().filter(|p| p.last).map(|p| dropped(&p.request)));
             let closes = [Asset::A, Asset::B].map(|chain| chain == claim.chain());
-            return Resolution { closes, outcomes, writes: View::new(), words, calls };
+            let writes = View::new();
+            return Resolution { closes, outcomes, writes, words, calls, skips: false };
+        }
+        Merge::Skip => {
+            let (closes, writes) = ([true; 2], View::new());
+            return Resolution { closes, outcomes, writes, words, calls, skips: true };
         }
     };
     let sites = [a, b].map(|claim| {
@@ -397,7 +415,8 @@ fn resolve(merge: &Merge) -> Resolution {
             outcomes.extend([dropped(&program.request)]);
         }
     }
-    Resolution { closes: [true; 2], outcomes, writes, words: world.words, calls }
+    let words = world.words;
+    Resolution { closes: [true; 2], outcomes, writes, words, calls, skips: false }
 }
 
 impl History {
@@ -408,15 +427,28 @@ impl History {
         match merge {
             Merge::Execute { a, b } => next(a) && next(b),
             Merge::Abort(claim) => next(claim),
+            Merge::Skip => true,
         }
     }
 }
 
 impl Application for Merger {
     fn verify(&self, _: &Key, payload: &[u8]) -> bool {
-        let verifiers = self.lock().verifiers.clone();
-        Merge::decode(Bytes::copy_from_slice(payload))
-            .is_ok_and(|merge| verify_merge(&merge, &verifiers))
+        let inner = self.lock();
+        let (verifiers, skips) = (inner.verifiers.clone(), inner.host.skips);
+        drop(inner);
+        Merge::decode(Bytes::copy_from_slice(payload)).is_ok_and(|merge| {
+            let known = match merge {
+                Merge::Execute { .. } => true,
+                Merge::Abort(_) => !skips,
+                Merge::Skip => skips,
+            };
+            known && verify_merge(&merge, &verifiers)
+        })
+    }
+
+    fn abort(&self) -> Option<Bytes> {
+        self.lock().host.skips.then(|| Merge::Skip.encode())
     }
 
     fn propose(&mut self, key: &Key) -> Option<Bytes> {
@@ -425,12 +457,19 @@ impl Application for Merger {
         let now = (inner.host.now)();
         let [a, b] = [Asset::A, Asset::B]
             .map(|chain| inner.claims.get(&(chain, history.closed[chain as usize] + 1)));
-        if let (Some((a, _)), Some((b, _))) = (a, b) {
-            return Some(Merge::Execute { a: a.clone(), b: b.clone() }.encode());
+        let waited = |since: &SystemTime| {
+            now.duration_since(*since).unwrap_or_default() >= inner.host.patience
+        };
+        if let (Some((a, first)), Some((b, second))) = (a, b) {
+            // Executing takes the votes of enough shared validators. If they do not answer, a skip
+            // releases the locks. It can come too late, and then nothing else can be decided.
+            let stuck = inner.host.skips && waited(first) && waited(second);
+            let execute = || Merge::Execute { a: a.clone(), b: b.clone() };
+            return Some(if stuck { Merge::Skip } else { execute() }.encode());
         }
         let (claim, since) = a.or(b)?;
-        let waited = now.duration_since(*since).unwrap_or_default();
-        (waited >= inner.host.patience).then(|| Merge::Abort(claim.clone()).encode())
+        let abort = || if inner.host.skips { Merge::Skip } else { Merge::Abort(claim.clone()) };
+        waited(since).then(|| abort().encode())
     }
 
     fn submit(&mut self, item: Bytes) -> Submission {
@@ -459,12 +498,15 @@ impl Application for Merger {
     fn decided(&mut self, block: Decided) {
         let merge = Merge::decode(block.payload).expect("verified before voting");
         let resolution = resolve(&merge);
-        let mut inner = self.lock();
+        let mut guard = self.lock();
+        let Inner { histories, claims, .. } = &mut *guard;
         let height = block.key.height;
-        let history = &mut inner.histories[block.chain.index()];
+        let history = &mut histories[block.chain.index()];
         history.height = height;
         history.tips.insert(height, block.digest);
         if history.fits(&merge) {
+            let joined = [Asset::A, Asset::B]
+                .map(|c| claims.get(&(c, history.closed[c as usize] + 1)).map(|(claim, _)| claim));
             for (closed, closes) in history.closed.iter_mut().zip(resolution.closes) {
                 *closed += u64::from(closes);
             }
@@ -472,10 +514,19 @@ impl Application for Merger {
             history.absent = match &merge {
                 Merge::Execute { .. } => None,
                 Merge::Abort(claim) => Some(claim.chain().other()),
+                Merge::Skip => {
+                    // As far as this validator knows. All of this is only a preference.
+                    history.note(joined.into_iter().flatten().collect(), 0, &resolution.outcomes);
+                    match joined {
+                        [Some(_), None] => Some(Asset::B),
+                        [None, Some(_)] => Some(Asset::A),
+                        _ => None,
+                    }
+                }
             };
             history.resolutions.insert(height, resolution);
         }
-        inner.drop_closed();
+        guard.drop_closed();
     }
 
     fn restore(&mut self, chain: Chain, next: &Key, closed: Bytes) {
@@ -508,7 +559,11 @@ pub(crate) mod tests {
     };
     use commonware_cryptography::{Hasher as _, Sha256, Signer as _};
     use commonware_utils::{TryCollect as _, non_empty, ordered::BiMap};
-    use std::sync::LazyLock;
+    use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
+    use std::sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    };
 
     /// Four validators per chain, so a quorum is three.
     pub(crate) fn schemes(chain: Asset) -> Vec<Scheme> {
@@ -574,6 +629,7 @@ pub(crate) mod tests {
         match &mut merge {
             Merge::Execute { a, b } => [a, b].into_iter().for_each(certify),
             Merge::Abort(claim) => certify(claim),
+            Merge::Skip => {}
         }
         assert!(verify_merge(&merge, &[Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0))));
         decide(history, &merge);
@@ -639,6 +695,12 @@ pub(crate) mod tests {
         let block = block(chain, request);
         let finalization = certify(&block, &schemes(chain)[..3]);
         Claim { seq: 1, block, headers: vec![], finalization }
+    }
+
+    fn prove(chain: Asset, join: Join) -> Claim {
+        let block = Block { join: Some(join.clone()), ..block(chain, &request(0)) };
+        let finalization = certify(&block, &schemes(chain)[..3]);
+        Claim { seq: join.seq, block, headers: vec![], finalization }
     }
 
     #[test]
@@ -749,11 +811,6 @@ pub(crate) mod tests {
             state.min_bid = 1;
             state
         };
-        let prove = |chain, join: Join| {
-            let block = Block { join: Some(join.clone()), ..block(chain, &self::request(0)) };
-            let finalization = certify(&block, &schemes(chain)[..3]);
-            Claim { seq: join.seq, block, headers: vec![], finalization }
-        };
         let programs = [request(7, 2, 1), request(6, 1, 2), request(3, 1, 1)];
         let [mut a, mut b] = [start(), start()];
 
@@ -786,6 +843,7 @@ pub(crate) mod tests {
 
         // Chain A applies that. The one left over gets two more tries, and pays only once.
         let host = Host {
+            skips: false,
             now: Box::new(|| SystemTime::UNIX_EPOCH),
             connect: Box::new(|_| {}),
             patience: Duration::ZERO,
@@ -840,6 +898,191 @@ pub(crate) mod tests {
         unordered.programs.swap(0, 1);
         assert!(!verify_join(&prove(Asset::A, unordered)));
         assert!(verify_join(&prove(Asset::A, first)));
+    }
+
+    /// A merger whose clock is the number, in seconds.
+    fn timed(skips: bool) -> (Merger, Arc<AtomicU64>) {
+        let clock = Arc::new(AtomicU64::new(0));
+        let time = clock.clone();
+        let host = Host {
+            now: Box::new(move || {
+                SystemTime::UNIX_EPOCH + Duration::from_secs(time.load(Ordering::Relaxed))
+            }),
+            connect: Box::new(|_| {}),
+            patience: Duration::from_secs(10),
+            skips,
+        };
+        let verifiers = [Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0));
+        (Merger::new(host, verifiers, Sha256::hash(&[b"any"])), clock)
+    }
+
+    #[test]
+    fn chains_with_few_shared_validators_only_skip() {
+        let key = Key { height: 1, parent: Sha256::hash(&[b"any"]) };
+        let [a, b] = [Asset::A, Asset::B].map(|chain| claim(chain, &request(0)));
+        let abort = Merge::Abort(a.clone());
+        for skips in [false, true] {
+            let (mut merger, clock) = timed(skips);
+            // Two ways to abort would let a chain decide both.
+            assert_eq!(merger.verify(&key, &Merge::Skip.encode()), skips);
+            assert_eq!(merger.verify(&key, &abort.encode()), !skips);
+            assert_eq!(merger.abort(), skips.then(|| Merge::Skip.encode()));
+            let execute = Merge::Execute { a: a.clone(), b: b.clone() };
+            assert!(merger.verify(&key, &execute.encode()));
+
+            let propose = |merger: &mut Merger, time| {
+                clock.store(time, Ordering::Relaxed);
+                merger.propose(&key).map(|payload| Merge::decode(payload).unwrap())
+            };
+            let gives_up = if skips { Merge::Skip } else { abort.clone() };
+            assert_eq!(propose(&mut merger, 0), None);
+            assert_eq!(merger.submit(a.encode()), Submission::New);
+            assert_eq!(propose(&mut merger, 9), None);
+            assert_eq!(propose(&mut merger, 10), Some(gives_up.clone()));
+            assert_eq!(merger.submit(b.encode()), Submission::New);
+            assert_eq!(propose(&mut merger, 19), Some(execute.clone()));
+            // Too few shared validators seem to answer.
+            let late = if skips { gives_up } else { execute };
+            assert_eq!(propose(&mut merger, 20), Some(late));
+        }
+    }
+
+    #[test]
+    fn a_skip_closes_the_next_join_of_both_chains() {
+        let (mut merger, _) = timed(true);
+        let mut a = State::default();
+        for seed in [50, 51] {
+            a.balances.insert(Slot::Native(PrivateKey::from_seed(seed).id()), 10);
+        }
+        let mut b = a.clone();
+        let (program, id) = (request(0), request(0).id());
+        for height in 1..=3 {
+            let join = a.join(Asset::A, vec![program.clone()]).unwrap();
+            assert_eq!((join.seq, join.programs[0].last), (height, height == 3));
+            for chain in Chain::ALL {
+                let (key, payload) = (Key { height, parent: id }, Merge::Skip.encode());
+                merger.decided(Decided { chain, key, digest: id, payload, partner_bound: true });
+            }
+            let history = merger.history(Chain::A);
+            assert_eq!((history.closed, history.outcome(&id)), ([height; 2], None));
+            assert!(!a.locks.is_empty() && a.settle(Asset::A, &history, height));
+            // Only chain A knows that it gives up on the program.
+            assert_eq!((a.locks.is_empty(), a.done(&id)), (true, height == 3));
+            assert!(a.tries.contains_key(&id) != a.done(&id));
+        }
+        // Chain B never joined, and may not use those numbers any more.
+        assert!(b.settle(Asset::B, &merger.history(Chain::B), 3) && b.idle(Asset::B));
+        assert_eq!((b.closed(), b.done(&id)), (a.closed(), false));
+        for (state, chain) in [(&mut a, Asset::A), (&mut b, Asset::B)] {
+            assert_eq!(state.join(chain, vec![request(1)]).unwrap().seq, 4);
+        }
+    }
+
+    /// Chains join, learn merged blocks late, and skip at any time.
+    #[test]
+    fn random_skips_keep_the_chains_in_step() {
+        let mut r = StdRng::seed_from_u64(1);
+        let (mut ran, mut late, mut unjoined) = (0, 0, 0);
+        for _ in 0..60 {
+            let (mut merger, _) = timed(true);
+            let start = |seeds: [u64; 2]| {
+                let mut state = State::default();
+                for seed in seeds {
+                    state.balances.insert(Slot::Native(PrivateKey::from_seed(seed).id()), 500);
+                }
+                state
+            };
+            let mut states = [start([50, 51]), start([50, 51])];
+            let mut lane: Vec<Merge> = vec![];
+            let mut claims: [Vec<Claim>; 2] = Default::default();
+            for _ in 0..100 {
+                let c = r.random_range(0..2);
+                let (chain, asset) = (Chain::ALL[c], [Asset::A, Asset::B][c]);
+                match r.random_range(0..5) {
+                    0..=1 => {
+                        let seen = states[c].lane_height;
+                        // Often the same programs as the partner.
+                        let open = (0..12).map(request).filter(|r| !states[c].done(&r.id()));
+                        let mut batch: Vec<_> = open.take(r.random_range(1..=3)).collect();
+                        batch.sort_by_key(Request::rank);
+                        let mut next = states[c].clone();
+                        if let Some(join) = next.join(asset, batch) {
+                            late += usize::from((seen as usize) < lane.len());
+                            states[c] = next;
+                            claims[c].push(prove(asset, join));
+                        }
+                    }
+                    2 => {
+                        let closed = merger.history(chain).closed;
+                        let next = |c: usize| claims[c].iter().find(|j| j.seq == closed[c] + 1);
+                        let all = merger.history(chain).height as usize == lane.len();
+                        lane.push(match (next(0), next(1)) {
+                            (Some(a), Some(b)) if all && r.random_ratio(3, 4) => {
+                                Merge::Execute { a: a.clone(), b: b.clone() }
+                            }
+                            _ if r.random_ratio(1, 3) => Merge::Skip,
+                            _ => continue,
+                        });
+                    }
+                    3 => {
+                        let height = merger.history(chain).height + 1;
+                        let Some(merge) = lane.get(height as usize - 1) else { continue };
+                        let digest = Sha256::hash(&[b"any"]);
+                        let (key, payload) = (Key { height, parent: digest }, merge.encode());
+                        let decided = Decided { chain, key, digest, payload, partner_bound: true };
+                        merger.decided(decided);
+                    }
+                    _ => {
+                        let history = merger.history(chain);
+                        let to = r.random_range(states[c].lane_height..=history.height);
+                        let before = states[c].joined;
+                        assert!(states[c].settle(asset, &history, to));
+                        unjoined += states[c].joined - before;
+                    }
+                }
+                for (state, asset) in states.iter().zip([Asset::A, Asset::B]) {
+                    assert_eq!(state.locks.is_empty(), state.idle(asset));
+                    assert!(state.joined - state.closed()[asset as usize] <= 1);
+                }
+            }
+            for (c, asset) in [Asset::A, Asset::B].into_iter().enumerate() {
+                let chain = Chain::ALL[c];
+                for height in merger.history(chain).height + 1..=lane.len() as u64 {
+                    let digest = Sha256::hash(&[b"any"]);
+                    let payload = lane[height as usize - 1].encode();
+                    let key = Key { height, parent: digest };
+                    merger.decided(Decided { chain, key, digest, payload, partner_bound: true });
+                }
+                let history = merger.history(chain);
+                assert!(states[c].settle(asset, &history, history.height));
+            }
+            let [a, b] = [Chain::A, Chain::B].map(|chain| merger.history(chain));
+            assert_eq!((a.closed, states[0].closed()), (b.closed, states[1].closed()));
+            assert_eq!(a.closed[0], a.closed[1], "each merge closes one join of both");
+            for (state, asset) in states.iter().zip([Asset::A, Asset::B]) {
+                let total = state.balances.values().sum::<u64>() + state.get(&Slot::Fees);
+                assert_eq!(total, 1000, "chain {asset:?}");
+            }
+            for id in (0..12).map(|nonce| request(nonce).id()) {
+                assert_eq!(a.outcome(&id), b.outcome(&id));
+                ran += usize::from(a.outcome(&id) == Some(true));
+            }
+        }
+        assert!(ran > 50 && late > 50 && unjoined > 50, "{ran} {late} {unjoined}");
+    }
+
+    #[test]
+    fn a_skipped_program_goes_first_in_the_next_join() {
+        let (mut merger, _) = timed(true);
+        assert_eq!(merger.submit(claim(Asset::A, &request(0)).encode()), Submission::New);
+        assert!(merger.connected());
+        let (parent, chain) = (Sha256::hash(&[b"any"]), Chain::A);
+        let (key, payload) = (Key { height: 1, parent }, Merge::Skip.encode());
+        merger.decided(Decided { chain, key, digest: parent, payload, partner_bound: true });
+        let history = merger.history(Chain::A);
+        assert_eq!(history.missed().keys().copied().collect::<Vec<_>>(), [request(0).id()]);
+        assert_eq!(history.absent, Some(Asset::B));
+        assert!(!merger.connected(), "the claim is closed");
     }
 
     #[test]

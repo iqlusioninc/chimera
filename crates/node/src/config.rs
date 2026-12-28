@@ -36,6 +36,11 @@ pub struct Shape {
     /// Validators that belong only to chain B.
     #[arg(long, default_value_t = 1)]
     pub only_b: usize,
+    /// Allow chains that share fewer validators than about two thirds, and merge as long as at most this
+    /// many of the shared ones are faulty. Merges then need more of them to vote, and can get stuck.
+    /// See docs/low-overlap.md.
+    #[arg(long, value_name = "COUNT")]
+    pub faulty_shared: Option<usize>,
     /// First port. Each validator uses one for peers and one for its API.
     #[arg(long, default_value_t = 9400)]
     pub port: u16,
@@ -132,6 +137,10 @@ pub struct Network {
     /// Swap pools and lending markets by chain.
     #[serde(default)]
     pub markets: BTreeMap<String, Market>,
+    /// If set, merges need votes of more shared validators, and survive if this many are faulty. Chains
+    /// that share fewer than about two thirds of their validators need this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faulty_shared: Option<usize>,
     /// Pace of each chain.
     pub block_time_ms: u64,
     /// First round length of a merged block.
@@ -188,7 +197,7 @@ impl Network {
             let of = |v: &Member| v.chains.contains(chain);
             (0..self.validators.len()).filter(|&i| of(&self.validators[i])).collect::<Vec<_>>()
         };
-        let graph = Graph::new(members("A"), members("B")).context("unusable validator sets")?;
+        let graph = graph(members("A"), members("B"), self.faulty_shared)?;
         let mut accounts = [BTreeMap::new(), BTreeMap::new()];
         for (chain, balances) in &self.accounts {
             for (key, amount) in balances {
@@ -239,6 +248,17 @@ impl Network {
     }
 }
 
+fn graph(
+    a: impl IntoIterator<Item = usize>,
+    b: impl IntoIterator<Item = usize>,
+    faulty_shared: Option<usize>,
+) -> Result<Graph> {
+    match faulty_shared {
+        Some(faulty) => Graph::with_few_shared(a, b, faulty).context("unusable validator sets"),
+        None => Graph::new(a, b).context("unusable validator sets, unless you set faulty_shared"),
+    }
+}
+
 /// Directory with a validator's key and storage.
 pub fn validator_dir(dir: &Path, index: usize) -> PathBuf {
     dir.join(format!("validator-{index}"))
@@ -270,7 +290,7 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
     let last = usize::from(shape.port) + 2 * count;
     ensure!(last <= usize::from(u16::MAX), "ports run past 65535");
     let split = shape.only_a + shape.shared;
-    Graph::new(0..split, shape.only_a..count).context("unusable validator sets")?;
+    graph(0..split, shape.only_a..count, shape.faulty_shared)?;
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -341,6 +361,7 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
     let network = Network {
         validators,
         accounts: accounts.into_iter().map(|(chain, list)| (chain.into(), list)).collect(),
+        faulty_shared: shape.faulty_shared,
         markets: [("A", lending), ("B", pool)].map(|(chain, m)| (chain.into(), m)).into(),
         block_time_ms: 200,
         merge_timeout_ms: 500,
