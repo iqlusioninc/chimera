@@ -364,8 +364,8 @@ the partner is down, too, or captured. The [design](docs/low-overlap.md) explain
 
 ### Rollups
 
-Rollups on the same L1 would need no shared validators, because the L1 can decide for both. There is a [design](docs/rollups.md) for that, with a model
-check of its rules. It is not built.
+Rollups on the same L1 can merge, too. Committees of sequencers would confirm merges with the same voting protocol, and a contract on the L1 would decide them, so the
+tokens never depend on the committees. There is a [design](docs/rollups.md) for that, with proofs of its rules. It is not built.
 
 Without failures a merged block takes four message delays: a proposal and three rounds of votes.
 
@@ -430,7 +430,7 @@ test fail.
 ## Proofs
 
 [`proofs`](proofs) contains machine-checked Lean 4 proofs about models of the voting rules, of
-validator restarts, of leader rounds, of merges, and of how chains settle a merge themselves:
+validator restarts, of leader rounds, of merges, of how chains settle a merge themselves, and of a design for rollups:
 
 - A chain within its own fault limit never decides two values, even if every validator that belongs
   only to the partner, and every tolerated shared one, is faulty.
@@ -446,6 +446,8 @@ validator restarts, of leader rounds, of merges, and of how chains settle a merg
 - Only accounts whose owners signed are locked, and closing a join always unlocks them.
 - With `faulty_shared`, chains that settle merges themselves still agree on every merge. While both are within their limits, they can always
   settle one with at most three blocks, even if no shared validator ever comes back to vote on it.
+- In the [design for rollups](docs/rollups.md), both have the same outcome for every merge, and their bridges can pay, whatever the sequencers do. Confirmed merges
+  run, unless a rollup misses the deadline.
 
 The merge proofs assume that all owners sign, so they do not cover those who agree on chain, or the transit account.
 They cover payments of a chain's own asset, not the contracts, assets on the other chain, or

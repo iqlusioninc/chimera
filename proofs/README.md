@@ -3,7 +3,7 @@
 Machine-checked proofs, in Lean 4, that the voting rules in `crates/hpaxos` are safe and that merges
 in `crates/merge` are atomic. They also show that crashes and restarts never make a validator
 contradict itself, that a chain keeps deciding once the network is stable, and that chains with few
-shared validators can always settle a merge themselves.
+shared validators can always settle a merge themselves. One more model is about a design for rollups that is not built.
 
 ## Check them
 
@@ -173,6 +173,42 @@ These assume:
 
 `way_out` says that such blocks are valid, not that validators propose them. That each chain hears from its
 partner, that a leader then makes the block, and that the base chain finalizes it, is tested but not proven.
+
+## Rollups (`Rollup`)
+
+A model of the [design for rollups](../docs/rollups.md) on the same L1. Committees of sequencers certify what becomes of a merge, rollups build on that at once, and
+a contract on the L1 decides. **There is no Rust code for this yet,** so nothing is compared.
+
+These hold for any certificates, so also if all sequencers are faulty:
+
+| Theorem | Statement |
+| --- | --- |
+| `outcomes_are_final` | Once a merge ran, or was skipped, or its deadline passed, that never changes. |
+| `rollups_agree` | Whatever merge both rollups have applied in what they have proven, at any two times, ran on both or was skipped by both. |
+| `bridges_can_pay` | Each bridge has all that its rollup has proven and that is not paid yet. |
+| `tokens_conserved` | When no proven join is open, both rollups together have as many tokens as at the start, with those withdrawn. |
+| `can_unlock_alone` | From any state that the contract would accept, a rollup with an open join can close it without its partner and without a certificate, once at most `wait` has passed. |
+| `merge_is_atomic` | `Merge.merge_is_atomic` holds for what both rollups have proven, without assuming that they agree. |
+
+These assume that there are never certificates for two outcomes of the same merge:
+
+| Theorem | Statement |
+| --- | --- |
+| `confirmed_run` | A certified merge runs, or its deadline passes first. |
+| `confirmed_skip` | A merge with a certified skip never runs. |
+| `can_run` | If both joins are proven and the deadline has not passed, whoever has the certificate can run the merge, unless it ran already. |
+| `fast_batches_hold` | The contract accepts a batch that only applied certified merges once it has decided them, unless one missed its deadline. |
+| `committees_agree` | The voting rules provide that assumption, within their limits on faulty validators. |
+
+| Example | Statement |
+| --- | --- |
+| `Examples.confirmed_early` | A user withdraws tokens that a merge brought, in a batch that is posted before the L1 has any proof. Later the L1 pays. |
+| `Examples.unchecked_cannot_pay`, `careless_cannot_pay`, `unbacked_cannot_pay`, `unproven_cannot_pay` | A bridge cannot pay if the contract does not compare outcomes, also when users leave a dead rollup, if merges do not move tokens between the bridges, or if joins need no proof. |
+| `Examples.late_changes_outcome` | If merges may run late, one that was skipped can still run. |
+| `Examples.uncertified_breaks_confirmation` | If running a merge needs no certificate, another one than the confirmed one can run in time. |
+
+These assume that validity proofs are right, and say which outcomes a batch applied. Reorgs of the L1 are not in the model. The theorems hold for every
+chain that the L1 can end up on. New deposits are left out.
 
 ## How the models map to the Rust
 
