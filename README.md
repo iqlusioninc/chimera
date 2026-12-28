@@ -336,7 +336,7 @@ The last row sets how much the validator sets must overlap. With 100 validators 
 | 100 | 33 |
 | 80 | 13 |
 | 67 | 0 |
-| 66 or fewer | not supported |
+| 66 or fewer | not supported, but there is a [design](docs/low-overlap.md) for 34 and more |
 
 Beyond that limit the chains can disagree about whether a merge happened, although neither forks.
 A captured chain can also lie about its own accounts, so a counterparty can be paid in worthless
@@ -548,7 +548,8 @@ after 0.3 s instead of 1.8 s.
   them together can still build large branching histories, which the others must fetch one step per
   round trip. A validator that is missing over 32 MiB of one signer's history for a block cannot
   catch up on that block.
-- Exactly two chains with fixed validator sets and one vote per validator.
+- Exactly two chains with fixed validator sets and one vote per validator. They have to share about two thirds of
+  their validators. A [design](docs/low-overlap.md) says how fewer could be enough, and what that costs.
 - Votes are individual ML-DSA signatures, with no aggregation. A certificate from 5 validators has
   17 KB, and one from 86, the quorum of the largest chain, 285 KB.
 - A chain keeps the key of everyone who ever sent it a transaction, 2 KB each. So a state can hold about
