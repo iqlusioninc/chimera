@@ -442,17 +442,21 @@ theorem claim_verified {m : Merged n} (h : m.verify = true) {c : Chain} {j : Joi
     simp only [Merged.claim] at hc
     split at hc <;> simp at hc
     subst hc; rename_i e; exact e ▸ h
+  | skip => simp [Merged.claim] at hc
 
 /-- Closing a join neither creates nor destroys units of the chain's asset. -/
-theorem Inv.apply_supply {c : Chain} {s : State n} (h : Inv c s) {m : Merged n} {j : Join n}
-    (hc : m.claim c = some j) (ho : s.openJoin = some j) :
+theorem Inv.apply_supply {c : Chain} {s : State n} (h : Inv c s) {m : Merged n}
+    (own : ∀ j, m.claim c = some j → s.openJoin = some j) :
     (s.apply c (resolve m)).supply = s.supply := by
-  have hl := (h.held j ho).lookup
   simp only [State.supply]
   suffices total (s.apply c (resolve m)).balance = total s.balance by rw [this]; rfl
   cases m with
   | abort c' x => congr 1; funext i; simp [State.apply, resolve]
+  | skip => congr 1; funext i; simp [State.apply, resolve]
   | execute a b =>
+    obtain ⟨j, hc⟩ : ∃ j, (Merged.execute a b).claim c = some j := ⟨_, rfl⟩
+    have ho := own j hc
+    have hl := (h.held j ho).lookup
     have hs := runAll_spec (shared a b) (joinedView a b) c
     have hv := joinedView_own hc
     have key := sum_exchange (List.finRange n) (s.apply c (resolve (.execute a b))).balance
@@ -491,15 +495,15 @@ theorem advance_closed {c c' : Chain} {h : History n} {s : State n} {k : Nat}
         | some r => exact absurd e (ne r)
 
 theorem advance_keeps (c : Chain) (h : History n) (s : State n) (k d : Nat) :
-    (s.advance c h k d).joined = s.joined ∧ (s.advance c h k d).fees = s.fees ∧
+    s.joined ≤ (s.advance c h k d).joined ∧ (s.advance c h k d).fees = s.fees ∧
       (s.advance c h k d).laneHeight = s.laneHeight ∧
       ∀ id ∈ s.spent, id ∈ (s.advance c h k d).spent := by
   induction d with
-  | zero => exact ⟨rfl, rfl, rfl, fun _ h => h⟩
+  | zero => exact ⟨Nat.le_refl _, rfl, rfl, fun _ h => h⟩
   | succ d ih =>
     simp only [State.advance]
     split
-    · exact ⟨ih.1, ih.2.1, ih.2.2.1, fun id hi => by
+    · exact ⟨by have := ih.1; simp only [State.apply]; split <;> omega, ih.2.1, ih.2.2.1, fun id hi => by
         simp only [State.apply, List.mem_append]; exact .inr (ih.2.2.2 id hi)⟩
     · exact ih
 
@@ -526,7 +530,7 @@ theorem advance_spends (c : Chain) (h : History n) (s : State n) (k d : Nat) {e 
     simp only [State.advance]
     by_cases hd : e = k + d
     · subst hd; rw [he]
-      simp only [State.apply, List.mem_append]; exact .inl (List.mem_map_of_mem hp)
+      simp only [State.apply, List.mem_append]; exact .inl (.inl (List.mem_map_of_mem hp))
     · have := ih (by omega) p hp
       split
       · simp only [State.apply, List.mem_append]; exact .inr this
@@ -541,91 +545,129 @@ structure Backed (c : Chain) (h : History n) (s : State n) (e : Nat) (r : Resolu
   seq : ∀ j, m.claim c = some j → j.seq = closedBy c (h.effects.take e) + 1
   made : ∀ j, m.claim c = some j → j.seq ≤ s.joined ∧ (s.closed c < j.seq → s.openJoin = some j)
 
-/-- The merged blocks that a chain applies at once close its open join, or leave everything as it
-is. They cannot close two joins. -/
+theorem closes_claim {m : Merged n} {c : Chain} (h : (resolve m).closes c = true)
+    (hs : (resolve m).skips = false) : ∃ j, m.claim c = some j := by
+  rw [resolve_closes, hs, Bool.or_false] at h; exact Option.isSome_iff_exists.mp h
+
+/-- The first of the merged blocks that a chain applies at once and that closes its next join, if any,
+closes its open one. The later ones are skipped merges, for which it had nothing locked. -/
 theorem Inv.advance {c : Chain} {h : History n} {s : State n} (hi : Inv c s) {k : Nat}
     (hs : s.closed c = closedBy c (h.effects.take k)) (d : Nat)
     (hb : ∀ e, k ≤ e → e < k + d → ∀ r, h.effects[e]? = some (some r) →
       ∃ m, Backed c h s e r m) :
     let t := s.advance c h k d
     (t.openJoin = s.openJoin ∧ t.balance = s.balance ∧ t.closed c = s.closed c ∧
+      t.joined = s.joined ∧
       ∀ e r, k ≤ e → e < k + d → h.effects[e]? = some (some r) → r.closes c = false) ∨
-    (∃ e m j, k ≤ e ∧ e < k + d ∧ h.effects[e]? = some (some (resolve m)) ∧
-      m.claim c = some j ∧ s.openJoin = some j ∧ t.openJoin = none ∧
-      t.closed c = s.closed c + 1 ∧ t.balance = (s.apply c (resolve m)).balance ∧
+    (∃ e m, k ≤ e ∧ e < k + d ∧ h.effects[e]? = some (some (resolve m)) ∧
+      (∀ j, m.claim c = some j → s.openJoin = some j) ∧ t.openJoin = none ∧
+      t.joined = t.closed c ∧ s.closed c < t.closed c ∧
+      t.balance = (s.apply c (resolve m)).balance ∧
       ∀ e' r, k ≤ e' → e' < k + d → h.effects[e']? = some (some r) → r.closes c = true →
-        e' = e) := by
+        r.skips = false → e' = e) := by
   induction d with
-  | zero => exact .inl ⟨rfl, rfl, rfl, fun e r h1 h2 => by omega⟩
+  | zero => exact .inl ⟨rfl, rfl, rfl, rfl, fun e r h1 h2 => by omega⟩
   | succ d ih =>
     have ih := ih fun e h1 h2 => hb e h1 (by omega)
     have hcl := advance_closed (c := c) (c' := c) hs d
+    have hle := (advance_keeps c h s k d).1
     -- Nothing closes at this step.
     have quiet : ∀ (u : State n), u.openJoin = (s.advance c h k d).openJoin →
         u.balance = (s.advance c h k d).balance → u.closed c = (s.advance c h k d).closed c →
+        u.joined = (s.advance c h k d).joined →
         (∀ r, h.effects[k + d]? = some (some r) → r.closes c = false) →
         ((u.openJoin = s.openJoin ∧ u.balance = s.balance ∧ u.closed c = s.closed c ∧
+          u.joined = s.joined ∧
           ∀ e r, k ≤ e → e < k + (d + 1) → h.effects[e]? = some (some r) → r.closes c = false) ∨
-        (∃ e m j, k ≤ e ∧ e < k + (d + 1) ∧ h.effects[e]? = some (some (resolve m)) ∧
-          m.claim c = some j ∧ s.openJoin = some j ∧ u.openJoin = none ∧
-          u.closed c = s.closed c + 1 ∧ u.balance = (s.apply c (resolve m)).balance ∧
+        (∃ e m, k ≤ e ∧ e < k + (d + 1) ∧ h.effects[e]? = some (some (resolve m)) ∧
+          (∀ j, m.claim c = some j → s.openJoin = some j) ∧ u.openJoin = none ∧
+          u.joined = u.closed c ∧ s.closed c < u.closed c ∧
+          u.balance = (s.apply c (resolve m)).balance ∧
           ∀ e' r, k ≤ e' → e' < k + (d + 1) → h.effects[e']? = some (some r) →
-            r.closes c = true → e' = e)) := by
-      intro u h1 h2 h3 hq
-      rcases ih with ⟨a, b, f, g⟩ | ⟨e, m, j, a1, a2, a3, a4, a5, a6, a7, a8, a9⟩
-      · refine .inl ⟨h1.trans a, h2.trans b, h3.trans f, fun e r e1 e2 he => ?_⟩
+            r.closes c = true → r.skips = false → e' = e)) := by
+      intro u h1 h2 h3 h4 hq
+      rcases ih with ⟨a, b, f, f', g⟩ | ⟨e, m, a1, a2, a3, a4, a5, a6, a7, a8, a9⟩
+      · refine .inl ⟨h1.trans a, h2.trans b, h3.trans f, h4.trans f', fun e r e1 e2 he => ?_⟩
         by_cases hd : e = k + d
         · exact hq r (hd ▸ he)
         · exact g e r e1 (by omega) he
-      · refine .inr ⟨e, m, j, a1, by omega, a3, a4, a5, h1.trans a6, h3.trans a7, h2.trans a8, ?_⟩
-        intro e' r e1 e2 he hcr
+      · refine .inr ⟨e, m, a1, by omega, a3, a4, h1.trans a5, by rw [h4, h3]; exact a6,
+          by rw [h3]; exact a7, h2.trans a8, ?_⟩
+        intro e' r e1 e2 he hcr hsk
         by_cases hd : e' = k + d
         · rw [hq r (hd ▸ he)] at hcr; cases hcr
-        · exact a9 e' r e1 (by omega) he hcr
+        · exact a9 e' r e1 (by omega) he hcr hsk
     simp only [State.advance]
     split
     · rename_i r he
-      by_cases hr : r.closes c = true
-      · obtain ⟨m, hm⟩ := hb (k + d) (by omega) (by omega) r he
-        have hsm := hm.same; subst hsm
-        rw [resolve_closes] at hr
-        obtain ⟨j, hj⟩ := Option.isSome_iff_exists.mp hr
-        have h1 := hm.seq j hj
-        have h2 := hm.made j hj
-        have h3 := hi.joined_le
-        rcases ih with ⟨a, b, f, g⟩ | ⟨e, x, y, _, _, _, _, _, _, a7, _, _⟩
-        · have ho := h2.2 (by omega)
-          refine .inr ⟨k + d, m, j, by omega, by omega, he, hj, ho, ?_, ?_, ?_, ?_⟩
-          · simp [State.apply, resolve_closes, hj]
-          · simp [State.apply, resolve_closes, hj, f]
+      obtain ⟨m, hm⟩ := hb (k + d) (by omega) (by omega) r he
+      have hsm := hm.same; subst hsm
+      by_cases hr : (resolve m).closes c = true
+      · have h3 := hi.joined_le
+        rcases ih with ⟨a, b, f, f', g⟩ | ⟨e, x, a1, a2, a3, a4, a5, a6, a7, a8, a9⟩
+        · have own : ∀ j, m.claim c = some j → s.openJoin = some j := fun j hj => by
+            have h1 := hm.seq j hj
+            exact (hm.made j hj).2 (by omega)
+          refine .inr ⟨k + d, m, by omega, by omega, he, own, by simp [State.apply, hr], ?_, ?_, ?_,
+            ?_⟩
+          · simp only [State.apply, hr, ite_true, f, f']
+            cases ho : s.openJoin with
+            | none =>
+              have hk : (resolve m).skips = true := by
+                cases hk : (resolve m).skips with
+                | true => rfl
+                | false =>
+                  obtain ⟨j, hj⟩ := closes_claim hr hk
+                  rw [own j hj] at ho; cases ho
+              simp [hk, hi.idle ho]
+            | some j => simp [(hi.held j ho).joined]
+          · simp [State.apply, hr, f]
           · funext i; simp [State.apply, State.locks, a, b]
-          · intro e' r e1 e2 he' hcr
+          · intro e' r e1 e2 he' hcr _
             by_cases hd : e' = k + d
             · exact hd
             · rw [g e' r e1 (by omega) he'] at hcr; cases hcr
-        · omega
-      · have hr : r.closes c = false := by simpa using hr
+        · -- Only a skipped merge can come after that.
+          have hk : (resolve m).skips = true := by
+            cases hk : (resolve m).skips with
+            | true => rfl
+            | false =>
+              obtain ⟨j, hj⟩ := closes_claim hr hk
+              have h1 := hm.seq j hj
+              have h2 := (hm.made j hj).1
+              omega
+          refine .inr ⟨e, x, a1, by omega, a3, a4, by simp [State.apply, hr], ?_, ?_, ?_, ?_⟩
+          · simp [State.apply, hr, hk, a6]
+          · simp only [State.apply, hr, ite_true]; omega
+          · rw [← a8]; funext i; simp [State.apply, State.locks, a5]
+          · intro e' r e1 e2 he' hcr hsk
+            by_cases hd : e' = k + d
+            · subst hd; rw [he] at he'; cases he'; rw [hk] at hsk; cases hsk
+            · exact a9 e' r e1 (by omega) he' hcr hsk
+      · have hr : (resolve m).closes c = false := by simpa using hr
+        have hk : (resolve m).skips = false := by
+          rw [resolve_closes, Bool.or_eq_false_iff] at hr; exact hr.2
         exact quiet _ (by simp [State.apply, hr]) (by funext i; simp [State.apply, hr])
-          (by simp [State.apply, hr]) (fun r' e' => by rw [he] at e'; cases e'; exact hr)
+          (by simp [State.apply, hr]) (by simp [State.apply, hk])
+          (fun r' e' => by rw [he] at e'; cases e'; exact hr)
     · rename_i ne
-      exact quiet _ rfl rfl rfl (fun r e' => absurd e' (ne r))
+      exact quiet _ rfl rfl rfl rfl (fun r e' => absurd e' (ne r))
 
 theorem Inv.advance_inv {c : Chain} {h : History n} {s : State n} (hi : Inv c s) {k : Nat}
     (hs : s.closed c = closedBy c (h.effects.take k)) (d : Nat)
     (hb : ∀ e, k ≤ e → e < k + d → ∀ r, h.effects[e]? = some (some r) →
       ∃ m, Backed c h s e r m) :
     Inv c (s.advance c h k d) ∧ (s.advance c h k d).supply = s.supply := by
-  obtain ⟨kj, kf, _, _⟩ := advance_keeps c h s k d
-  rcases hi.advance hs d hb with ⟨a, b, f, _⟩ | ⟨e, m, j, _, _, _, a4, a5, a6, a7, a8, _⟩
+  obtain ⟨_, kf, _, _⟩ := advance_keeps c h s k d
+  rcases hi.advance hs d hb with ⟨a, b, f, f', _⟩ | ⟨e, m, _, _, _, a4, a5, a6, _, a8, _⟩
   · refine ⟨⟨fun ho => ?_, fun j ho => ?_⟩, by simp only [State.supply, b, kf]⟩
-    · rw [kj, f]; exact hi.idle (a ▸ ho)
+    · rw [f', f]; exact hi.idle (a ▸ ho)
     · have g := hi.held j (a ▸ ho)
-      exact ⟨by rw [kj, f]; exact g.joined, g.verified, by rw [f]; exact g.seq,
+      exact ⟨by rw [f', f]; exact g.joined, g.verified, by rw [f]; exact g.seq,
         fun p hp => by rw [b]; exact g.real p hp⟩
-  · refine ⟨⟨fun _ => ?_, fun j ho => by rw [a6] at ho; cases ho⟩, ?_⟩
-    · rw [kj, a7]; exact (hi.held j a5).joined
-    · have := hi.apply_supply a4 a5
-      simp only [State.supply] at this ⊢
-      rw [a8, kf]; exact this
+  · refine ⟨⟨fun _ => a6, fun j ho => by rw [a5] at ho; cases ho⟩, ?_⟩
+    have := hi.apply_supply a4
+    simp only [State.supply] at this ⊢
+    rw [a8, kf]; exact this
 
 end Merge

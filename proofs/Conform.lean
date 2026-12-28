@@ -1,5 +1,6 @@
 import HPaxos.Dag
 import Merge.Model
+import Exit.Model
 import Restart.Model
 
 /-!
@@ -141,8 +142,10 @@ def join : Parse (Merge.Join n) := do
     ← many (do return (← account, ← next)), ← next, ← next⟩
 
 def merged : Parse (Merge.Merged n) := do
-  if (← next) == 0 then return .execute (← join) (← join)
-  else return .abort (← chain) (← join)
+  match ← next with
+  | 0 => return .execute (← join) (← join)
+  | 1 => return .abort (← chain) (← join)
+  | _ => return .skip
 
 def transfer : Parse (Merge.Transfer n) := do
   return ⟨← chain, ← account, ← account, ← next, ← next, ← next, (← next) == 1⟩
@@ -240,6 +243,29 @@ def stepMerge (s : Chains) (tag : String) : Parse (Chains × List Nat) := do
         ({ s with state := put s.state c t }, 1 :: showState c t)
   | _ => failure
 
+/-! ## Exits -/
+
+/-- Merged blocks are numbers here, newest first. `Merge::Skip` is 0. -/
+def lane : Parse (Exit.Lane Nat) := do return ⟨← many next, (← next) == 1⟩
+
+def stepExit (_ : Unit) (tag : String) : Parse (Unit × List Nat) := do
+  if tag ≠ "E" then failure
+  let giveUp ← next
+  let c ← chain
+  let opened ← if (← next) == 0 then pure none else some <$> next
+  let time ← next
+  let state ← lane
+  let history ← many next
+  let exit ← match ← next with
+    | 0 => pure none
+    | 1 => pure (some .yield)
+    | 2 => some <$> .abort <$> lane
+    | _ => pure (some (.follow (← lane) (← many next)))
+  let block : Exit.Block Nat := ⟨exit, ← lane⟩
+  return ((), match Exit.execute (Exit.exit 0) giveUp c opened time state history block with
+    | none => [0]
+    | some s => [1, s.applied.length, flag s.yielded])
+
 /-- Replays one file. Returns the number of lines, or fails at the first difference. -/
 def replay {σ : Type} (path : String) (start : σ)
     (step : σ → String → Parse (σ × List Nat)) : IO Nat := do
@@ -260,17 +286,18 @@ def replay {σ : Type} (path : String) (start : σ)
   return count
 
 def main (args : List String) : IO UInt32 := do
-  let [voting, acceptors, merges] := args
-    | throw <| IO.userError "usage: conform VOTING_TRACE ACCEPTOR_TRACE MERGE_TRACE"
+  let [voting, acceptors, merges, exits] := args
+    | throw <| IO.userError "usage: conform VOTING_TRACE ACCEPTOR_TRACE MERGE_TRACE EXIT_TRACE"
   let a ← IO.asTask (prio := .dedicated)
     (replay voting ⟨.plain 0 fun _ _ => false, fun _ => 1, .empty⟩ stepVoting)
   let c ← IO.asTask (prio := .dedicated)
     (replay acceptors ⟨.plain 0 fun _ _ => false, 0, 0, .new⟩ stepVoter)
   let b ← replay merges ⟨0, fun _ => .new (fun _ => 0) 0 0 0, fun _ => .empty⟩ stepMerge
+  let e ← replay exits () stepExit
   let a ← IO.ofExcept a.get
   let c ← IO.ofExcept c.get
-  if a < 1000 || b < 1000 || c < 1000 then
-    throw <| IO.userError s!"traces are too short: {a}, {c} and {b} lines"
-  IO.println s!"The model matches the Rust code on {a} voting steps, {c} acceptor steps and {b} \
-    merge steps."
+  if a < 1000 || b < 1000 || c < 1000 || e < 1000 then
+    throw <| IO.userError s!"traces are too short: {a}, {c}, {b} and {e} lines"
+  IO.println s!"The model matches the Rust code on {a} voting steps, {c} acceptor steps, {b} \
+    merge steps and {e} exits."
   return 0
