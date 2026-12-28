@@ -9,12 +9,11 @@
 //! them as [`Slot`]s, and this module says where contracts see them. If one number had two names, two
 //! programs could change two copies of it.
 use crate::{
-    base::JOIN_BODY,
     evm::{
         self, Address, Done, FEES, Log, MARKET, RELAY, Receipt, SYSTEM, address, allowance, stored,
     },
     market::Slot,
-    tx::{Asset, MAX_SLOTS, Op, Request, UserId, View, record},
+    tx::{Asset, JOIN_BODY, MAX_SLOTS, Op, Request, UserId, View, record},
 };
 use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, Write};

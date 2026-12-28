@@ -12,9 +12,7 @@
 //! transaction that would change a locked slot does not get into a block, whichever contract does it.
 use crate::{
     calls::{Called, Loaded, Place},
-    eth::AccessList,
     market::Slot,
-    state::Refusal,
     tx::{Asset, Op, Request, UserId, record},
 };
 use bytes::{BufMut, Bytes};
@@ -38,6 +36,25 @@ use std::{
 
 /// Names an account of the EVM.
 pub type Address = [u8; 20];
+/// Addresses and storage that a transaction announces, see EIP-2930.
+pub type AccessList = Vec<(Address, Vec<[u8; 32]>)>;
+
+/// Why a program cannot run now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// It ran before.
+    Repeated,
+    /// A merge has locked something it needs.
+    Locked,
+    /// It is too late for it.
+    Expired,
+    /// It expires more than [`MAX_EXPIRY`](crate::tx::MAX_EXPIRY) after now.
+    Early,
+    /// The block has no room for the gas that it may need.
+    Full,
+    /// A step fails, or it is not for this chain.
+    Failed,
+}
 
 /// The contract that holds everything besides users' own ether.
 pub const MARKET: Address = *b"chimera-merge-market";

@@ -9,18 +9,19 @@
 //!
 //! There is no real L1 here and no real proof. A [`Proof`] is a value that can only be made by running
 //! what it is about. `proofs/Rollup` has a model of the contract, and what is proven about it.
+pub use crate::joint::Effect;
 use crate::{
     base,
-    merger::{Decisions, History, numbered, resolve, verify_join, verify_merge_with},
+    merger::{Decisions, History, numbered, verify_join, verify_merge_with},
     state::State,
     sync,
-    tx::{Asset, Block, Header, Merge, Scheme, UserId, WITHDRAWN, lane_tip},
+    tx::{Asset, Block, Claim, Header, Merge, Scheme, UserId, WITHDRAWN, lane_tip},
 };
 use bytes::Bytes;
 use chimera_lane::{Chain, Key};
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_consensus::{simplex::types::Finalization, types::Round};
-use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
+use commonware_cryptography::sha256::Digest;
 use commonware_parallel::Sequential;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -34,6 +35,14 @@ const ASSETS: [Asset; 2] = [Asset::A, Asset::B];
 /// computation, so whoever has one can believe it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proof<T>(T);
+
+#[cfg(test)]
+impl<T> Proof<T> {
+    /// Proofs say something true, but maybe about something else.
+    pub(crate) fn of(statement: T) -> Self {
+        Self(statement)
+    }
+}
 
 impl<T> Deref for Proof<T> {
     type Target = T;
@@ -125,39 +134,17 @@ impl Proof<Transition> {
     }
 }
 
-/// Says what a merge does.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Effect {
-    /// Digest of the merge.
-    pub merge: Digest,
-    /// Digests of the joins of both rollups.
-    pub joins: [Digest; 2],
-    /// For each rollup, how much of each asset its join locked, and how much is there afterwards.
-    pub moves: [[(u64, u64); 2]; 2],
-}
-
 impl Proof<Effect> {
     /// Runs the merge. `None` if it is malformed, or runs nothing.
     pub fn of_merge(merge: &Merge) -> Option<Self> {
         let Merge::Execute { a, b } = merge else { return None };
-        if !verify_merge_with(merge, verify_join) {
-            return None;
-        }
-        let joins = [a.join()?, b.join()?];
-        let writes = resolve(merge).writes;
-        let mut moves = [[(0u64, 0u64); 2]; 2];
-        for (chain, join) in ASSETS.into_iter().zip(joins) {
-            for (slot, old) in &join.locked {
-                let Some(asset) = slot.asset(chain) else { continue };
-                let (before, after) = &mut moves[chain as usize][asset as usize];
-                *before = before.checked_add(*old)?;
-                *after = after.checked_add(*writes.get(&(chain, slot.clone()))?)?;
-            }
-        }
-        let digests = joins.map(|join| Sha256::hash(&[join.encode().as_ref()]));
-        let merge = Sha256::hash(&[merge.encode().as_ref()]);
-        Some(Self(Effect { merge, joins: digests, moves }))
+        Effect::new([a.join()?, b.join()?], [a, b].map(site)).map(Self)
     }
+}
+
+/// Height and time of the block with the join.
+fn site(claim: &Claim) -> (u64, u64) {
+    (claim.block.height, claim.block.time)
 }
 
 /// Shows that both committees agreed on a merge, because one of them went on from it.
@@ -463,7 +450,13 @@ impl Contract {
         }
         if *merge != Merge::Skip {
             let effect = effect.ok_or(Refusal::Malformed)?;
-            if effect.merge != Sha256::hash(&[merge.encode().as_ref()])
+            let Merge::Execute { a, b } = merge else { return Err(Refusal::Malformed) };
+            let same = |(claim, join): (&Claim, &Digest)| {
+                claim.join().is_some_and(|open| open.digest() == *join)
+            };
+            if (a.chain(), b.chain()) != (Asset::A, Asset::B)
+                || ![a, b].into_iter().zip(&effect.joins).all(same)
+                || [a, b].map(site) != effect.blocks
                 || !numbered(merge, key.height)
             {
                 return Err(Refusal::Malformed);
@@ -718,6 +711,7 @@ mod tests {
     };
     use chimera_lane::keys::PrivateKey;
     use commonware_cryptography::Signer as _;
+    use commonware_cryptography::{Hasher as _, Sha256};
 
     fn key(seed: u64) -> PrivateKey {
         PrivateKey::from_seed(seed)

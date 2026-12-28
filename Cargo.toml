@@ -15,14 +15,14 @@ anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 bytes = "1"
 chimera-hpaxos = { path = "crates/hpaxos", version = "0.1.0" }
-chimera-lane = { path = "crates/lane", version = "0.1.0" }
+chimera-lane = { path = "crates/lane", version = "0.1.0", default-features = false }
 chimera-merge = { path = "crates/merge", version = "0.1.0" }
 clap = { version = "4", features = ["derive"] }
 commonware-actor = "2026.12.0"
 commonware-codec = "2026.12.0"
 commonware-consensus = "2026.12.0"
-commonware-cryptography = "2026.12.0"
-commonware-cryptography-ml-dsa = "2026.12.0"
+commonware-cryptography = { version = "2026.12.0", default-features = false }
+commonware-cryptography-ml-dsa = { version = "2026.12.0", default-features = false }
 commonware-cryptography-ml-kem = "2026.12.0"
 commonware-formatting = "2026.12.0"
 commonware-macros = "2026.12.0"

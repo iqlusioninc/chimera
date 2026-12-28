@@ -4,8 +4,7 @@
 //! Everything is a [`Slot`] with one number in it. A merge locks slots, whatever they stand for.
 use crate::{
     calls::{Calls, Failure, Why},
-    evm::{Evm, Rules},
-    state::State,
+    evm::Rules,
     tx::{Asset, Fill, Op, TRANSIT, UserId, View, WITHDRAWN},
 };
 use bytes::{BufMut, Bytes};
@@ -179,10 +178,11 @@ pub struct Contracts {
 
 /// The state of both chains before their first block, or `None` if there is more than `u64::MAX`
 /// of an asset, or if two users have the same address in an EVM.
+#[cfg(feature = "node")]
 pub fn genesis(
     accounts: &[BTreeMap<UserId, u64>; 2],
     contracts: &[Contracts; 2],
-) -> Option<[State; 2]> {
+) -> Option<[crate::state::State; 2]> {
     fn sum(mut amounts: impl Iterator<Item = u64>) -> Option<u64> {
         amounts.try_fold(0u64, |total, amount| total.checked_add(amount))
     }
@@ -194,8 +194,8 @@ pub fn genesis(
         let here = [abroad, own.reserves[chain as usize]];
         sum(accounts[chain as usize].values().copied().chain(here))?;
         let bridged = own.bridged.iter().map(|(user, x)| (Slot::Bridged(*user), *x));
-        let mut state = State::new(BTreeMap::new());
-        state.evm = own.evm.map(|rules| Evm::new(chain, rules));
+        let mut state = crate::state::State::new(BTreeMap::new());
+        state.evm = own.evm.map(|rules| crate::evm::Evm::new(chain, rules));
         let native = accounts[chain as usize].iter().map(|(user, x)| (Slot::Native(*user), *x));
         let users: Vec<_> = native.chain(bridged).collect();
         state.fits(users.iter().map(|(slot, _)| slot)).then_some(())?;
@@ -426,7 +426,7 @@ pub(crate) fn execute(
 mod tests {
     use super::*;
     use crate::{
-        state::{KEEP_SPENT, Refusal},
+        state::{KEEP_SPENT, Refusal, State},
         tx::{Fee, Keys, MAX_EXPIRY, Request, Transfer, User as _},
     };
     use chimera_lane::keys::PrivateKey;

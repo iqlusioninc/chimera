@@ -64,9 +64,6 @@ use tracing::{debug, error, info};
 pub const MAX_MESSAGE: usize = 2 * MAX_PAYLOAD;
 /// Target size of a block's transactions. Keeps two claims within one merged block.
 const MAX_BODY: usize = MAX_PAYLOAD / 3;
-/// Part of that which payments and single-chain programs leave to waiting programs for both chains, if
-/// a join is due. It is the same on both chains, so that they have room for the same programs.
-pub(crate) const JOIN_BODY: usize = MAX_BODY / 4 * 3;
 /// Ancestors sent along with a requested block, to speed up catching up.
 const FETCH_BLOCKS: usize = 64;
 /// Blocks kept that arrived before consensus mentioned them.
@@ -791,11 +788,11 @@ impl Ledger {
             let (mut reserved, mut count) = (0, 0);
             let mut budget = Budget::default();
             for request in if theirs.is_empty() { &ours } else { &theirs } {
-                if !idle || count == MAX_ITEMS || reserved == JOIN_BODY {
+                if !idle || count == MAX_ITEMS || reserved == crate::tx::JOIN_BODY {
                     break;
                 }
                 if state.ready(asset, request) && budget.add(request) {
-                    reserved = JOIN_BODY.min(reserved + request.room());
+                    reserved = crate::tx::JOIN_BODY.min(reserved + request.room());
                     count += 1;
                 }
             }

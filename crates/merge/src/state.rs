@@ -1,4 +1,5 @@
 //! Accounts of a base chain and how blocks change them.
+pub use crate::evm::Refusal;
 use crate::{
     calls::{self, Budget, Place},
     demand::Demand,
@@ -86,23 +87,6 @@ pub struct State {
     pub(crate) from_l1: bool,
     /// Digest of the open join of a rollup.
     pub(crate) open: Option<Digest>,
-}
-
-/// Why a program cannot run now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    /// It ran before.
-    Repeated,
-    /// A merge has locked something it needs.
-    Locked,
-    /// It is too late for it.
-    Expired,
-    /// It expires more than [`MAX_EXPIRY`](crate::tx::MAX_EXPIRY) after now.
-    Early,
-    /// The block has no room for the gas that it may need.
-    Full,
-    /// A step fails, or it is not for this chain.
-    Failed,
 }
 
 impl Default for State {

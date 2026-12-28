@@ -273,20 +273,57 @@ What is missing:
   have no network, have reorgs.
 - **Deposits.** All tokens are there from the start.
 - **Rollups with an EVM** were not tried. Withdrawing from contracts, and Ethereum transactions that withdraw, do not exist.
+- **Real proofs in the contract.** It still takes the stand-in. A merge can be [proven](#proving-a-merge), but a rollup's own blocks cannot yet.
 - **Publishing the data.** The contract has all merges, as if from blobs, but nobody checks that batches are published.
 - Fees for whoever runs a merge, and limits on how much one can move.
+
+## Proving a merge
+
+`resolve` runs in a zkVM, with the EVM and everything else that a merge can do. It is the same code that validators run, in [`joint.rs`](../crates/merge/src/joint.rs), and
+[`zk`](../zk/README.md) has the program around it. The proof makes 160 bytes public:
+
+- the digests of both joins,
+- the heights and times of the blocks that have them, because contracts can ask for these,
+- how much of each asset was locked on each rollup before and after.
+
+The contract compares these with the merge that the committees agreed on. **The proof does not check signatures.** It does not have to: the contract only accepts joins that the
+rollups have proven, and a join is only valid if everybody signed. Post-quantum signatures are most of the work otherwise.
+
+Millions of cycles in two zkVMs:
+
+| Merge | SP1 6.10 | RISC Zero 3.2 | SP1, if it checked signatures |
+|---|---|---|---|
+| 1 payment to the other rollup, with a swap | 0.26 | 0.23 | 3.1 |
+| 8 of them | 2.0 | 1.9 | 24.8 |
+| 32 of them | 8.2 | 7.4 | 99.3 |
+| 1 with a small contract call | 0.92 | 1.7 | 3.8 |
+
+Seconds for a proof of constant size, with 8 cores of a server from 2021 and no GPU:
+
+| Merge | SP1 | RISC Zero |
+|---|---|---|
+| 1 payment | 126 | 96 |
+| 1 contract call | 139 | 391 |
+| 8 payments | 177 | more than 400 |
+| 32 payments | 330 | not measured |
+
+These are single runs, on a machine with other work. SP1 needed 17 GB of memory for the smallest and 40 GB for the largest, RISC Zero 5 to 9 GB. Only SP1 is in the repo, because RISC Zero was much slower
+with anything but the smallest merge. **So a merge takes two to six minutes even without a GPU, and 32 payments take less than three times as long as one.** How long a rollup takes to prove its own blocks, with their signatures, is not known yet, and probably decides the deadline.
+
+**An L1 like Ethereum cannot check such a proof directly.** It has 1.3 MB. Wrapping it in a small one is usual, but not tried here, and those that are cheap
+on Ethereum (Groth16 and PLONK over a pairing curve) are not safe against quantum computers. The rest of Chimera is meant to be.
 
 ## Building it
 
 1. **A model of the contract in Lean.** Done.
 2. **The contract,** with a stand-in for the proofs, and two small rollups that run the present state machine. Their committees run the present
    lane. Tests replay random runs against the model. Done, except for what is [missing](#what-is-built).
-3. **`resolve` in a zkVM.** It is a pure function already, but the EVM adapter would run in there, too. This decides how large merges can be.
+3. **`resolve` in a zkVM,** with the EVM. [Done](#proving-a-merge). The blocks of a rollup, and proofs that the contract can check, are next.
 4. **A real rollup.** Joins and outcomes can be a predeployed contract for a start, like today's [system contract](contract-calls.md). Locks have to be in
    the state transition.
 5. **The bridge,** and leaving a dead rollup.
 
-Step 3 shows how long a deadline has to be. Step 4 needs a partner.
+Proofs of whole blocks will show how long a deadline has to be. Step 4 needs a partner.
 
 ## Open questions
 
