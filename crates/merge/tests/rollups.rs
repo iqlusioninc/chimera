@@ -265,3 +265,52 @@ fn rollups_go_on_after_an_undo_and_a_restart_of_all() {
         assert!(world.wait(Chain::A, limit, |s, _| s.balance(&alice().id()) == 800).await);
     });
 }
+
+/// Nobody proves anything for a while. The rollups stop until then, and do not keep more and more.
+#[test]
+fn rollups_wait_while_nobody_proves_anything() {
+    const MAX: u64 = 60;
+    deterministic::Runner::seeded(6).start(|context| async move {
+        let graph = Graph::new(0..7, 1..8).unwrap();
+        let accounts = [BTreeMap::from([(alice().id(), 1000)]), BTreeMap::new()];
+        let mut world = World::with_graph(&context, accounts, Default::default(), graph, 8).await;
+        world.set_max_open(MAX);
+        let l1 = L1::new();
+        let mut operators = world.settle_on(&l1, WAIT, Duration::from_secs(1000));
+        for i in 0..8 {
+            world.start(i).await;
+        }
+        world.l1_block(&l1, &mut operators, [0, 7]);
+        let bobs = |state: &State| state.get(&Slot::balance(Asset::B, Asset::A, &bob().id()));
+        let limit = Duration::from_secs(5);
+        world.request(&crossing(0));
+        assert!(world.wait(Chain::B, limit, |s, _| bobs(s) == 100).await);
+        let heights = || Chain::ALL.map(|c| world.views(c).iter().map(|v| v.0.height).max());
+        let before = heights();
+        context.sleep(Duration::from_secs(60)).await;
+        let stopped = heights();
+        for (before, stopped) in before.into_iter().zip(stopped) {
+            let made = stopped.unwrap() - before.unwrap();
+            assert!((MAX - 10..=MAX).contains(&made), "{made} blocks");
+        }
+        world.request(&crossing(1));
+        world.transfer(Transfer::sign(&alice(), Asset::A, &bob().id(), 5, 0));
+        context.sleep(Duration::from_secs(60)).await;
+        assert_eq!(heights(), stopped);
+
+        // One operator is enough to go on.
+        for _ in 0..8 {
+            world.l1_block_from(&l1, &mut operators, [Some(0), None]);
+            context.sleep(L1_BLOCK).await;
+        }
+        assert!(l1.call(|l1| l1.decided()) > 0);
+        assert!(world.wait(Chain::A, limit, |s, _| s.balance(&bob().id()) == 5).await);
+        let ran = || l1.call(|l1| l1.bridge(Asset::B, Asset::A)) == 100;
+        assert!(settle(&context, (&world, &l1, &mut operators, 7), ran).await);
+        // Both go on, also past where they stopped. The undo took them back first.
+        for (chain, stopped) in Chain::ALL.into_iter().zip(stopped) {
+            let limit = Duration::from_secs(60);
+            assert!(world.wait(chain, limit, |s, _| Some(s.height) > stopped).await, "{chain:?}");
+        }
+    });
+}

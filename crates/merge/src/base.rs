@@ -412,6 +412,8 @@ pub struct Config {
     pub block_time: Duration,
     /// Blocks from one state commitment to the next.
     pub checkpoint: u64,
+    /// See [`Setup::max_open`](crate::validator::Setup::max_open).
+    pub max_open: u64,
     /// Storage partition, unique per chain and validator.
     pub partition: String,
     /// Entries per file of the log. Old entries are removed in whole files.
@@ -454,6 +456,8 @@ struct Standing {
     open: Vec<Digest>,
     /// The one among them from which the rollup has to go on, because the L1 decided otherwise.
     undo: Option<Digest>,
+    /// How many blocks there are after the last in `open`. None of them can be dropped yet.
+    blocks: u64,
 }
 
 /// The chain's blocks and accounts, without input or output.
@@ -488,6 +492,8 @@ struct Ledger {
     /// Largest height known to be finalized.
     seen: u64,
     checkpoint: u64,
+    /// How many blocks may build on a merge that the L1 has not decided.
+    max_open: u64,
     /// Proofs for finalized states that were not executed yet, by height.
     proofs: BTreeMap<u64, (Vec<Header>, Finalization<Scheme, Digest>)>,
     /// Newest finalized states, by height.
@@ -548,6 +554,7 @@ impl Ledger {
             synced: 0,
             seen: 0,
             checkpoint,
+            max_open: u64::MAX,
             proofs: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             transfers: BTreeMap::new(),
@@ -669,7 +676,9 @@ impl Ledger {
     /// Compares a block and those below it with what the L1 decided. The L1 decides in order.
     fn standing(&mut self, mut digest: Digest) -> Result<Standing, Unknown> {
         let mut standing = Standing::default();
+        let mut above = 0;
         while self.rollup && digest != self.floor.0 {
+            above += 1;
             let parent = self.below(digest)?;
             let (height, tip) = self.lane_at(digest)?;
             if height > self.lane_at(parent)?.0 {
@@ -680,6 +689,7 @@ impl Ledger {
                     None => {}
                 }
                 standing.open.push(parent);
+                standing.blocks = above;
             }
             digest = parent;
         }
@@ -730,6 +740,11 @@ impl Ledger {
     /// Makes the next block after this one, or instead of it and some below, if the L1 decided otherwise.
     fn build(&mut self, last: Digest) -> Result<Digest, Unknown> {
         let parent = self.standing(last)?.undo.unwrap_or(last);
+        let blocks = self.standing(parent)?.blocks;
+        if blocks >= self.max_open {
+            return Err(Unknown::Lane);
+        }
+        let joins = self.joins_after(blocks);
         let mut state = self.state(parent)?.clone();
         let (asset, transfers, requests) = (self.asset, &self.transfers, self.ranked());
         let time = self.merger.now().max(state.time);
@@ -750,7 +765,8 @@ impl Ledger {
             state.begin(asset, time);
             // Only programs that both chains join can run. So follow the partner if it joined already.
             // Else begin with those that only one chain joined before, the most often missed first.
-            let (idle, missed) = (state.idle(asset) && exit.is_none(), history.missed());
+            let idle = state.idle(asset) && exit.is_none() && joins;
+            let missed = history.missed();
             let urgency = |request: &&Request| {
                 let rank = request.rank();
                 (Reverse(missed.get(&rank.2).map_or(0, |missed| missed.times)), rank)
@@ -922,11 +938,18 @@ impl Ledger {
         Ok(digest)
     }
 
+    /// Whether the chain still joins merges with this many blocks on one that the L1 has not decided. It stops well before
+    /// it has to wait, since more merges are more to give up, and each takes a copy of the accounts.
+    fn joins_after(&self, blocks: u64) -> bool {
+        blocks < self.max_open.div_ceil(2)
+    }
+
     /// Whether the block may be voted for after `last`. An error means it is too early to tell.
     fn check(&mut self, last: Digest, block: Digest) -> Result<bool, Unknown> {
         let now = self.merger.now();
         let known = self.block(block)?;
         let (parent, settles) = (known.parent, matches!(known.exit, Some(Exit::Settled(_))));
+        let join = known.join.is_some();
         if parent != last && !settles {
             return Ok(false);
         }
@@ -945,7 +968,13 @@ impl Ledger {
         // whether the last block has to go.
         let valid = self.state(block).map(|_| ()).and_then(|()| {
             let undo = self.standing(last)?.undo;
-            Ok(undo.unwrap_or(last) == parent && self.standing(block)?.undo.is_none())
+            if undo.unwrap_or(last) != parent || self.standing(block)?.undo.is_some() {
+                return Ok(false);
+            }
+            // The leader may have heard from the L1 already.
+            let blocks = self.standing(parent)?.blocks;
+            let early = blocks >= self.max_open || join && !self.joins_after(blocks);
+            if early { Err(Unknown::Lane) } else { Ok(true) }
         });
         match valid {
             Err(Unknown::Invalid) => Ok(false),
@@ -1456,6 +1485,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
             self.merger,
             self.config.checkpoint,
         );
+        ledger.max_open = self.config.max_open;
         ledger.published = self.base.finalized.clone();
         ledger.pool = self.base.pool.clone();
         ledger.past = self.base.past.clone();
@@ -2212,6 +2242,68 @@ mod tests {
         let newest = a.snapshots.last_key_value().expect("some are saved").0;
         assert!(a.height() - newest <= 2 * LAG + CHECKPOINT, "{newest}");
         assert_eq!(a.states[&a.executed].lane_height, 3 * LAG);
+    }
+
+    /// Otherwise, it would keep more and more blocks and states.
+    #[test]
+    fn a_rollup_waits_if_the_l1_does_not_decide() {
+        let ([mut a, _], l1, execute) = rollups();
+        a.max_open = 5;
+        // Without a merge that is open, there is no limit.
+        extend(&mut a, 7);
+        lane_decides(&mut a, &execute);
+        extend(&mut a, 2);
+        assert!(a.add_request(request(1)));
+        // Another validator does not know yet that the merge is decided. It asks again.
+        let vote = |ledger: &mut Ledger, max_open, block: &Block| {
+            let before = std::mem::replace(&mut ledger.max_open, max_open);
+            let vote = check_next(ledger, block);
+            ledger.max_open = before;
+            vote
+        };
+        let join = |ledger: &mut Ledger, max_open| {
+            let before = std::mem::replace(&mut ledger.max_open, max_open);
+            let block = next(ledger);
+            ledger.max_open = before;
+            block
+        };
+        let third = join(&mut a, 6);
+        assert!(third.join.is_some());
+        assert_eq!(
+            (vote(&mut a, 6, &third), vote(&mut a, 4, &third)),
+            (Ok(true), Err(Unknown::Lane))
+        );
+        // Two of five blocks are not half yet, but three are.
+        assert_eq!(check_next(&mut a, &third), Ok(true));
+        assert!(a.requests.remove(&request(1).id()).is_some());
+        extend(&mut a, 1);
+        assert!(a.add_request(request(1)) && a.add_transfer(plain(0)));
+        let fourth = next(&mut a);
+        assert!(fourth.join.is_none() && fourth.transfers == [plain(0)]);
+        // The limit counts from the first of all merges that are open.
+        lane_decides(&mut a, &Merge::Skip);
+        extend(&mut a, 2);
+        assert_eq!(a.standing(a.finalized).unwrap().open.len(), 2);
+        // Now it waits.
+        assert_eq!(a.standing(a.finalized).unwrap().blocks, 5);
+        assert_eq!(a.build(a.finalized), Err(Unknown::Lane));
+        a.requests.clear();
+        let sixth = join(&mut a, u64::MAX);
+        assert!(sixth.join.is_none());
+        assert!(a.add_request(request(1)));
+        assert_eq!(check_next(&mut a, &sixth), Err(Unknown::Lane));
+
+        // Once the L1 decides, it goes on, whatever that is.
+        let undecided = l1.lock().unwrap().clone();
+        l1_decides(&l1, 1, &Merge::Skip);
+        let undo = next(&mut a);
+        assert!(undo.exit.is_some() && undo.height < sixth.height);
+        assert_eq!(check_next(&mut a, &undo), Ok(true));
+        *l1.lock().unwrap() = undecided;
+        l1_decides(&l1, 1, &execute);
+        assert!(next(&mut a).join.is_some());
+        l1_decides(&l1, 2, &Merge::Skip);
+        extend(&mut a, 9);
     }
 
     /// Whatever point a restart happens at, the log has what is needed to go back and to go on.

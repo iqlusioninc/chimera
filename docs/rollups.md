@@ -48,7 +48,7 @@ also for several merges in a row.
 
 **What if a confirmed merge misses the deadline?** Then it is skipped on both rollups. Both have to give up the batches that they built on it, and make new
 ones. What other users did since can go into the new ones, as far as it does not depend on the merge. But everybody who relied on the old batches was wrong. So this is the price: **for unproven batches, each rollup now depends on the
-other one to prove in time.** The committees should only confirm merges while there is plenty of time left, and rollups should limit how much they build on
+other one to prove in time.** The committees should only confirm merges while there is plenty of time left, and rollups [limit](#undoing-blocks) how much they build on
 merges that the L1 has not run.
 
 **What if a committee stalls?** Then nothing is confirmed. After the deadline, the merge is skipped, and each rollup unlocks by itself. Chimera's chains with
@@ -258,9 +258,17 @@ If the L1 skips a merge that the committees confirmed, each rollup goes back by 
 - **Validators keep what they may need:** the state before each merge that the L1 has not decided, and all blocks since the first of them. They only save states, and only send them to
   others, once the L1 agrees with them.
 
+**This has a limit** (`max_open`), since no deadline runs if nobody proves anything. A rollup only makes so many blocks on top of the first merge that the L1 has not decided:
+
+- After half of them, it joins no more merges. Everything else goes on.
+- After all of them, it makes no more blocks until the L1 decides. It cannot get stuck that way: its join is final by then, so anybody who has the blocks can prove it, and that starts
+  the clock. Users can leave, as with any rollup that proves nothing.
+
+Validators wait with their votes for blocks beyond the limit, in case the leader has heard from the L1 before them. The limit should be much higher than what a rollup makes until
+the deadline, or else it stops for no reason. For consensus, the views without a block add a little to the log while it waits.
+
 What is missing:
 
-- **A limit for that.** If nobody proves anything, no deadline runs, and validators keep more and more. See the fifth [question](#open-questions).
 - **Reorgs of the L1** for running validators. They believe the first decision that they see, so they should only read L1 blocks that are final. Only the random runs, which
   have no network, have reorgs.
 - **Deposits.** All tokens are there from the start.
@@ -290,7 +298,7 @@ Step 3 shows how long a deadline has to be. Step 4 needs a partner.
    one more has to be on time.
 4. **What if a rollup's operators can replace its state?** Many can, for emergencies. Proposed: a pair only merges if both have a delay on that which is longer than
    the deadline.
-5. **How much may a rollup build on merges that the L1 has not run?** Proposed: stop confirming new merges if the oldest one is not settled within
-   half of the deadline.
+5. **How much may a rollup build on merges that the L1 has not run?** So many blocks, and no new merges after
+   half of them. [Done](#undoing-blocks). How many depends on how long proofs take.
 6. **Who pays if a rollup misses a deadline?** The other one did nothing wrong, but has to undo batches. Proposed: a deposit of each committee, once there is
    something to measure.

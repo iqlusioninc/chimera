@@ -110,6 +110,7 @@ impl World {
                 give_up: Duration::from_secs(60),
                 l1: None,
                 checkpoint: 16,
+                max_open: 5000,
             },
             oracle,
             validators: (0..count).map(|_| None).collect(),
@@ -126,6 +127,12 @@ impl World {
     /// Sets how long chain B waits before it gives up its say. Has to happen before any validator starts.
     pub fn set_give_up(&mut self, give_up: Duration) {
         self.setup.give_up = give_up;
+    }
+
+    /// Sets how many blocks rollups make on a merge that the L1 has not decided. Has to happen before
+    /// [`Self::settle_on`].
+    pub fn set_max_open(&mut self, max_open: u64) {
+        self.setup.max_open = max_open;
     }
 
     /// Makes the chains rollups on this L1. Has to happen before any validator starts. See
