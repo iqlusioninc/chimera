@@ -40,7 +40,27 @@ contract Probe {
         bytes memory program = Chimera.program(2, steps, nonce, me, 0, 0, expires, asked);
         uint32 size = uint32(address(this).code.length);
         bytes memory code = Chimera.uses(Chimera.B, address(this), address(this).codehash, size, true, new bytes32[](1));
-        Chimera.SYSTEM.request{value: msg.value}(Chimera.using_(program, Chimera.list(1, code, 0, "")), 0);
+        Chimera.SYSTEM.request{value: msg.value}(Chimera.using_(program, Chimera.list(1, code, 0, ""), 0, ""), 0);
+    }
+
+    /// A program with everything that the library can write, to compare it.
+    function writes(address who, bytes32 codehash) external pure returns (address guest, bytes memory program) {
+        guest = Chimera.guest(Chimera.A, who);
+        bytes32 me = Chimera.user(guest);
+        bytes memory steps = bytes.concat(
+            Chimera.atLeast(Chimera.A, Chimera.A, Chimera.user(who), 5),
+            Chimera.move(Chimera.B, Chimera.A, me, me, 0),
+            Chimera.call(Chimera.B, me, who, 0, 7, new bytes(40))
+        );
+        bytes32[] memory asked = new bytes32[](1);
+        asked[0] = Chimera.user(who);
+        program = Chimera.program(3, steps, 1, me, 2, 3, 4, asked);
+        bytes memory code = Chimera.uses(Chimera.B, who, codehash, 9, true, new bytes32[](1));
+        bytes memory list = Chimera.list(1, code, 1, Chimera.etherOf(Chimera.B, me));
+        bytes memory fills = bytes.concat(
+            Chimera.amountFrom(1, 0, 0), Chimera.amountFrom(2, 0, 1), Chimera.inputFrom(2, 8, 1, 300)
+        );
+        program = Chimera.using_(program, list, 3, fills);
     }
 
     function look() external {

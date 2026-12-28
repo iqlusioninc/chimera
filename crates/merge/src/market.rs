@@ -6,11 +6,11 @@ use crate::{
     calls::{Calls, Failure, Why},
     evm::{Evm, Rules},
     state::State,
-    tx::{Asset, Op, TRANSIT, UserId, View},
+    tx::{Asset, Fill, Op, TRANSIT, UserId, View},
 };
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, EncodeSize, Error, Read, ReadExt as _, Write};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 /// The value of one unit of collateral is `price / PRICE_SCALE` units of the asset lent.
 pub const PRICE_SCALE: u64 = 1_000_000;
@@ -267,17 +267,19 @@ impl Run {
         Some(())
     }
 
-    fn step(&mut self, op: &Op) -> Option<()> {
+    /// Runs a step, and returns its result, see [`Fill`].
+    fn step(&mut self, op: &Op) -> Option<u64> {
         match op {
             Op::Move { chain, asset, from, to, amount } => {
                 let from = Slot::balance(*chain, *asset, from);
                 let amount = self.amount(*chain, &from, *amount)?;
                 self.take(*chain, from, amount)?;
-                self.put(*chain, Slot::balance(*chain, *asset, to), amount)
+                self.put(*chain, Slot::balance(*chain, *asset, to), amount)?;
+                Some(amount)
             }
             Op::Require { chain, asset, account, at_least } => {
                 let balance = self.get(*chain, Slot::balance(*chain, *asset, account))?;
-                (balance >= *at_least).then_some(())
+                (balance >= *at_least).then_some(balance)
             }
             Op::Cross { asset, to, from, payee, amount } => {
                 let source = to.other();
@@ -289,7 +291,8 @@ impl Run {
                 } else {
                     self.take(*to, Slot::Abroad, amount)?;
                 }
-                self.put(*to, Slot::balance(*to, *asset, payee), amount)
+                self.put(*to, Slot::balance(*to, *asset, payee), amount)?;
+                Some(amount)
             }
             Op::Swap { chain, account, pays, amount, at_least } => {
                 let gets = pays.other();
@@ -301,13 +304,14 @@ impl Run {
                 self.take(*chain, from, amount)?;
                 self.put(*chain, Slot::Reserve(*pays), amount)?;
                 self.take(*chain, Slot::Reserve(gets), output)?;
-                self.put(*chain, Slot::balance(*chain, gets, account), output)
+                self.put(*chain, Slot::balance(*chain, gets, account), output)?;
+                Some(output)
             }
             Op::Flash { chain, account, amount } => {
                 self.take(*chain, Slot::Cash, *amount)?;
                 self.put(*chain, Slot::Bridged(*account), *amount)?;
                 self.owed.push((*chain, *account, *amount));
-                Some(())
+                Some(*amount)
             }
             Op::Borrow { chain, account, amount, collateral } => {
                 self.take(*chain, Slot::Native(*account), *collateral)?;
@@ -315,7 +319,7 @@ impl Run {
                 self.take(*chain, Slot::Cash, *amount)?;
                 self.put(*chain, Slot::Bridged(*account), *amount)?;
                 self.put(*chain, Slot::Debt(*account), *amount)?;
-                self.healthy(*chain, account, BORROW_PERCENT)?.then_some(())
+                self.healthy(*chain, account, BORROW_PERCENT)?.then_some(*amount)
             }
             Op::Repay { chain, account, amount, collateral } => {
                 self.take(*chain, Slot::Bridged(*account), *amount)?;
@@ -324,7 +328,8 @@ impl Run {
                 self.take(*chain, Slot::Collateral(*account), *collateral)?;
                 self.put(*chain, Slot::Native(*account), *collateral)?;
                 // Anyone may pay back at any time, but not take out what secures the rest.
-                (*collateral == 0 || self.healthy(*chain, account, BORROW_PERCENT)?).then_some(())
+                let safe = *collateral == 0 || self.healthy(*chain, account, BORROW_PERCENT)?;
+                safe.then_some(*amount)
             }
             Op::Liquidate { chain, borrower, account, repay, seize } => {
                 let price = self.get(*chain, Slot::Price)?;
@@ -334,15 +339,17 @@ impl Run {
                 self.put(*chain, Slot::Cash, *repay)?;
                 self.take(*chain, Slot::Debt(*borrower), *repay)?;
                 self.take(*chain, Slot::Collateral(*borrower), *seize)?;
-                self.put(*chain, Slot::Native(*account), *seize)
+                self.put(*chain, Slot::Native(*account), *seize)?;
+                Some(*seize)
             }
             Op::SetPrice { chain, price, .. } => {
                 *self.view.get_mut(&(*chain, Slot::Price))? = *price;
-                Some(())
+                Some(*price)
             }
             Op::Withdraw { chain, treasurer, amount } => {
                 self.take(*chain, Slot::Fees, *amount)?;
-                self.put(*chain, Slot::Native(*treasurer), *amount)
+                self.put(*chain, Slot::Native(*treasurer), *amount)?;
+                Some(*amount)
             }
             // The first only works by itself, see `State::call`. The other needs more than numbers.
             Op::Evm { .. } | Op::Call { .. } => None,
@@ -368,23 +375,39 @@ impl Run {
 
 /// Runs a program over the slots it touches, and returns their new values. It fails if a step does, if a flash
 /// loan cannot be returned at the end, or if something is left with [`TRANSIT`] or missing there. Without
-/// `calls`, no step can call a contract.
+/// `calls`, no step can call a contract. Also returns the results of all steps.
 pub(crate) fn execute(
     ops: &[Op],
+    fills: &[Fill],
     view: View,
     mut calls: Option<&mut Calls<'_>>,
-) -> Result<View, Failure> {
+) -> Result<(View, Vec<Bytes>), Failure> {
     let transit = view.iter().filter(|((_, slot), _)| slot.user() == Some(&TRANSIT));
     let passing = transit.map(|(key, number)| (key.clone(), *number)).collect();
     let mut run = Run { view, owed: Vec::new(), passing };
+    let mut results: Vec<Bytes> = Vec::with_capacity(ops.len());
     for (step, op) in ops.iter().enumerate() {
-        let done = match (op, &mut calls) {
-            (Op::Call { .. }, Some(calls)) => calls.call(op, step, &mut run.view),
-            _ => run.step(op).ok_or(Why::Refused),
-        };
-        done.map_err(|why| Failure { step, why })?;
+        let mut op = Cow::Borrowed(op);
+        let mut fills = fills.iter().filter(|fill| usize::from(fill.step) == step);
+        let done = fills
+            .try_for_each(|fill| {
+                let start = usize::from(fill.word) * 32;
+                let result = results.get(usize::from(fill.from));
+                let word = result.and_then(|result| result.get(start..start + 32));
+                let word = word.ok_or(Why::Result)?.try_into().expect("32 bytes");
+                op.to_mut().fill(fill.part, word).ok_or(Why::Result)
+            })
+            .and_then(|()| match (&*op, &mut calls) {
+                (Op::Call { .. }, Some(calls)) => calls.call(&op, step, &mut run.view),
+                _ => {
+                    let number = run.step(&op).ok_or(Why::Refused)?;
+                    Ok([[0; 24].as_slice(), &number.to_be_bytes()].concat().into())
+                }
+            });
+        results.push(done.map_err(|why| Failure { step, why })?);
     }
-    run.finish().ok_or(Failure { step: ops.len(), why: Why::Refused })
+    let view = run.finish().ok_or(Failure { step: ops.len(), why: Why::Refused })?;
+    Ok((view, results))
 }
 
 #[cfg(test)]
@@ -431,13 +454,14 @@ mod tests {
             expires: MAX_EXPIRY,
             asked: Vec::new(),
             list: Default::default(),
+            fills: Vec::new(),
             signatures: Vec::new(),
         };
         let view = request.footprint().into_iter().map(|key| {
             let value = states[key.0 as usize].get(&key.1);
             (key, value)
         });
-        let Ok(view) = execute(ops, view.collect(), None) else { return false };
+        let Ok((view, _)) = execute(ops, &[], view.collect(), None) else { return false };
         for ((chain, slot), value) in view {
             states[chain as usize].set([(slot, value)]);
         }

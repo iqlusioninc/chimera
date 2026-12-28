@@ -15,6 +15,7 @@ use chimera_lane::keys::{Name, PublicKey, name};
 use chimera_merge::{
     evm::Receipt,
     market::Slot,
+    simulate::Need,
     tx::{Asset, Op, Request, Transfer, UserId},
     validator::{CHANNELS, MAX_MESSAGE_SIZE, Validator},
 };
@@ -257,6 +258,7 @@ async fn view(
         expires: 0,
         asked: vec![],
         list: Default::default(),
+        fills: vec![],
         signatures: vec![],
     }
     .evm();
@@ -279,6 +281,19 @@ async fn code(
     let state = evm(&validator, &chain)?;
     let code = state.evm.as_ref().and_then(|evm| evm.code(&address));
     Ok(code.map(|code| hex(code)).unwrap_or_default())
+}
+
+/// What a program would find on a chain after the last finalized block. Takes a [`Need`] and returns a
+/// [`Found`](chimera_merge::simulate::Found), both in hex.
+async fn find(
+    State(validator): State<Arc<Validator>>,
+    UrlPath(chain): UrlPath<String>,
+    body: String,
+) -> Result<String, StatusCode> {
+    let need: Need = parse(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let index = config::index(&chain).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let base = validator.bases[index].as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    Ok(hex(&base.finalized().find(&need).encode()))
 }
 
 /// Whether a request ran or failed, in a finalized block of any of this validator's
@@ -380,6 +395,7 @@ pub fn run(dir: &Path, index: usize, listen: Option<SocketAddr>) -> Result<()> {
         let app = Router::new()
             .route("/status", get(async |State(v): State<Arc<Validator>>| Json(status(&v))))
             .route("/transfer", post(transfer))
+            .route("/find/{chain}", post(find))
             .route("/merge", post(merge))
             .route("/done/{request}", get(done))
             .route("/evm/{chain}/receipt/{program}", get(receipt))

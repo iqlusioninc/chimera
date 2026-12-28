@@ -4,15 +4,17 @@ use crate::{
     run::{Account, ChainStatus, EvmResult, Market, Status},
 };
 use anyhow::{Context as _, Result, bail, ensure};
+use bytes::Bytes;
 use chimera_lane::keys::PrivateKey;
 use chimera_merge::{
     calls::{Contract, List},
     evm::{Address, Data, MARKET, address},
     market::{ALL, PRICE_SCALE, Slot},
+    simulate::{Found, Simulation, simulate},
     state::KEEP_SPENT,
-    tx::{Asset, Fee, MAX_EXPIRY, Op, Request, TRANSIT, Transfer, User as _, UserId},
+    tx::{Asset, Fee, Fill, MAX_EXPIRY, Op, Part, Request, TRANSIT, Transfer, User as _, UserId},
 };
-use commonware_codec::Encode;
+use commonware_codec::{Decode as _, Encode};
 use commonware_formatting::{from_hex, hex};
 use revm::primitives::keccak256;
 use std::{
@@ -77,13 +79,35 @@ pub struct FeeArgs {
     /// "B collateral alice" and "B debt alice". If something is missing, the result says what.
     #[arg(long)]
     pub uses: Vec<String>,
+    /// Run the program on the last state of both chains first, and add everything that its calls use. Calls can then have
+    /// "auto" as their gas. If something changes before the merge, it may use other things and fail.
+    #[arg(long)]
+    pub simulate: bool,
 }
 
 impl FeeArgs {
     /// Pays the least that is possible.
     pub fn least(payer: &str) -> Self {
-        Self { payer: payer.into(), bid_a: None, bid_b: None, expires_in: 600, uses: vec![] }
+        Self {
+            payer: payer.into(),
+            bid_a: None,
+            bid_b: None,
+            expires_in: 600,
+            uses: vec![],
+            simulate: false,
+        }
     }
+}
+
+/// 32 bytes of input that a result replaces.
+const ZERO: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// A step from the command line.
+struct Step {
+    op: Op,
+    fills: Vec<Fill>,
+    /// Whether a simulation finds out how much gas it needs.
+    auto: bool,
 }
 
 /// The chains that a program touches.
@@ -151,6 +175,11 @@ impl Client {
     }
 
     fn public(&self, user: &str) -> Result<UserId> {
+        if let Some((owner, home)) = user.split_once('@') {
+            let home = home.parse::<AssetArg>().map_err(anyhow::Error::msg)?;
+            ensure!(owner.starts_with("0x"), "{owner} has the same account on both chains");
+            return Ok(config::user(owner)?.guest(home.0));
+        }
         if user.starts_with("0x") {
             return config::user(user);
         }
@@ -206,6 +235,41 @@ impl Client {
             ids.filter(known).collect::<BTreeSet<_>>()
         });
         views.reduce(|a, b| &a & &b).unwrap_or_default()
+    }
+
+    /// Reads the step at this place, with "{3}" for results of other steps.
+    fn step(&self, index: usize, text: &str) -> Result<Step> {
+        let (mut words, mut fills) = (Vec::new(), Vec::new());
+        let is_call = text.trim_start().starts_with("call ");
+        let auto = is_call && text.split_whitespace().nth(4) == Some("auto");
+        for (place, text) in text.split_whitespace().enumerate() {
+            let mut parts = text.split('{');
+            let mut word = parts.next().unwrap_or_default().to_string();
+            for part in parts {
+                let (result, rest) = part.split_once('}').context("a \"{\" without \"}\"")?;
+                let (step, at) = result.split_once('.').unwrap_or((result, "0"));
+                let step = step.parse::<u8>().ok().and_then(|step| step.checked_sub(1));
+                let from = step.with_context(|| format!("no step {result:?}"))?;
+                let input = is_call && place == 5;
+                let part = match (is_call, place) {
+                    (true, 5) => {
+                        let digits = word.trim_start_matches("0x").len();
+                        ensure!(digits.is_multiple_of(2), "half a byte before {{{result}}}");
+                        Part::Input(u32::try_from(digits / 2)?)
+                    }
+                    (true, 3) | (false, 2) => Part::Amount,
+                    (false, 4) => Part::Other,
+                    _ => bail!("no result can stand at {text:?}"),
+                };
+                ensure!(input || word.is_empty() && rest.is_empty(), "cannot parse {text:?}");
+                fills.push(Fill { step: u8::try_from(index)?, part, from, word: at.parse()? });
+                word += if input { ZERO } else { "0" };
+                word += rest;
+            }
+            words.push(if auto && place == 4 { "0".into() } else { word });
+        }
+        fills.sort();
+        Ok(Step { op: self.op(&words.join(" "))?, fills, auto })
     }
 
     fn op(&self, text: &str) -> Result<Op> {
@@ -286,7 +350,9 @@ impl Client {
                 to: self.address(to)?,
                 value: value.parse()?,
                 gas: gas.parse()?,
-                data: Data(from_hex(data).context("the input is not hex")?.into()),
+                data: Data(
+                    from_hex(data.trim_start_matches("0x")).context("the input is not hex")?.into(),
+                ),
             },
             _ => bail!("cannot parse step {text:?}"),
         })
@@ -397,19 +463,56 @@ impl Client {
 
     /// Writes a program that nobody signed yet. Those whose keys are not here have to agree on chain.
     pub fn program<T: AsRef<str>>(&self, ops: &[T], fee: &FeeArgs) -> Result<Request> {
-        let steps = ops.iter().map(|text| self.op(text.as_ref())).collect::<Result<_>>()?;
+        let (request, simulation) = self.write(ops, fee)?;
+        // Otherwise the payer would pay for nothing.
+        if let Some(Simulation { failure, closed, .. }) = simulation {
+            if let Some(failure) = failure {
+                bail!("the program would have no effect: {failure}");
+            }
+            if let Some((chain, contract)) = closed.first() {
+                bail!("0x{} on chain {} did not opt in", hex(contract), name(*chain));
+            }
+        }
+        Ok(request)
+    }
+
+    /// Writes a program, and simulates it if it should.
+    fn write<T: AsRef<str>>(
+        &self,
+        ops: &[T],
+        fee: &FeeArgs,
+    ) -> Result<(Request, Option<Simulation>)> {
+        let steps = ops.iter().enumerate().map(|(i, text)| self.step(i, text.as_ref()));
+        let steps = steps.collect::<Result<Vec<_>>>()?;
+        let auto: BTreeSet<_> = (0..steps.len()).filter(|i| steps[*i].auto).collect();
+        ensure!(auto.is_empty() || fee.simulate, "\"auto\" needs --simulate");
+        let fills = steps.iter().flat_map(|step| step.fills.clone()).collect();
+        let steps = steps.into_iter().map(|step| step.op).collect();
         let least = |chain| self.network.markets.get(name(chain)).map_or(0, |m| m.min_bid);
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis();
         let expires = (now as u64).saturating_add(fee.expires_in.saturating_mul(1000));
         let payer = self.public(&fee.payer)?;
-        let (nonce, asked, signatures) = (rand::random(), Vec::new(), Vec::new());
+        let (nonce, signatures) = (rand::random(), Vec::new());
+        // Those whose accounts on the other chain it uses.
+        let texts = ops.iter().map(|text| text.as_ref()).chain(fee.uses.iter().map(|x| &x[..]));
+        let guests = texts.flat_map(str::split_whitespace).filter_map(|word| word.split_once('@'));
+        let guests = guests.filter(|(owner, _)| owner.starts_with("0x"));
+        let guests =
+            guests.map(|(owner, _)| config::user(owner)).collect::<Result<BTreeSet<_>>>()?;
+        let asked = guests.into_iter().collect();
         let mut list = List::default();
         fee.uses.iter().try_for_each(|text| self.add_use(&mut list, text))?;
         list.contracts.sort_by_key(|contract| (contract.chain, contract.address));
         list.slots.sort();
         list.slots.dedup();
         let mut request =
-            Request { ops: steps, nonce, fee: None, expires, asked, list, signatures };
+            Request { ops: steps, nonce, fee: None, expires, asked, list, fills, signatures };
+        let mut simulation = None;
+        if fee.simulate {
+            let done = self.simulate(request, &auto)?;
+            request = done.request.clone();
+            simulation = Some(done);
+        }
         let chains = chains(&request);
         let bid = |chain| {
             // Only merges pay more when many wait.
@@ -426,7 +529,100 @@ impl Client {
         let mut asked = request.owners();
         asked.retain(|user| !self.users.values().any(|key| key.id() == *user));
         request.asked = asked;
-        Ok(request)
+        Ok((request, simulation))
+    }
+
+    /// Runs a program on the last state of both chains, as one validator of each says.
+    fn simulate(&self, request: Request, auto: &BTreeSet<usize>) -> Result<Simulation> {
+        let users: Vec<_> = self.users.values().map(|key| key.id()).collect();
+        simulate(request, auto, &users, |chain, need| {
+            let body = hex(&need.encode());
+            let mut last = None;
+            for member in self.members(chain) {
+                let url = format!("http://{}/find/{}", member.api, name(chain));
+                match self.agent.post(url).send(&body) {
+                    Ok(mut reply) => {
+                        let found = from_hex(&reply.body_mut().read_to_string()?);
+                        let found = found.and_then(|x| Found::decode_cfg(Bytes::from(x), &()).ok());
+                        return found.context("a validator sent something else");
+                    }
+                    Err(error) => last = Some(error),
+                }
+            }
+            bail!("no validator of chain {} answered: {last:?}", name(chain))
+        })
+    }
+
+    /// Prints what a program would do.
+    pub fn print_simulation<T: AsRef<str>>(&self, ops: &[T], fee: &FeeArgs) -> Result<()> {
+        let fee = FeeArgs { simulate: true, ..fee.clone() };
+        let (request, simulation) = self.write(ops, &fee)?;
+        let Simulation { failure, results, gas, closed, .. } = simulation.expect("simulated");
+        for (step, result) in results.iter().enumerate() {
+            let used = gas.get(&step).map(|gas| format!(", uses {gas} gas"));
+            // Most results are one number.
+            let number =
+                <[u8; 32]>::try_from(&result[..]).ok().filter(|word| word[..16] == [0; 16]);
+            let result = match number {
+                Some(word) => u128::from_be_bytes(word[16..].try_into()?).to_string(),
+                None => format!("0x{}", hex(result)),
+            };
+            println!("Step {}: returns {result}{}", step + 1, used.unwrap_or_default());
+        }
+        for text in self.uses(&request.list) {
+            println!("Uses {text:?}");
+        }
+        for (chain, contract) in closed {
+            println!("0x{} on chain {} did not opt in.", hex(&contract), name(chain));
+        }
+        match failure {
+            Some(failure) => println!("It would have no effect: {failure}."),
+            None => println!("It would take effect, for {} gas at most.", request.gas()),
+        }
+        Ok(())
+    }
+
+    /// Writes a list the way [`FeeArgs::uses`] takes it.
+    fn uses(&self, list: &List) -> Vec<String> {
+        let user = |user: &UserId| {
+            let own = self.users.iter().find(|(_, key)| key.id() == *user);
+            let transit = (*user == TRANSIT).then(|| "transit".to_string());
+            let other = || format!("0x{}", hex(&address(user)));
+            own.map(|(name, _)| name.clone()).or(transit).unwrap_or_else(other)
+        };
+        let slots = list.slots.iter().map(|(chain, slot)| {
+            let what = match slot {
+                Slot::Native(owner) => format!("native {}", user(owner)),
+                Slot::Bridged(owner) => format!("bridged {}", user(owner)),
+                Slot::Collateral(owner) => format!("collateral {}", user(owner)),
+                Slot::Debt(owner) => format!("debt {}", user(owner)),
+                Slot::Reserve(asset) => format!("reserve {}", name(*asset)),
+                Slot::Cash => "cash".into(),
+                Slot::Price => "price".into(),
+                Slot::Abroad => "abroad".into(),
+                Slot::Fees => "fees".into(),
+            };
+            format!("{} {what}", name(*chain))
+        });
+        let contracts = list.contracts.iter().map(|contract| {
+            let mut text = format!("{} 0x{}", name(contract.chain), hex(&contract.address));
+            if contract.address == MARKET {
+                text = format!("{} market", name(contract.chain));
+            }
+            if contract.ether {
+                text += " ether";
+            }
+            for word in &contract.words {
+                let digits = hex(word);
+                let digits = digits.trim_start_matches('0');
+                text += &format!(" 0x{}", if digits.is_empty() { "0" } else { digits });
+            }
+            for (owner, spender) in &contract.allowances {
+                text += &format!(" allowance 0x{} 0x{}", hex(owner), hex(spender));
+            }
+            text
+        });
+        contracts.chain(slots).collect()
     }
 
     /// Requests a merged block from both chains, or asks one chain to run a program that does not

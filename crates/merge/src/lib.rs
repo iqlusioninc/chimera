@@ -33,6 +33,7 @@ pub mod evm;
 pub mod market;
 pub mod merger;
 pub mod sim;
+pub mod simulate;
 pub mod state;
 pub mod sync;
 #[cfg(test)]
@@ -40,6 +41,8 @@ mod trace;
 pub mod tx;
 pub mod validator;
 
+#[cfg(test)]
+mod across;
 #[cfg(test)]
 mod asked;
 #[cfg(test)]

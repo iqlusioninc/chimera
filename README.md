@@ -268,13 +268,16 @@ A merged program can also call any contract that opted in, next to its other ste
 else, on both chains:
 
 ```sh
-chimera-node merge --dir net --payer dave --uses "B 0x<contract> ether 0 0x2a" \
-  "cross A 10 to B dave dave" "call B 0x<contract> 5 100000 <input> dave"
+chimera-node simulate --dir net --payer dave "cross A 10 to B dave dave" "call B 0x<contract> {1} auto <input> dave"
+# prints what each step returns and what the calls use. "merge" and "program" with --simulate use the same.
 ```
 
-- **The program lists what its calls use** (`--uses`): each contract whose code runs, whether calls use its ether, and the words of
-  its storage. If something is missing, the result says what, such as `word 0x… of 0x… is not listed`, and
-  nothing happens. The program still pays.
+- **The program lists what its calls use:** each contract whose code runs, whether calls use its ether, and the words of
+  its storage. `--simulate` finds that by running the program on the last state of both chains, and sends nothing if it would
+  fail. `--uses` adds more, such as for another path through a contract. If something is missing in the merge, the
+  result says what, such as `word 0x… of 0x… is not listed`, and nothing happens. The program still pays.
+- **Later steps can use results.** `{3}` stands for what step 3 returns, as an amount or in the input of a call: what a call
+  returns, what a swap pays out, or a whole balance after `require`.
 - **The chain that has the contract sends its code and those words along** when it joins, and locks the words. Then all validators
   of both chains run the call, in the same EVM. A chain that has no EVM does so, too.
 - **A contract opts in** with `Chimera.SYSTEM.open()`, for example when it is created, and out with `close()`. Otherwise
@@ -289,8 +292,32 @@ chimera-node merge --dir net --payer dave --uses "B 0x<contract> ether 0 0x2a" \
   slowest code we found takes 130 ms for that much gas on one server: `cargo run --release -p chimera-merge --example gas`.
 - **Events** appear in the block that applies the merge. `isWordLocked` tells contracts which words an open merge has locked.
 
-The caller is always a user or contract of the same chain. The [design](docs/contract-calls.md) says how contracts will call
-across chains and use results in later steps.
+#### Accounts on the other chain
+
+A contract or wallet cannot sign, and the other chain cannot ask it. So it has a separate account there, whose address is a hash of its chain
+and its address: `0x…@A` on the command line, and `Chimera.guest` in Solidity. A program can use that account, and call contracts with
+it, if its owner agreed on their own chain. Contracts see its address as the caller.
+
+[`Vault.sol`](crates/merge/contracts/Vault.sol) on chain A trades like that with [`Pool.sol`](crates/merge/contracts/Pool.sol)
+on chain B, for which the chains have no special rules:
+
+```sh
+chimera-node program --dir net --payer dave --simulate \
+  "cross A 1000 to B 0x<vault> 0x<vault>@A" \
+  "call B market 0 auto <approve(pool, 1000)> 0x<vault>@A" \
+  "call B 0x<pool> 0 auto <sell({1}, 1)> 0x<vault>@A" \
+  "cross B {3} to A 0x<vault>@A 0x<vault>" \
+  "call A 0x<vault> 0 auto <sold({3})> 0x<vault>"
+```
+
+Its owner passes the result to the vault, which agrees to it with `request`. If the last call reverts, because the pool paid too little, then
+nothing of this happened on either chain.
+
+- **The other chain takes the owner's chain at its word.** If that chain is captured, it can say that they agreed. So such accounts should not
+  keep more than they need between merges.
+- **They cannot pay for programs.** Somebody with a key has to, unless the other chain charges nothing.
+
+The [design](docs/contract-calls.md) says how contracts could call the other chain from inside their own code.
 
 ## Guarantees
 
@@ -366,6 +393,9 @@ Any base consensus works if it produces finality certificates that the partner c
 - **Calls in merges:** 400 random sets of contracts that must do the same as in an ordinary transaction, and fail if any
   one thing is missing on the list, contracts that did not opt in, forged code and words, every instruction that
   could see or change something unlisted, joins with too much gas, code or words, and calls on a real network.
+- **Calls across chains:** the vault and the pool above, also on a real network, a vault that refuses the result, others
+  who agree for an account that is not theirs, results that are missing or too large, and simulations of the same
+  400 random sets of contracts.
 - **Processes:** the demos above, including a withdrawal of the fees, with real sockets, disks and `SIGKILL`.
 
 Removing the freshness rule, the cross-chain check, a quorum member or either log sync each makes a
@@ -541,9 +571,11 @@ after 0.3 s instead of 1.8 s.
 - A program that bids less than the partner's `min_bid` can pay the first chain for nothing. So can one that
   bids just enough, if both chains join at once while a minimum changes.
 - If the adapter for an EVM misreads the contract with the pool and the market, that chain can lose what the contract has.
-- Merged programs can only call contracts that opted in, which existing ones cannot without a wrapper. Someone has to
-  find out what a call uses, one missing thing at a time, and each try costs a fee. Callers need an account on the
-  contract's chain, and later steps cannot use what a call returns. The [next stage](docs/contract-calls.md) is about that.
+- Merged programs can only call contracts that opted in, which existing ones cannot without a wrapper. A simulation
+  shows what a call uses now. If a contract then uses something else, because others changed it first, the program fails and
+  still pays.
+- Contracts cannot call the other chain from inside their code. Someone has to write the steps beforehand, see the
+  [design](docs/contract-calls.md).
 - Both chains need the same version of the EVM. If their joins name different ones, all programs with calls fail.
 - A chain that charges for joins needs a payer who has something there. Contracts and wallets of the partner have
   to find one. Nobody can take back that they agreed before the program expires.
