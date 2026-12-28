@@ -2,7 +2,7 @@
 use crate::{
     base::{self, Actor, Base},
     market::{self, Contracts},
-    merger::{Decision, Host, MAX_ITEM, Merger},
+    merger::{Decisions, Host, MAX_ITEM, Merger},
     rollup::{Contract, Operator},
     state::State,
     tx::{Asset, MAX_VALIDATORS, Request, Scheme, Transfer, UserId},
@@ -199,7 +199,7 @@ impl Validator {
             connect,
             patience: setup.patience,
             skips: setup.graph.needed() > 0 || setup.l1.is_some(),
-            l1: setup.l1.clone().map(|l1| -> Decision { Box::new(move |key| l1.decision(key)) }),
+            l1: setup.l1.clone().map(|l1| -> Box<dyn Decisions> { Box::new(l1) }),
         };
         let merger = Merger::new(host, verifiers, genesis);
         let config = EngineConfig {

@@ -1,5 +1,5 @@
-//! Two rollups whose committees confirm a merge before their L1 hears of it, and one that the L1 has to end. See
-//! `docs/rollups.md`. Everything runs in one process on a simulated network and clock.
+//! Two rollups whose committees confirm a merge before their L1 hears of it, one that the L1 has to end, and one that is
+//! undone because it came too late. See `docs/rollups.md`. Everything runs in one process on a simulated network and clock.
 //!
 //! ```sh
 //! cargo run --release -p chimera-merge --example settle
@@ -25,15 +25,27 @@ const L1_BLOCK: u32 = 120;
 /// How long a merge can run after its first join is proven.
 const WAIT: Duration = Duration::from_secs(60);
 
-fn main() {
-    println!("Both validators that the committees share vote:");
-    run(false);
-    println!("\nOne of them does not:");
-    run(true);
+#[derive(Clone, Copy, PartialEq)]
+enum Case {
+    Good,
+    /// One of the shared validators does not vote on merges.
+    Stuck,
+    /// Nobody brings the blocks of rollup B to the L1.
+    Late,
 }
 
-/// Alice sends 100 to Bob on the other rollup, who withdraws them. If the lane is `stuck`, they stay with Alice.
-fn run(stuck: bool) {
+fn main() {
+    println!("Both validators that the committees share vote:");
+    run(Case::Good);
+    println!("\nOne of them does not:");
+    run(Case::Stuck);
+    println!("\nBoth vote, but rollup B does not prove anything in time:");
+    run(Case::Late);
+}
+
+/// Alice sends 100 to Bob on the other rollup, who withdraws them. In the other cases, they stay with Alice.
+fn run(case: Case) {
+    let stuck = case == Case::Stuck;
     deterministic::Runner::seeded(1).start(|context: Context| async move {
         let (alice, bob) = (PrivateKey::from_seed(100), PrivateKey::from_seed(101));
         let accounts = [BTreeMap::from([(alice.id(), 1000)]), BTreeMap::new()];
@@ -69,7 +81,8 @@ fn run(stuck: bool) {
         for step in 1..=20 * L1_BLOCK {
             context.sleep(STEP).await;
             if step % L1_BLOCK == 0 {
-                world.l1_block(&l1, &mut operators, [0, 5]);
+                let up = case != Case::Late;
+                world.l1_block_from(&l1, &mut operators, [Some(0), up.then_some(5)]);
             }
             let [a, b] = Chain::ALL.map(|chain| world.views(chain).swap_remove(0).0);
             if !a.locks.is_empty() {
@@ -97,14 +110,17 @@ fn run(stuck: bool) {
             }
             if decided > 0 && (bridge > 0 || paid) {
                 say("the L1 runs the merge and moves the tokens behind it");
-            } else if decided > 0 && stuck {
+            } else if decided > 0 && case != Case::Good {
                 say("the L1 skips the merge");
             }
             if paid {
                 say("the L1 pays Bob");
                 return;
             }
-            if a.from_l1() && a.locks.is_empty() {
+            if withdraws && b.from_l1() && b.get(&bobs) + b.get(&out) == 0 {
+                say("rollup B undoes its blocks, and Bob has nothing");
+            }
+            if a.from_l1() && a.locks.is_empty() && (stuck || b.from_l1()) {
                 say("Alice can use the tokens again");
                 return;
             }

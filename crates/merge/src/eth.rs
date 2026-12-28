@@ -433,6 +433,17 @@ impl Past {
         }
     }
 
+    /// Forgets the blocks above this height, because the chain gave them up.
+    pub(crate) fn undo(&mut self, height: u64) {
+        for old in self.blocks.split_off(&height.saturating_add(1)).into_values() {
+            self.bytes -= old.weight();
+            self.heights.remove(&old.digest);
+            for (_, done) in &old.transactions {
+                self.places.remove(&done.id);
+            }
+        }
+    }
+
     /// The block at this height.
     pub fn block(&self, height: u64) -> Option<&Arc<PastBlock>> {
         self.blocks.get(&height)
@@ -845,6 +856,13 @@ pub(crate) mod tests {
             assert_eq!(past.since(), Some(since));
         }
         assert_eq!(past.find(&block(6).digest()).unwrap().height, 6);
+        // The chain gives up some.
+        let bytes = past.bytes;
+        past.undo(9);
+        assert_eq!((past.since(), past.blocks.len(), past.heights.len()), (Some(9), 3, 3));
+        assert!(past.block(10).is_none() && past.find(&block(10).digest()).is_none());
+        [10, 11].into_iter().for_each(|height| past.add(&block(height), &state));
+        assert_eq!(past.bytes, bytes);
         for height in 12..12 + MAX_PAST.0 as u64 {
             past.add(&block(height), &state);
         }

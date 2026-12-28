@@ -158,3 +158,110 @@ fn the_l1_unlocks_rollups_whose_lane_is_stuck() {
         assert!(l1.call(|l1| l1.decision(&Key { height: 1, parent: l1.origin() }).is_some()));
     });
 }
+
+/// Rollup B does not prove its join in time, so the L1 skips a merge that both committees confirmed.
+#[test]
+fn rollups_undo_a_confirmed_merge_that_missed_its_deadline() {
+    deterministic::Runner::seeded(4).start(|context| async move {
+        let graph = Graph::new(0..7, 1..8).unwrap();
+        let (mut world, l1, mut operators) = rollups(&context, graph, 8).await;
+        for i in 0..8 {
+            world.start(i).await;
+        }
+        world.l1_block(&l1, &mut operators, [0, 7]);
+        world.request(&crossing(0));
+        let bobs = |state: &State| state.get(&Slot::balance(Asset::B, Asset::A, &bob().id()));
+        let limit = Duration::from_secs(5);
+        assert!(world.wait(Chain::B, limit, |s, _| bobs(s) == 100).await);
+        // Bob withdraws them, and Alice pays Carol, who has nothing to do with any of this.
+        let carol = PrivateKey::from_seed(102).id();
+        let (from, asset) = (bob().id(), Asset::A);
+        let op = Op::Move { chain: Asset::B, asset, from, to: WITHDRAWN, amount: 100 };
+        world.request(&Request::sign(vec![op], 0, MAX_EXPIRY, &[&bob()]));
+        world.transfer(Transfer::sign(&alice(), Asset::A, &carol, 5, 0));
+        assert!(world.wait(Chain::A, limit, |s, _| s.balance(&carol) == 5).await);
+        assert!(world.wait(Chain::B, limit, |s, _| bobs(s) == 0).await);
+        // Another merge goes on from the first one, so it has to go, too.
+        world.request(&crossing(7));
+        assert!(world.wait(Chain::B, limit, |s, _| bobs(s) == 100).await);
+        // One validator of each rollup is down until it is over.
+        for i in [1, 6] {
+            world.stop(i).await;
+        }
+
+        // The operator of B is down.
+        let mut skipped = false;
+        for _ in 0..20 {
+            world.l1_block_from(&l1, &mut operators, [Some(0), None]);
+            skipped = l1.call(|l1| l1.decided()) > 0;
+            if skipped {
+                break;
+            }
+            context.sleep(L1_BLOCK).await;
+        }
+        assert!(skipped && l1.call(|l1| l1.bridge(Asset::B, Asset::A)) == 0);
+        let back = |s: &State| s.lane_height > 0 && s.from_l1();
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, limit, |s, _| back(s)).await, "{chain:?}");
+        }
+        assert_eq!(l1.call(|l1| l1.pay(Asset::B, Asset::A, bob().id())), Err(Refusal::Nothing));
+        // Alice has her tokens again, and Carol has been paid all the same.
+        let paid = |s: &State| (s.balance(&alice().id()), s.balance(&carol)) == (995, 5);
+        assert!(world.wait(Chain::A, limit, |s, _| paid(s)).await);
+        let nothing = |s: &State| s.holdings(Asset::B, Asset::A) == 0;
+        assert!(world.wait(Chain::B, limit, |s, _| nothing(s)).await);
+        for i in [1, 6] {
+            world.start(i).await;
+        }
+        let limit = Duration::from_secs(60);
+        assert!(world.wait(Chain::A, limit, |s, _| paid(s)).await);
+        assert!(world.wait(Chain::B, limit, |s, _| s.lane_height > 0 && nothing(s)).await);
+
+        // They merge again, and the L1 accepts what both have done since.
+        world.request(&crossing(1));
+        // The second one from before runs, too. Nobody had to send it again.
+        let ran = || l1.call(|l1| l1.bridge(Asset::B, Asset::A)) == 200;
+        assert!(settle(&context, (&world, &l1, &mut operators, 7), ran).await);
+        assert_eq!(l1.call(|l1| l1.bridge(Asset::A, Asset::A)), 800);
+        // Bob's withdrawal may run now, since he signed it and has tokens again.
+        let out = |s: &State| s.get(&Slot::balance(Asset::B, Asset::A, &WITHDRAWN));
+        assert!(world.wait(Chain::B, limit, |s, _| bobs(s) + out(s) == 200).await);
+    });
+}
+
+/// Every validator restarts at once, soon after they went back and merged again. Nobody has more than its own log.
+#[test]
+fn rollups_go_on_after_an_undo_and_a_restart_of_all() {
+    deterministic::Runner::seeded(5).start(|context| async move {
+        let graph = Graph::new(0..7, 1..8).unwrap();
+        let (mut world, l1, mut operators) = rollups(&context, graph, 8).await;
+        for i in 0..8 {
+            world.start(i).await;
+        }
+        world.l1_block(&l1, &mut operators, [0, 7]);
+        let bobs = |state: &State| state.get(&Slot::balance(Asset::B, Asset::A, &bob().id()));
+        let limit = Duration::from_secs(5);
+        world.request(&crossing(0));
+        assert!(world.wait(Chain::B, limit, |s, _| bobs(s) == 100).await);
+        while l1.call(|l1| l1.decided()) == 0 {
+            world.l1_block_from(&l1, &mut operators, [Some(0), None]);
+            context.sleep(L1_BLOCK).await;
+        }
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, limit, |s, _| s.lane_height > 0 && s.from_l1()).await);
+        }
+        world.request(&crossing(1));
+        assert!(world.wait(Chain::B, limit, |s, _| bobs(s) == 100 && !s.from_l1()).await);
+        for i in 0..8 {
+            world.stop(i).await;
+        }
+        for i in 0..8 {
+            world.start(i).await;
+        }
+        let limit = Duration::from_secs(30);
+        assert!(world.wait(Chain::B, limit, |s, _| bobs(s) == 100 && !s.from_l1()).await);
+        world.request(&crossing(2));
+        assert!(world.wait(Chain::B, limit, |s, _| bobs(s) == 200).await);
+        assert!(world.wait(Chain::A, limit, |s, _| s.balance(&alice().id()) == 800).await);
+    });
+}

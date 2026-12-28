@@ -1512,11 +1512,15 @@ impl Claim {
         Item::Claim(self.clone()).encode()
     }
 
-    /// Reads just the chain of an encoded claim and which of its joins it proves.
-    pub fn peek(encoded: &Bytes) -> Result<(Asset, u64), Error> {
+    /// Reads just the chain of an encoded claim, which of its joins it proves, and the last merged block before that.
+    pub fn peek(encoded: &Bytes) -> Result<(Asset, u64, Digest), Error> {
         let mut encoded = encoded.clone();
         let seq = u64::read(&mut encoded)?;
-        Ok((Asset::read(&mut encoded)?, seq))
+        // The first fields of the block.
+        let chain = Asset::read(&mut encoded)?;
+        let (_parent, _height) = (Digest::read(&mut encoded)?, u64::read(&mut encoded)?);
+        let (_time, _lane_height) = (u64::read(&mut encoded)?, u64::read(&mut encoded)?);
+        Ok((chain, seq, Digest::read(&mut encoded)?))
     }
 
     /// The chain that joined.

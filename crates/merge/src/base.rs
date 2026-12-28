@@ -447,10 +447,23 @@ struct Check {
     response: oneshot::Sender<bool>,
 }
 
+/// How a block of a rollup relates to what the L1 decided. For other chains, nothing is open.
+#[derive(Default)]
+struct Standing {
+    /// The blocks below those that applied a merge which the L1 did not decide, or decided otherwise, newest first.
+    open: Vec<Digest>,
+    /// The one among them from which the rollup has to go on, because the L1 decided otherwise.
+    undo: Option<Digest>,
+}
+
 /// The chain's blocks and accounts, without input or output.
 struct Ledger {
     asset: Asset,
     chain: Chain,
+    /// Whether an L1 decides about merges. Then the chain may have to give up finalized blocks. That takes a block
+    /// which builds on an earlier one than the last, as far as accounts go, and which settles the merge as the L1
+    /// decided. For consensus, it still comes after the last one.
+    rollup: bool,
     merger: Merger,
     blocks: HashMap<Digest, Block>,
     /// Blocks no one asked for yet, oldest first.
@@ -466,8 +479,10 @@ struct Ledger {
     ahead: Option<Finalization<Scheme, Digest>>,
     /// Last finalized block that was executed.
     executed: Digest,
-    /// The first block, or the one whose state was saved last. It is finalized.
+    /// The first block, or the one whose state was saved last. It is finalized, and never given up.
     floor: (Digest, u64),
+    /// The last merged block that it applied.
+    floor_lane: (u64, Digest),
     /// Height of the last state sync, or zero.
     synced: u64,
     /// Largest height known to be finalized.
@@ -487,6 +502,8 @@ struct Ledger {
     past: Arc<Mutex<Past>>,
     /// Finalized blocks, if someone takes them.
     feed: Arc<Mutex<Option<Feed>>>,
+    /// Blocks that the chain gave up, oldest first, until what users sent waits for a block again.
+    undone: Vec<Block>,
     /// Claims for this chain's finalized joins, by request, until they are settled.
     claims: BTreeMap<u64, Claim>,
     /// Entries to append to the log.
@@ -515,6 +532,8 @@ impl Ledger {
         let published = Arc::new(Mutex::new(Arc::new(start.clone())));
         Self {
             published,
+            rollup: start.rollup,
+            floor_lane: (start.lane_height, start.lane_tip),
             asset: chain.into(),
             chain,
             merger,
@@ -536,6 +555,7 @@ impl Ledger {
             pool: Arc::default(),
             past: Arc::default(),
             feed: Arc::default(),
+            undone: Vec::new(),
             claims: BTreeMap::new(),
             records: Vec::new(),
             positions: HashMap::new(),
@@ -638,6 +658,34 @@ impl Ledger {
         if block.height <= height { Err(Unknown::Invalid) } else { Ok(block.parent) }
     }
 
+    /// The number and digest of the last merged block that a block applied.
+    fn lane_at(&mut self, digest: Digest) -> Result<(u64, Digest), Unknown> {
+        if digest == self.floor.0 {
+            return Ok(self.floor_lane);
+        }
+        self.block(digest).map(|block| (block.lane_height, block.lane_tip))
+    }
+
+    /// Compares a block and those below it with what the L1 decided. The L1 decides in order.
+    fn standing(&mut self, mut digest: Digest) -> Result<Standing, Unknown> {
+        let mut standing = Standing::default();
+        while self.rollup && digest != self.floor.0 {
+            let parent = self.below(digest)?;
+            let (height, tip) = self.lane_at(digest)?;
+            if height > self.lane_at(parent)?.0 {
+                match self.merger.l1_tip(height) {
+                    // Each merged block commits to those before it.
+                    Some(decided) if decided == tip => break,
+                    Some(_) => standing.undo = Some(parent),
+                    None => {}
+                }
+                standing.open.push(parent);
+            }
+            digest = parent;
+        }
+        Ok(standing)
+    }
+
     /// Accounts after a block, executing whatever lies between it and a known state.
     fn state(&mut self, digest: Digest) -> Result<&State, Unknown> {
         let (mut path, mut cursor) = (Vec::new(), digest);
@@ -679,7 +727,9 @@ impl Ledger {
         requests
     }
 
-    fn build(&mut self, parent: Digest) -> Result<Digest, Unknown> {
+    /// Makes the next block after this one, or instead of it and some below, if the L1 decided otherwise.
+    fn build(&mut self, last: Digest) -> Result<Digest, Unknown> {
+        let parent = self.standing(last)?.undo.unwrap_or(last);
         let mut state = self.state(parent)?.clone();
         let (asset, transfers, requests) = (self.asset, &self.transfers, self.ranked());
         let time = self.merger.now().max(state.time);
@@ -872,22 +922,34 @@ impl Ledger {
         Ok(digest)
     }
 
-    /// Whether the block may be voted for. An error means it is too early to tell.
-    fn check(&mut self, parent: Digest, block: Digest) -> Result<bool, Unknown> {
+    /// Whether the block may be voted for after `last`. An error means it is too early to tell.
+    fn check(&mut self, last: Digest, block: Digest) -> Result<bool, Unknown> {
         let now = self.merger.now();
         let known = self.block(block)?;
-        if known.parent != parent {
+        let (parent, settles) = (known.parent, matches!(known.exit, Some(Exit::Settled(_))));
+        if parent != last && !settles {
             return Ok(false);
         }
+        let time = known.time;
+        match self.standing(last) {
+            Err(Unknown::Invalid) => return Ok(false), // Forks off below the last saved state.
+            Err(unknown) => return Err(unknown),
+            Ok(standing) if standing.undo.is_some_and(|undo| undo != parent) => return Ok(false),
+            Ok(_) => {}
+        }
         // The time of a finalized block is not checked again. A quorum has done that.
-        if known.time > now.saturating_add(MAX_AHEAD) {
+        if time > now.saturating_add(MAX_AHEAD) {
             return Err(Unknown::Early);
         }
-        let (height, tip) = (known.lane_height, known.lane_tip);
-        match self.state(block) {
-            Ok(_) => Ok(!self.merger.strays(self.chain, height, tip)),
+        // If it settles a merge, this waits until the L1 has told this validator about that one. Then it also knows
+        // whether the last block has to go.
+        let valid = self.state(block).map(|_| ()).and_then(|()| {
+            let undo = self.standing(last)?.undo;
+            Ok(undo.unwrap_or(last) == parent && self.standing(block)?.undo.is_none())
+        });
+        match valid {
             Err(Unknown::Invalid) => Ok(false),
-            Err(unknown) => Err(unknown),
+            valid => valid,
         }
     }
 
@@ -896,11 +958,14 @@ impl Ledger {
     fn finalize(&mut self) -> Result<Vec<Claim>, Unknown> {
         let Some(finalization) = self.ahead.clone() else { return Ok(Vec::new()) };
         let tip = finalization.proposal.payload;
-        self.seen = self.seen.max(self.block(tip)?.height);
+        let height = self.block(tip)?.height;
+        self.seen = self.seen.max(height);
+        let undo = self.standing(self.finalized)?.undo;
         let (mut path, mut cursor) = (Vec::new(), tip);
-        while cursor != self.finalized {
+        while cursor != self.finalized && Some(cursor) != undo {
             path.push(cursor);
             cursor = match self.below(cursor) {
+                Err(Unknown::Invalid) if self.waits_for_l1(&path) => return Err(Unknown::Lane),
                 Err(Unknown::Invalid) => {
                     self.ahead = None;
                     return Err(Unknown::Invalid); // Conflicts with a finalized block.
@@ -909,6 +974,10 @@ impl Ledger {
             };
         }
         self.ahead = None;
+        if cursor != self.finalized && !path.is_empty() {
+            self.undo(cursor);
+        }
+        self.seen = height;
         self.round = self.round.max(Some(finalization.round()));
         if path.is_empty() {
             return Ok(Vec::new());
@@ -929,7 +998,12 @@ impl Ledger {
                 let headers = path[i..].iter().map(|d| self.blocks[d].header()).collect();
                 self.proofs.insert(block.height, (headers, finalization.clone()));
                 while self.proofs.len() > SNAPSHOTS {
-                    self.proofs.pop_first();
+                    // For a rollup, the oldest is the next that can be saved.
+                    let second = self.proofs.keys().nth_back(1).filter(|_| self.rollup).copied();
+                    let _ = match second {
+                        Some(height) => self.proofs.remove(&height),
+                        None => self.proofs.pop_first().map(|(_, proof)| proof),
+                    };
                 }
             }
             let Some(join) = &block.join else { continue };
@@ -954,13 +1028,63 @@ impl Ledger {
         Ok(claims)
     }
 
-    /// Executes up to the last finalized block, and forgets what it makes obsolete.
+    /// Whether the chain can never give up this finalized block. A state from it has nothing below to go back to.
+    fn lasts(&self, block: &Header) -> bool {
+        !self.rollup || self.merger.l1_tip(block.lane_height) == Some(block.lane_tip)
+    }
+
+    /// Whether one of these blocks settles a merge that the L1 has not decided, as far as this validator knows.
+    fn waits_for_l1(&self, path: &[Digest]) -> bool {
+        let settles = |block: &&Block| matches!(block.exit, Some(Exit::Settled(_)));
+        let mut blocks = path.iter().filter_map(|digest| self.blocks.get(digest)).filter(settles);
+        blocks.any(|block| self.merger.l1_tip(block.lane_height).is_none())
+    }
+
+    /// Gives up the finalized blocks after this one.
+    fn undo(&mut self, to: Digest) {
+        let mut dropped = Vec::new();
+        while self.finalized != to {
+            let digest = self.finalized;
+            let block = self.blocks[&digest].clone();
+            self.finalized = block.parent;
+            if self.executed == digest {
+                // The state before each open merge is still here.
+                self.executed = to;
+            }
+            self.states.remove(&digest);
+            dropped.push(block);
+        }
+        let Some(first) = dropped.last() else { return };
+        let (above, blocks) = (first.height - 1, dropped.len());
+        info!(chain = ?self.chain, height = above, blocks, "gave up blocks, because the L1 decided otherwise");
+        self.proofs.split_off(&(above + 1));
+        self.claims.retain(|_, claim| !dropped.contains(&claim.block));
+        self.past.lock().expect("no panics while held").undo(above);
+        self.undone.extend(dropped.into_iter().rev());
+    }
+
+    /// Executes finalized blocks as far as possible, and forgets what that makes obsolete. Returns the new state, if
+    /// there is one. Then there may be more to execute.
     fn execute(&mut self) -> Result<Option<Arc<State>>, Unknown> {
         if self.executed == self.finalized {
             return Ok(None);
         }
-        let tip = self.finalized;
-        let state = Arc::new(self.state(tip)?.clone());
+        let mut tip = self.finalized;
+        if let Err(unknown) = self.state(tip).map(|_| ()) {
+            // If the chain settled a merge itself, the lane only goes on once it knows about that. So start
+            // with the blocks before those that need more from the lane.
+            while !self.states.contains_key(&tip) {
+                match self.blocks.get(&tip) {
+                    Some(block) if tip != self.executed => tip = block.parent,
+                    _ => return Err(unknown),
+                }
+            }
+            if tip == self.executed {
+                return Err(unknown);
+            }
+        }
+        let state = Arc::new(self.states[&tip].clone());
+        let open = self.standing(tip)?.open;
         // A wallet that sees its transaction in a block sends the next one right away. So the accounts must
         // not be older than the blocks that others see, or than the pool, which drops what ran.
         let mut past = self.past.lock().expect("no panics while held");
@@ -983,11 +1107,25 @@ impl Ledger {
         }
         drop(past);
         self.pool.lock().expect("no panics while held").update(&state);
-        self.note_exits(&state);
+        self.note_exits(tip, &state);
         self.executed = tip;
+        let mut waiting = HashSet::new();
         for (height, (headers, finalization)) in std::mem::take(&mut self.proofs) {
             let digest = headers[0].digest();
-            let Some(state) = self.states.remove(&digest) else { continue };
+            if !self.states.contains_key(&digest) {
+                // Not executed yet, or skipped.
+                if height > state.height {
+                    self.proofs.insert(height, (headers, finalization));
+                }
+                continue;
+            }
+            // Nobody may go on from a state that the chain can still give up.
+            if !self.standing(digest)?.open.is_empty() {
+                waiting.insert(digest);
+                self.proofs.insert(height, (headers, finalization));
+                continue;
+            }
+            let state = self.states.remove(&digest).expect("it is there");
             let snapshot = Snapshot::new(&state, headers, finalization);
             // Waiting for the log to grow by as much keeps large states from filling the disk
             // with copies faster than the blocks do.
@@ -999,7 +1137,10 @@ impl Ledger {
             }
             self.states.insert(digest, state);
         }
-        self.states.retain(|digest, s| *digest == tip || s.height > state.height);
+        self.states.retain(|digest, s| {
+            let kept = open.contains(digest) || waiting.contains(digest);
+            *digest == tip || s.height > state.height || kept
+        });
         self.claims.retain(|seq, _| *seq > state.closed[self.chain.index()]);
         self.transfers
             .retain(|(from, nonce, _), t| *nonce >= state.nonce(from) && state.affords(t));
@@ -1008,16 +1149,34 @@ impl Ledger {
         for request in requests {
             self.add_request(request);
         }
+        self.queue_undone(&state);
         Ok(Some(state))
     }
 
+    /// Lets what users sent in blocks that the chain gave up wait for the next one, as far as it still can run.
+    fn queue_undone(&mut self, state: &State) {
+        for block in std::mem::take(&mut self.undone) {
+            for transfer in block.transfers {
+                self.add_transfer(transfer);
+            }
+            let programs = block.join.into_iter().flat_map(|join| join.programs);
+            for request in block.calls.into_iter().chain(programs.map(|program| program.request)) {
+                self.add_request(request);
+            }
+            let mut pool = self.pool.lock().expect("no panics while held");
+            for tx in block.ethereum {
+                let _ = pool.add(state, tx);
+            }
+        }
+    }
+
     /// Notes how the chain settled merges itself since the last executed block, and what the partner
-    /// should hear about this state after the last finalized one.
-    fn note_exits(&mut self, state: &State) {
+    /// should hear about this state, which is after `tip`.
+    fn note_exits(&mut self, tip: Digest, state: &State) {
         if state.give_up == 0 && !state.rollup {
             return;
         }
-        let mut cursor = self.finalized;
+        let mut cursor = tip;
         while cursor != self.executed
             && let Some(block) = self.blocks.get(&cursor)
         {
@@ -1061,6 +1220,7 @@ impl Ledger {
     /// replace by a state sync.
     fn save(&mut self, digest: Digest, state: &State, snapshot: Snapshot) {
         self.floor = (digest, state.height);
+        self.floor_lane = (state.lane_height, state.lane_tip);
         self.claims.retain(|seq, _| *seq > state.closed[self.chain.index()]);
         self.lane = Some(continuation(state));
         self.merger.forget(self.chain, state.lane_height.saturating_sub(RESULTS));
@@ -1085,6 +1245,12 @@ impl Ledger {
         self.states[&self.executed].height
     }
 
+    /// The same without blocks that the chain has to give up.
+    fn kept_height(&mut self) -> u64 {
+        let undo = self.standing(self.executed).ok().and_then(|standing| standing.undo);
+        undo.and_then(|digest| self.states.get(&digest)).map_or(self.height(), |s| s.height)
+    }
+
     /// Whether to replace the missing blocks by a state sync. A newer state then surely exists.
     fn far_behind(&self) -> bool {
         self.seen > self.height().saturating_add(self.checkpoint.saturating_mul(2))
@@ -1093,14 +1259,16 @@ impl Ledger {
     /// Continues from a proven state, unless this validator is as far already. Returns whether it
     /// does.
     fn restore(&mut self, snapshot: Snapshot) -> bool {
-        let Some(state) = snapshot.state().filter(|state| state.height > self.height()) else {
+        let own = self.kept_height();
+        let Some(state) = snapshot.state().filter(|state| state.height > own) else {
             return false;
         };
         let digest = snapshot.manifest.block().digest();
         let round = snapshot.manifest.finalization.round();
         self.seen = self.seen.max(state.height);
         // A finalized block above this one may be known, but not be executed.
-        let known = self.blocks.get(&self.finalized).is_some_and(|b| b.height >= state.height);
+        let known = self.blocks.get(&self.finalized).is_some_and(|b| b.height >= state.height)
+            && self.standing(self.finalized).is_ok_and(|standing| standing.undo.is_none());
         if !known {
             self.finalized = digest;
             // The certificate may be for a later block. That one is next, unless a newer is known.
@@ -1350,10 +1518,15 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                 note(unknown);
                 Vec::new()
             });
-            match ledger.execute() {
-                Ok(Some(_)) => self.base.synced.store(ledger.synced, Ordering::Relaxed),
-                Ok(None) => {}
-                Err(unknown) => note(unknown),
+            loop {
+                match ledger.execute() {
+                    Ok(Some(_)) => self.base.synced.store(ledger.synced, Ordering::Relaxed),
+                    Ok(None) => break,
+                    Err(unknown) => {
+                        note(unknown);
+                        break;
+                    }
+                }
             }
             let mut checked = Vec::new();
             for check in std::mem::take(&mut checks).into_iter().filter(|c| !c.response.is_closed())
@@ -1393,7 +1566,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
             };
             let asks = if behind.is_some() || stuck.is_some_and(|(since, _)| now >= since + STUCK) {
                 waiting = true;
-                sync.step(height, now)
+                sync.step(ledger.kept_height(), now)
             } else {
                 sync.stop();
                 Vec::new()
@@ -1549,9 +1722,10 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
                                 let _ = sender.send(Recipients::One(peer), packet, true);
                             }
                         }
-                        Ok(Packet::State(manifest)) => {
+                        Ok(Packet::State(manifest)) if ledger.lasts(manifest.block()) => {
                             sync.offer(&peer, manifest, |f| ledger.merger.certified(ledger.chain, f));
                         }
+                        Ok(Packet::State(_)) => debug!(?peer, "state of a block that may be given up"),
                         Ok(Packet::WantChunk(state, index)) => {
                             let mut snapshots = ledger.snapshots.values();
                             let snapshot =
@@ -1605,7 +1779,7 @@ mod tests {
     use crate::market::{self, Slot};
     use crate::merger::{
         Host,
-        tests::{certify, claim, request, schemes},
+        tests::{certify, certify_in, claim, request, schemes},
     };
     use crate::tx::{Fee, Join, MAX_EXPIRY, Merge, Op, Program, User as _};
     use chimera_lane::keys::PrivateKey;
@@ -1650,6 +1824,21 @@ mod tests {
     /// What an L1 decided, by place.
     type Decisions = Arc<Mutex<HashMap<Key, Bytes>>>;
 
+    impl crate::merger::Decisions for Decisions {
+        fn merge(&self, key: &Key) -> Option<Bytes> {
+            self.lock().unwrap().get(key).cloned()
+        }
+
+        fn tip(&self, height: u64) -> Option<Digest> {
+            let decided = self.lock().unwrap();
+            let at = |height| decided.iter().find(|(key, _)| key.height == height);
+            match height {
+                0 => Some(Sha256::hash(&[b"lane"])),
+                _ => at(height).map(|(key, merge)| block_digest(key, merge)),
+            }
+        }
+    }
+
     /// The same for rollups on this L1, if there is one.
     fn undecided_on(l1: Option<&Decisions>) -> ([Ledger; 2], Arc<AtomicU64>, Merge) {
         let clock = Arc::new(AtomicU64::new(0));
@@ -1657,9 +1846,7 @@ mod tests {
             let time = clock.clone();
             let host = Host {
                 skips: true,
-                l1: l1.cloned().map(|l1| -> crate::merger::Decision {
-                    Box::new(move |key| l1.lock().unwrap().get(key).cloned())
-                }),
+                l1: l1.cloned().map(|l1| -> Box<dyn crate::merger::Decisions> { Box::new(l1) }),
                 now: Box::new(move || {
                     SystemTime::UNIX_EPOCH + Duration::from_millis(time.load(Ordering::Relaxed))
                 }),
@@ -1803,27 +1990,340 @@ mod tests {
         assert!(same.exit.is_none() && !same.from_l1 && same.lane_height == 1);
     }
 
-    /// Nobody could prove those blocks.
-    #[test]
-    fn rollups_stop_if_the_l1_did_not_run_a_confirmed_merge() {
+    /// Lets the L1 decide the merge at this height, whatever is on the L1 below.
+    fn l1_decides(l1: &Decisions, height: u64, merge: &Merge) -> Digest {
+        use crate::merger::Decisions as _;
+        let key = Key { height, parent: l1.tip(height - 1).unwrap() };
+        l1.lock().unwrap().insert(key, merge.encode());
+        block_digest(&key, &merge.encode())
+    }
+
+    /// Votes for a block after the last finalized one.
+    fn check_next(ledger: &mut Ledger, block: &Block) -> Result<bool, Unknown> {
+        ledger.arrived(block.clone(), true);
+        ledger.check(ledger.finalized, block.digest())
+    }
+
+    /// A payment from user 60, who takes no part in merges.
+    fn plain(nonce: u64) -> Transfer {
+        let key = PrivateKey::from_seed(60);
+        Transfer::sign(&key, Asset::A, &PrivateKey::from_seed(61).id(), 1, nonce)
+    }
+
+    /// Two rollups on an L1, where user 60 has 10 A as well.
+    fn rollups() -> ([Ledger; 2], Decisions, Merge) {
         let l1 = Decisions::default();
-        let ([mut a, _], _, execute) = undecided_on(Some(&l1));
+        let (mut ledgers, _, execute) = undecided_on(Some(&l1));
+        for ledger in &mut ledgers {
+            // As if from the start.
+            for state in ledger.states.values_mut() {
+                state.balances.insert(Slot::Native(PrivateKey::from_seed(60).id()), 10);
+            }
+        }
+        (ledgers, l1, execute)
+    }
+
+    #[test]
+    fn rollups_give_up_what_they_built_on_a_merge_that_the_l1_skipped() {
+        let ([mut a, _], l1, execute) = rollups();
+        let below = a.finalized;
+        let before = a.states[&below].clone();
         lane_decides(&mut a, &execute);
+        assert!(a.add_transfer(plain(0)));
         extend(&mut a, 1);
-        let check = |ledger: &mut Ledger| {
-            let block = next(ledger);
-            ledger.arrived(block.clone(), true);
-            ledger.check(block.parent, block.digest())
-        };
-        assert_eq!(check(&mut a), Ok(true));
+        let stray = lane_decides(&mut a, &Merge::Skip);
+        assert!(a.add_transfer(plain(1)));
+        extend(&mut a, 2);
+        let user = PrivateKey::from_seed(51).id();
+        let last = a.states[&a.executed].clone();
+        assert_eq!((last.lane_height, last.lane_tip, last.height), (2, stray, 4));
+        assert_eq!((last.balance(&user), before.get(&Slot::Native(user))), (17, 10));
+        let good = next(&mut a);
+        assert_eq!(good.parent, a.finalized);
+        assert_eq!(check_next(&mut a, &good), Ok(true));
+
+        // Then the deadline passes. Only a block that goes back gets votes.
+        let decided = l1_decides(&l1, 1, &Merge::Skip);
+        assert_eq!(check_next(&mut a, &good), Ok(false));
+        let undo = next(&mut a);
+        assert_eq!((undo.parent, undo.height), (below, before.height + 1));
+        assert_eq!(undo.exit, Some(Exit::Settled(Box::new(Merge::Skip))));
+        assert_eq!(check_next(&mut a, &undo), Ok(true));
+        // Not too far, not less than it has to, and not without the decision of the L1.
+        for wrong in [
+            Block { parent: genesis(Chain::A), height: before.height, ..undo.clone() },
+            Block { parent: a.finalized, height: last.height + 1, ..undo.clone() },
+            Block { exit: None, from_l1: false, lane_height: 0, ..undo.clone() },
+            Block { exit: Some(Exit::Settled(Box::new(execute))), ..undo.clone() },
+        ] {
+            assert_eq!(check_next(&mut a, &wrong), Ok(false));
+        }
+
+        // Everybody who comes from there does the same.
+        let abandoned = a.finalized;
+        // As if there was an EVM.
+        let accounts = [BTreeMap::new(), BTreeMap::new()];
+        let [evm, _] = market::genesis(&accounts, &[contracts(1), Default::default()]).unwrap();
+        for digest in [below, abandoned] {
+            a.past.lock().unwrap().add(&a.blocks[&digest], &evm);
+        }
+        extend(&mut a, 1);
+        let past = a.past.lock().unwrap();
+        assert!(past.find(&below).is_some() && past.find(&abandoned).is_none());
+        drop(past);
+        assert_eq!(a.finalized, undo.digest());
+        let state = a.states[&a.executed].clone();
+        assert_eq!((state.height, state.lane_height, state.lane_tip), (undo.height, 1, decided));
+        assert!(state.from_l1() && state.locks.is_empty());
+        assert_eq!((state.balance(&user), a.height(), a.seen), (10, undo.height, undo.height));
+        assert_eq!(a.realign, Some(continuation(&state)));
+        assert!(!a.states.contains_key(&abandoned) && a.claims.is_empty());
+        // What users sent in those blocks waits again, and runs.
+        assert_eq!(a.transfers.len(), 2);
+        extend(&mut a, 1);
+        assert_eq!(a.blocks[&a.finalized].transfers, [plain(0), plain(1)]);
+        // It does not go back again.
+        let again = next(&mut a);
+        assert_eq!(again.parent, a.finalized);
+        assert_eq!(a.check(undo.digest(), undo.digest()), Ok(false));
+    }
+
+    /// The L1 has not told every validator at the same time.
+    #[test]
+    fn a_validator_waits_for_the_l1_before_it_gives_up_blocks() {
+        let ([mut a, _], l1, execute) = rollups();
+        let ([mut late, _], lag, _) = rollups();
+        for ledger in [&mut a, &mut late] {
+            lane_decides(ledger, &execute);
+            extend(ledger, 2);
+        }
+        assert_eq!(a.finalized, late.finalized);
+        l1_decides(&l1, 1, &Merge::Skip);
+        let undo = next(&mut a);
+        assert_eq!(check_next(&mut late, &undo), Err(Unknown::Lane));
+        let last = late.finalized;
+        late.ahead = Some(certify_in(9, undo.digest(), &schemes(Asset::A)[..3]));
+        assert_eq!(late.finalize(), Err(Unknown::Lane));
+        assert_eq!((late.finalized, late.ahead.is_some()), (last, true));
+        l1_decides(&lag, 1, &Merge::Skip);
+        late.finalize().unwrap();
+        late.execute().unwrap();
+        assert_eq!((late.finalized, late.executed), (undo.digest(), undo.digest()));
+        // Other conflicts are still refused.
+        let fork = Block { time: 1, exit: None, ..undo.clone() };
+        late.arrived(fork.clone(), true);
+        late.ahead = Some(certify_in(10, fork.digest(), &schemes(Asset::A)[..3]));
+        assert_eq!(late.finalize(), Err(Unknown::Invalid));
+    }
+
+    /// Two merges are not settled, and the L1 only agrees with the first.
+    #[test]
+    fn a_rollup_keeps_what_the_l1_ran() {
+        let ([mut a, _], l1, execute) = rollups();
+        lane_decides(&mut a, &execute);
+        extend(&mut a, 2);
+        let below = a.finalized;
         lane_decides(&mut a, &Merge::Skip);
+        extend(&mut a, 2);
+        // The state before each of them is still here.
+        let open = a.standing(a.finalized).unwrap().open;
+        assert_eq!((open.len(), open[0]), (2, below));
+        assert!(open.iter().all(|digest| a.states.contains_key(digest)));
+        l1_decides(&l1, 1, &execute);
         extend(&mut a, 1);
-        assert_eq!(check(&mut a), Ok(true));
-        let key = Key { height: 1, parent: Sha256::hash(&[b"lane"]) };
-        l1.lock().unwrap().insert(key, Merge::Skip.encode());
-        assert_eq!(check(&mut a), Ok(false));
-        l1.lock().unwrap().insert(key, execute.encode());
-        assert_eq!(check(&mut a), Ok(true));
+        assert_eq!(a.standing(a.finalized).unwrap().open, [below]);
+        assert!(!a.states.contains_key(&open[1]), "nobody goes back that far");
+        // Whatever that is. The committees could only confirm it if they were faulty.
+        l1_decides(&l1, 2, &execute);
+        assert_eq!(next(&mut a).parent, below);
+        extend(&mut a, 1);
+        let user = PrivateKey::from_seed(51).id();
+        assert_eq!(a.states[&a.executed].balance(&user), 17);
+    }
+
+    /// Otherwise, a merge could lock and change accounts for a join that is not there any more.
+    #[test]
+    fn joins_in_blocks_that_were_given_up_do_not_count() {
+        let ([mut a, _], l1, execute) = rollups();
+        let old = lane_decides(&mut a, &execute);
+        assert!(a.add_request(request(1)));
+        extend(&mut a, 1);
+        let gone = a.claims[&2].clone();
+        // The lane goes on, but the chain does not apply that any more.
+        lane_decides(&mut a, &Merge::Skip);
+        assert_eq!(a.merger.owed(Chain::A).len(), 2);
+        assert_eq!(gone.block.lane_tip, old);
+        assert_eq!(a.merger.submit(gone.item()), Submission::Unneeded, "it is closed");
+        let tip = l1_decides(&l1, 1, &Merge::Skip);
+        // The partner may be faster, and joins again. That is another join with the same number.
+        let mut ahead = claim(Asset::B, &request(1));
+        (ahead.seq, ahead.block.lane_tip) = (2, tip);
+        ahead.block.join.as_mut().unwrap().seq = 2;
+        ahead.finalization = certify(&ahead.block, &schemes(Asset::B)[..3]);
+        assert_eq!(a.merger.submit(ahead.item()), Submission::New);
+        extend(&mut a, 1);
+        assert!(a.claims.is_empty());
+        let (key, closed) = a.realign.take().unwrap();
+        a.merger.restore(Chain::A, &key, closed);
+        assert_eq!(a.merger.pending(), [ahead.item()]);
+        assert_eq!(a.merger.owed(Chain::A), []);
+        assert_eq!(a.merger.submit(gone.item()), Submission::Unneeded);
+        // It joins again, since the program waits again.
+        extend(&mut a, 1);
+        let new = a.claims[&2].clone();
+        assert_eq!((new.block.lane_tip, new.seq), (tip, gone.seq));
+        assert_eq!(a.merger.submit(new.item()), Submission::New);
+        assert_eq!(a.merger.pending(), [new.item(), ahead.item()]);
+        let merge = |a: &Claim| Merge::Execute { a: a.clone(), b: ahead.clone() }.encode();
+        assert!(a.merger.verify(&key, &merge(&new)));
+        assert!(!a.merger.verify(&key, &merge(&gone)));
+    }
+
+    /// Nothing is built on the skipped merge yet.
+    #[test]
+    fn a_rollup_does_not_go_back_for_nothing() {
+        let ([mut a, _], l1, _) = rollups();
+        let first = a.finalized;
+        // It has votes, but is not final, so the state before it is here.
+        let last = a.build(first).unwrap();
+        l1_decides(&l1, 1, &Merge::Skip);
+        let good = a.build(last).unwrap();
+        let wrong = a.build(first).unwrap();
+        assert!([good, wrong].iter().all(|digest| a.blocks[digest].exit.is_some()));
+        assert_eq!((a.blocks[&good].parent, a.blocks[&wrong].parent), (last, first));
+        assert_eq!(a.check(last, good), Ok(true));
+        assert_eq!(a.check(last, wrong), Ok(false));
+        assert_eq!(a.check(first, wrong), Ok(true));
+    }
+
+    /// There is always a merge that the L1 has not decided yet.
+    #[test]
+    fn a_busy_rollup_still_saves_states() {
+        const LAG: u64 = 5 * CHECKPOINT;
+        let ([mut a, _], l1, execute) = rollups();
+        for step in 1..=3 * LAG {
+            lane_decides(&mut a, if step == 1 { &execute } else { &Merge::Skip });
+            if let Some(height) = step.checked_sub(LAG).filter(|height| *height > 0) {
+                l1_decides(&l1, height, if height == 1 { &execute } else { &Merge::Skip });
+            }
+            extend(&mut a, 1);
+            assert!(a.states.len() as u64 <= LAG + 4, "{} states", a.states.len());
+        }
+        let newest = a.snapshots.last_key_value().expect("some are saved").0;
+        assert!(a.height() - newest <= 2 * LAG + CHECKPOINT, "{newest}");
+        assert_eq!(a.states[&a.executed].lane_height, 3 * LAG);
+    }
+
+    /// Whatever point a restart happens at, the log has what is needed to go back and to go on.
+    #[test]
+    fn a_rollup_can_go_back_after_a_restart() {
+        let ([mut a, _], l1, execute) = rollups();
+        let ([start, _], ..) = rollups();
+        let first = a.blocks[&a.finalized].clone();
+        let genesis = genesis(Chain::A);
+        let mut start_state = start.states[&start.executed].clone();
+        // `rollups` changed the state after the first block, so begin there.
+        start_state.balances.insert(Slot::Native(PrivateKey::from_seed(60).id()), 10);
+        assert_ne!(first.digest(), genesis);
+        let origin = |ledger: &mut Ledger| {
+            ledger.floor = (first.digest(), 1);
+            ledger.floor_lane = (0, first.lane_tip);
+            ledger.states = HashMap::from([(first.digest(), start_state.clone())]);
+            (ledger.finalized, ledger.executed) = (first.digest(), first.digest());
+        };
+        origin(&mut a);
+        a.records.clear();
+        let (mut log, mut begin, mut saves) = (VecDeque::new(), 0, 0);
+        for step in 0..12 * CHECKPOINT {
+            match step {
+                1 => drop(lane_decides(&mut a, &execute)),
+                // By then, no state was saved for long.
+                13 => drop(l1_decides(&l1, 1, &Merge::Skip)),
+                _ => {}
+            }
+            // No state is saved right after it goes back. So a restart then has to do that again, and find
+            // out where the lane goes on, before it can execute the rest.
+            a.grown = if (13..20).contains(&step) { 0 } else { usize::MAX / 2 };
+            extend(&mut a, 1);
+            assert!(a.saved.is_none() || step >= 20);
+            if let Some((key, closed)) = a.realign.take() {
+                a.merger.restore(Chain::A, &key, closed);
+                // The lane goes on after that.
+                lane_decides(&mut a, &Merge::Skip);
+                l1_decides(&l1, 2, &Merge::Skip);
+            }
+            for record in std::mem::take(&mut a.records) {
+                a.logged(&record, begin + log.len() as u64);
+                log.push_back(record);
+            }
+            if a.lane.take().is_some() {
+                saves += 1;
+                let needed = a.needed();
+                log.drain(..(needed - begin) as usize);
+                begin = needed;
+            }
+            let open = (2..13).contains(&step);
+            assert!(!open || saves == 0, "step {step}: the state could be given up");
+
+            let ([mut again, _], same, _) = rollups();
+            same.lock().unwrap().extend(l1.lock().unwrap().clone());
+            again.blocks.clear();
+            origin(&mut again);
+            again.claims.clear();
+            for (i, record) in log.iter().enumerate() {
+                let bytes = record.encode();
+                again.replay(Record::decode_cfg(bytes, &()).unwrap(), begin + i as u64);
+            }
+            if again.floor_lane.0 == 0 && step >= 1 {
+                // All that the lane has in its log, before it hears where the chain is.
+                lane_decides(&mut again, &execute);
+            }
+            let _ = again.finalize();
+            while !matches!(again.execute(), Ok(None)) {
+                let Some((key, closed)) = again.realign.take() else {
+                    assert_eq!(again.executed, again.finalized, "step {step}: it is stuck");
+                    continue;
+                };
+                again.merger.restore(Chain::A, &key, closed);
+                lane_decides(&mut again, &Merge::Skip);
+            }
+            assert_eq!(again.executed, a.executed, "step {step}");
+            assert_eq!(again.states[&again.executed], a.states[&a.executed], "step {step}");
+        }
+        assert!(saves > 0 && begin > 0);
+    }
+
+    /// One that missed when the others went back.
+    #[test]
+    fn a_state_sync_leads_away_from_blocks_that_were_given_up() {
+        let ([mut a, _], l1, execute) = rollups();
+        let ([mut old, _], ..) = rollups();
+        old.merger = a.merger.clone();
+        lane_decides(&mut a, &execute);
+        for ledger in [&mut a, &mut old] {
+            extend(ledger, 9);
+            assert!(ledger.snapshots.is_empty() && !ledger.proofs.is_empty());
+        }
+        assert_eq!(a.finalized, old.finalized);
+        let unsettled = a.blocks[&a.finalized].header();
+        assert!(!a.lasts(&unsettled));
+        l1_decides(&l1, 1, &Merge::Skip);
+        assert!(!a.lasts(&unsettled));
+        assert!(a.proofs.contains_key(&8));
+        extend(&mut a, 1);
+        assert!(a.proofs.is_empty());
+        extend(&mut a, 3);
+        assert!(a.lasts(&a.blocks[&a.finalized].header()));
+        let snapshot = a.snapshots[&4].clone();
+        assert_eq!((old.height(), old.kept_height()), (10, 1));
+        assert!(old.restore(snapshot));
+        assert_eq!((old.height(), old.finalized), (4, old.floor.0));
+        let tip = a.blocks[&a.finalized].clone();
+        old.arrived(tip.clone(), true);
+        old.ahead = Some(certify_in(20, tip.digest(), &schemes(Asset::A)[..3]));
+        old.finalize().unwrap();
+        old.execute().unwrap();
+        assert_eq!(old.states[&old.executed], a.states[&a.executed]);
     }
 
     /// The lane may forget what the partner still needs, and a validator may restart.
