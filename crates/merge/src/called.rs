@@ -153,10 +153,13 @@ fn a_merge_calls_a_contract() {
         height: state.height,
         time: state.time,
         lane_height: 1,
+        lane_tip: state.lane_tip,
+        yielded: false,
         transfers: vec![],
         calls: vec![],
         ethereum: vec![],
         join: None,
+        exit: None,
         state: None,
     };
     let mut past = Past::default();

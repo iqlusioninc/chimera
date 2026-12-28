@@ -311,10 +311,13 @@ mod tests {
             height,
             time: 0,
             lane_height: 0,
+            lane_tip: Digest::from([0; 32]),
+            yielded: false,
             transfers: vec![],
             calls: vec![],
             ethereum: vec![],
             join: None,
+            exit: None,
             state: Some(commitment(&state)),
         };
         let next =
@@ -397,6 +400,7 @@ mod tests {
         // Certified by another chain's validators.
         let tip = Block {
             join: None,
+            exit: None,
             transfers: vec![],
             calls: vec![],
             ethereum: vec![],
@@ -405,6 +409,8 @@ mod tests {
             height: 21,
             time: 0,
             lane_height: 0,
+            lane_tip: Digest::from([0; 32]),
+            yielded: false,
             state: None,
         };
         assert_eq!(tip.header(), good.manifest.headers[1]);

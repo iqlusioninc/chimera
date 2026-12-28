@@ -34,6 +34,14 @@ pub const VALIDATORS: usize = 8;
 type Sender = simulated::Sender<Name, Context>;
 type Receiver = simulated::Receiver<Name>;
 
+fn link() -> Link {
+    Link {
+        latency: Duration::from_millis(40),
+        jitter: Duration::from_millis(10),
+        success_rate: probability!(1.0),
+    }
+}
+
 /// Two chains, their lane, and the network.
 pub struct World {
     context: Context,
@@ -83,12 +91,7 @@ impl World {
         network.start();
         for a in &peers {
             for b in peers.iter().filter(|b| *b != a) {
-                let link = Link {
-                    latency: Duration::from_millis(40),
-                    jitter: Duration::from_millis(10),
-                    success_rate: probability!(1.0),
-                };
-                oracle.add_link(*a, *b, link).await.expect("fresh link");
+                oracle.add_link(*a, *b, link()).await.expect("fresh link");
             }
         }
         Self {
@@ -102,6 +105,7 @@ impl World {
                 block_time: Duration::from_millis(100),
                 merge_timeout: Duration::from_millis(500),
                 patience: Duration::from_secs(10),
+                give_up: Duration::from_secs(60),
                 checkpoint: 16,
             },
             oracle,
@@ -114,6 +118,11 @@ impl World {
     /// Sets how long validators that start from now on wait for the partner's join.
     pub fn set_patience(&mut self, patience: Duration) {
         self.setup.patience = patience;
+    }
+
+    /// Sets how long chain B waits before it gives up its say. Has to happen before any validator starts.
+    pub fn set_give_up(&mut self, give_up: Duration) {
+        self.setup.give_up = give_up;
     }
 
     async fn channel(&self, i: usize, channel: u64) -> (Sender, Receiver) {
@@ -163,6 +172,23 @@ impl World {
         for handle in self.validators[i].take().expect("running").handles {
             handle.abort();
             let _ = handle.await;
+        }
+    }
+
+    /// Cuts these validators off from everyone, or connects them again.
+    pub async fn isolate(&self, alone: &[usize], cut: bool) {
+        let names: Vec<_> = self.keys.iter().map(|key| name(&key.public_key())).collect();
+        for (i, from) in names.iter().enumerate() {
+            for (j, to) in names.iter().enumerate() {
+                if i == j || !alone.contains(&i) && !alone.contains(&j) {
+                    continue;
+                }
+                let changed = match cut {
+                    true => self.oracle.remove_link(*from, *to).await,
+                    false => self.oracle.add_link(*from, *to, link()).await,
+                };
+                changed.expect("the link changes");
+            }
         }
     }
 

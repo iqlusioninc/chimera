@@ -46,6 +46,7 @@ pub struct EngineConfig {
 enum Command {
     Submit(Bytes),
     Skip(Chain, Key, Bytes),
+    Realign(Chain, Key, Bytes),
 }
 
 impl Policy for Command {
@@ -70,6 +71,12 @@ impl Mailbox {
     /// See [`Node::skip`].
     pub fn skip(&self, chain: Chain, next: Key, state: Bytes) -> Feedback {
         self.0.enqueue(Command::Skip(chain, next, state))
+    }
+
+    /// Continues `chain` at `next` if it is not that far yet or decided other blocks.
+    /// See [`Node::realign`].
+    pub fn realign(&self, chain: Chain, next: Key, state: Bytes) -> Feedback {
+        self.0.enqueue(Command::Realign(chain, next, state))
     }
 }
 
@@ -183,6 +190,9 @@ where
                 }
                 Some(Command::Skip(chain, next, state)) => {
                     node.skip(chain, next, state, context.current());
+                }
+                Some(Command::Realign(chain, next, state)) => {
+                    node.realign(chain, next, state, context.current());
                 }
             },
             packet = receiver.recv() => {

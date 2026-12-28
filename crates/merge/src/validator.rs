@@ -2,7 +2,7 @@
 use crate::{
     base::{self, Actor, Base},
     market::{self, Contracts},
-    merger::{Host, MAX_PAYLOAD, Merger},
+    merger::{Host, MAX_ITEM, Merger},
     state::State,
     tx::{Asset, MAX_VALIDATORS, Request, Scheme, Transfer, UserId},
 };
@@ -48,6 +48,10 @@ pub struct Setup {
     pub merge_timeout: Duration,
     /// How long to wait for the partner's join before proposing to abort.
     pub patience: Duration,
+    /// How long after a join chain B gives up its say on a merge that is not decided, see
+    /// [`Exit`](crate::tx::Exit). It depends on chain A then, so this should be much longer than
+    /// `patience`. Only matters if the chains share few validators.
+    pub give_up: Duration,
     /// Base chain blocks from one state commitment to the next. Must be positive. Validators that
     /// miss more than twice as many skip them with a state sync.
     pub checkpoint: u64,
@@ -72,7 +76,12 @@ impl Setup {
     ///
     /// If there is more than `u64::MAX` of an asset.
     fn genesis(&self) -> [State; 2] {
-        market::genesis(&self.accounts, &self.contracts).expect("the supply fits")
+        let mut states = market::genesis(&self.accounts, &self.contracts).expect("the supply fits");
+        if self.graph.needed() > 0 {
+            let give_up = self.give_up.as_millis().max(1) as u64;
+            states.iter_mut().for_each(|state| state.give_up = give_up);
+        }
+        states
     }
 
     /// Commits to everything the chains start from, so that validators with different settings
@@ -178,7 +187,7 @@ impl Validator {
                 max_timeout: setup.merge_timeout * 10,
                 retention: 100,
             },
-            max_payload: MAX_PAYLOAD,
+            max_payload: MAX_ITEM,
             partition: format!("{name}-lane"),
             section: setup.section(),
             page_cache: page_cache.clone(),
@@ -288,6 +297,7 @@ mod tests {
             block_time: Duration::ZERO,
             merge_timeout: Duration::ZERO,
             patience: Duration::ZERO,
+            give_up: Duration::ZERO,
             checkpoint: 1,
         };
         let changes: [fn(&mut Setup); 11] = [

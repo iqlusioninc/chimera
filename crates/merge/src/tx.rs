@@ -6,8 +6,8 @@ use crate::{
     market::{self, Slot},
 };
 use bytes::{BufMut, Bytes};
-use chimera_lane::Chain;
 use chimera_lane::keys::{Name, PrivateKey, PublicKey, Signature, Variant};
+use chimera_lane::{Chain, Key, block_digest};
 use commonware_codec::{
     Buf, DecodeExt as _, Encode, EncodeSize, Error, FixedSize as _, RangeCfg, Read, ReadExt, Write,
 };
@@ -769,6 +769,10 @@ record!(
         time: u64 = (),
         /// Merged blocks up to this lane height have been applied.
         lane_height: u64 = (),
+        /// The last of them.
+        lane_tip: Digest = (),
+        /// Whether the chain has given up its say on the next one, see [`Exit`].
+        yielded: bool = (),
         /// Payments.
         transfers: Vec<Transfer> = (RangeCfg::from(..=MAX_ITEMS), ()),
         /// Programs that only concern this chain. They run right away.
@@ -777,6 +781,8 @@ record!(
         ethereum: Vec<Transaction> = (RangeCfg::from(..=MAX_ITEMS), ()),
         /// A new commitment to a merge.
         join: Option<Join> = (),
+        /// Settles a merge without the lane.
+        exit: Option<Exit> = (),
         /// Commits to all accounts after this block, in every so many blocks.
         state: Option<Digest> = (),
     }
@@ -795,6 +801,10 @@ record!(
         time: u64 = (),
         /// Merged blocks up to this lane height have been applied.
         lane_height: u64 = (),
+        /// The last of them.
+        lane_tip: Digest = (),
+        /// Whether the chain has given up its say on the next one.
+        yielded: bool = (),
         /// Digest of the transactions.
         body: Digest = (),
         /// Commits to all accounts after this block, in every so many blocks.
@@ -871,6 +881,190 @@ impl Read for Merge {
             2 => Ok(Self::Skip),
             tag => Err(Error::InvalidEnum(tag)),
         }
+    }
+}
+
+record!(
+    /// Proves which merged blocks a chain has applied.
+    Mark {
+        /// A block of the chain.
+        header: Header = (),
+        /// Certificate for it.
+        finalization: Finalization<Scheme, Digest> = MAX_VALIDATORS,
+    }
+);
+
+impl Mark {
+    /// The chain.
+    pub fn chain(&self) -> Asset {
+        self.header.chain
+    }
+
+    /// How far the chain has come. It never goes back.
+    pub fn stage(&self) -> (u64, bool) {
+        (self.header.lane_height, self.header.yielded)
+    }
+}
+
+/// How a chain settles a merge in its own blocks, if the shared validators do not. Only exists where
+/// chains share few validators. There, a chain cannot always abort by itself, because the partner may
+/// have committed.
+///
+/// If neither chain has applied the merge, chain B first gives up its say, and chain A then decides.
+/// It is always chain B, or else both could wait for each other.
+#[allow(clippy::large_enum_variant)] // Few blocks have one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// Chain B ignores the lane until it has seen what chain A did with the next merged block.
+    Yield,
+    /// Chain A skips the next merged block, because chain B has given up its say on it.
+    Abort(Mark),
+    /// Applies the merged blocks that the partner has applied.
+    Follow {
+        /// Proves that the partner did.
+        mark: Mark,
+        /// All that this chain lacks, oldest first.
+        merges: Vec<Merge>,
+    },
+}
+
+impl Exit {
+    /// The merged blocks that it applies.
+    pub(crate) fn merges(&self) -> &[Merge] {
+        match self {
+            Self::Yield => &[],
+            Self::Abort(_) => &[Merge::Skip],
+            Self::Follow { merges, .. } => merges,
+        }
+    }
+}
+
+impl Write for Exit {
+    fn write(&self, buf: &mut impl BufMut) {
+        match self {
+            Self::Yield => 0u8.write(buf),
+            Self::Abort(mark) => {
+                1u8.write(buf);
+                mark.write(buf);
+            }
+            Self::Follow { mark, merges } => {
+                2u8.write(buf);
+                mark.write(buf);
+                merges.write(buf);
+            }
+        }
+    }
+}
+
+impl EncodeSize for Exit {
+    fn encode_size(&self) -> usize {
+        1 + match self {
+            Self::Yield => 0,
+            Self::Abort(mark) => mark.encode_size(),
+            Self::Follow { mark, merges } => mark.encode_size() + merges.encode_size(),
+        }
+    }
+}
+
+impl Read for Exit {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        match u8::read(buf)? {
+            0 => Ok(Self::Yield),
+            1 => Ok(Self::Abort(Mark::read(buf)?)),
+            2 => {
+                let mark = Mark::read(buf)?;
+                let merges = Vec::read_cfg(buf, &(RangeCfg::from(1..=MAX_ITEMS), ()))?;
+                Ok(Self::Follow { mark, merges })
+            }
+            tag => Err(Error::InvalidEnum(tag)),
+        }
+    }
+}
+
+record!(
+    /// Tells the partner's validators what a chain has applied.
+    Report {
+        /// Whether the sender does not know yet that both chains have applied the same. Whoever knows
+        /// more then answers.
+        asks: bool = (),
+        /// How far the chain has come.
+        mark: Mark = (),
+        /// What the first of `merges` builds on.
+        below: Digest = (),
+        /// The last merged blocks that it applied, if the partner needs them.
+        merges: Vec<Merge> = (RangeCfg::from(..=MAX_ITEMS), ()),
+    }
+);
+
+impl Report {
+    /// Whether the merged blocks lead to where the chain is.
+    pub(crate) fn links(&self) -> bool {
+        self.merges.is_empty()
+            || lane_tip(self.mark.header.lane_height, self.below, &self.merges)
+                == Some(self.mark.header.lane_tip)
+    }
+}
+
+/// The digest of the last of these merged blocks, which has this height and is the end of a chain that
+/// starts on top of `below`.
+pub(crate) fn lane_tip(height: u64, below: Digest, merges: &[Merge]) -> Option<Digest> {
+    let first = height.checked_sub(merges.len() as u64)?;
+    let numbered = (first + 1..).zip(merges);
+    Some(numbered.fold(below, |parent, (height, merge)| {
+        block_digest(&Key { height, parent }, &merge.encode())
+    }))
+}
+
+/// What validators send each other on the lane for later blocks.
+#[allow(clippy::large_enum_variant)] // Short-lived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    /// A chain joined a merge.
+    Claim(Claim),
+    /// A chain applied a merge, or gave up its say on one.
+    Report(Report),
+}
+
+impl Write for Item {
+    fn write(&self, buf: &mut impl BufMut) {
+        match self {
+            Self::Claim(claim) => {
+                0u8.write(buf);
+                claim.write(buf);
+            }
+            Self::Report(report) => {
+                1u8.write(buf);
+                report.write(buf);
+            }
+        }
+    }
+}
+
+impl EncodeSize for Item {
+    fn encode_size(&self) -> usize {
+        1 + match self {
+            Self::Claim(claim) => claim.encode_size(),
+            Self::Report(report) => report.encode_size(),
+        }
+    }
+}
+
+impl Read for Item {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        match u8::read(buf)? {
+            0 => Ok(Self::Claim(Claim::read(buf)?)),
+            1 => Ok(Self::Report(Report::read(buf)?)),
+            tag => Err(Error::InvalidEnum(tag)),
+        }
+    }
+}
+
+impl Item {
+    /// The encoded claim in an encoded item, if it has one.
+    pub(crate) fn claim(encoded: &Bytes) -> Option<Bytes> {
+        (encoded.first() == Some(&0)).then(|| encoded.slice(1..))
     }
 }
 
@@ -1239,13 +1433,16 @@ impl Block {
         let ethereum = self.ethereum.clone();
         let body =
             (self.transfers.clone(), self.calls.clone(), ethereum, self.join.clone()).encode();
+        let exit = self.exit.encode();
         Header {
             chain: self.chain,
             parent: self.parent,
             height: self.height,
             time: self.time,
             lane_height: self.lane_height,
-            body: Sha256::hash(&[b"chimera-merge-body", body.as_ref()]),
+            lane_tip: self.lane_tip,
+            yielded: self.yielded,
+            body: Sha256::hash(&[b"chimera-merge-body", body.as_ref(), exit.as_ref()]),
             state: self.state,
         }
     }
@@ -1257,6 +1454,11 @@ impl Block {
 }
 
 impl Claim {
+    /// The claim as an [`Item`] for the lane.
+    pub fn item(&self) -> Bytes {
+        Item::Claim(self.clone()).encode()
+    }
+
     /// Reads just the chain of an encoded claim and which of its joins it proves.
     pub fn peek(encoded: &Bytes) -> Result<(Asset, u64), Error> {
         let mut encoded = encoded.clone();

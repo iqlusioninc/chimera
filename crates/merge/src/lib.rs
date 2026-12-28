@@ -15,6 +15,9 @@
 //! If the partner never joins, the lane decides to abort and the accounts unlock. A chain needs
 //! only its own quorum for that. It keeps the [`Fee`](tx::Fee) either way, so locking is not free.
 //!
+//! Chains that share few validators cannot always abort alone. They can settle a merge in their own blocks
+//! if the shared validators stop, see [`Exit`](tx::Exit).
+//!
 //! Assets can cross to the other chain, which also has a swap pool and a lending market for them.
 //! See [`market`]. A program that needs just one chain runs there without a merge.
 //!

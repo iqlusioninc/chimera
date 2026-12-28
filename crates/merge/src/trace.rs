@@ -50,10 +50,13 @@ impl Certificate {
             height: 1,
             time: 0,
             lane_height: 0,
+            lane_tip: Digest::from([0; 32]),
+            yielded: false,
             transfers: vec![],
             calls: vec![],
             ethereum: vec![],
             join: None,
+            exit: None,
             state: None,
         };
         let finalization = certify(&block, &schemes(Asset::A)[..3]);
@@ -68,10 +71,13 @@ impl Certificate {
             height: 1,
             time: 0,
             lane_height: 0,
+            lane_tip: Digest::from([0; 32]),
+            yielded: false,
             transfers: vec![],
             calls: vec![],
             ethereum: vec![],
             join: Some(join.clone()),
+            exit: None,
             state: None,
         };
         Claim { seq: join.seq, block, headers: vec![], finalization }
@@ -418,10 +424,13 @@ impl<'a> World<'a> {
             height: state.height + 1,
             time,
             lane_height,
+            lane_tip: history.tip(lane_height).unwrap_or(state.lane_tip),
+            yielded: false,
             transfers,
             calls: vec![],
             ethereum: vec![],
             join,
+            exit: None,
             state: None,
         };
         let result = state.clone().execute(asset, &history, &block);

@@ -830,10 +830,13 @@ pub(crate) mod tests {
             height,
             time: 0,
             lane_height: 0,
+            lane_tip: Digest::from([0; 32]),
+            yielded: false,
             transfers: vec![],
             calls: vec![],
             ethereum: vec![],
             join: None,
+            exit: None,
             state: None,
         };
         for (height, since) in [(5, 5), (6, 5), (9, 9), (10, 9), (11, 9)] {

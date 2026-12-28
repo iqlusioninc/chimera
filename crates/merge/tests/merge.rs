@@ -15,6 +15,10 @@ use commonware_runtime::{
 };
 use std::{
     collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -623,5 +627,174 @@ fn half_shared_chains_release_locks_without_the_partner() {
             assert!(world.wait(chain, LIMIT, ran).await, "{chain:?} merges");
         }
         assert_supply(&world);
+    });
+}
+
+/// Stops a shared validator this many milliseconds after both chains joined, and returns whether chain B
+/// had to give up its say.
+fn stop_during_a_merge(seed: u64, after: u64) -> bool {
+    let gave_up = Arc::new(AtomicBool::new(false));
+    let seen = gave_up.clone();
+    run(seed, |context| async move {
+        let mut world = half_shared(&context).await;
+        world.request(&arbitrage(110, 0));
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, |s, _| !s.locks.is_empty()).await, "{chain:?} joins");
+        }
+        context.sleep(Duration::from_millis(after)).await;
+        // A merge takes the votes of both shared validators.
+        world.stop(2).await;
+        let id = arbitrage(110, 0).id();
+        for _ in 0..1200 {
+            let views = Chain::ALL.map(|chain| world.views(chain));
+            if views.iter().flatten().any(|(state, _)| state.yielded()) {
+                seen.store(true, Ordering::Relaxed);
+            }
+            if views.iter().flatten().all(|(state, _)| state.lane_height > 0) {
+                break;
+            }
+            context.sleep(Duration::from_millis(100)).await;
+        }
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, |s, _| s.lane_height > 0).await, "{chain:?}: {after}");
+        }
+        let views = Chain::ALL.map(|chain| world.views(chain));
+        let ran: Vec<_> =
+            views.iter().flatten().map(|(_, h)| h.outcome(&id) == Some(true)).collect();
+        assert!(ran.iter().all(|r| *r == ran[0]), "{after}: {ran:?}");
+        assert_supply(&world);
+        // The chains go on together.
+        world.start(2).await;
+        world.request(&arbitrage(110, 1));
+        let id = arbitrage(110, 1).id();
+        for chain in Chain::ALL {
+            let ran = |s: &State, h: &History| h.outcome(&id) == Some(true) && s.locks.is_empty();
+            assert!(world.wait(chain, LIMIT, ran).await, "{chain:?} merges");
+        }
+        assert_supply(&world);
+    });
+    gave_up.load(Ordering::Relaxed)
+}
+
+/// Without the second shared validator, only these chains themselves can settle it. If they are quick enough,
+/// the merge still runs.
+#[test]
+fn chains_settle_a_merge_when_a_shared_validator_stops() {
+    let gave_up: Vec<_> = [(30, 0), (100, 58), (30, 80), (30, 200)]
+        .map(|(seed, after)| stop_during_a_merge(seed, after))
+        .into();
+    assert!(gave_up.contains(&true) && gave_up.contains(&false), "{gave_up:?}");
+}
+
+/// Chain B runs the merge, and then nobody can show chain A enough votes.
+#[test]
+fn a_chain_follows_what_its_partner_applied() {
+    run(31, |context| async move {
+        let mut world = half_shared(&context).await;
+        world.request(&arbitrage(110, 0));
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, |s, _| !s.locks.is_empty()).await, "{chain:?} joins");
+        }
+        world.isolate(&[0, 1], true).await;
+        assert!(world.wait(Chain::B, LIMIT, settled(1)).await);
+        world.stop(2).await;
+        world.isolate(&[0, 1], false).await;
+        let id = arbitrage(110, 0).id();
+        let ran = |s: &State, h: &History| h.outcome(&id) == Some(true) && s.locks.is_empty();
+        assert!(!world.wait(Chain::A, Duration::from_secs(5), ran).await, "the lane is stuck");
+        assert!(world.wait(Chain::A, LIMIT, ran).await, "chain A runs it, too");
+        let views = world.views(Chain::A);
+        let u = users();
+        assert!(views.iter().all(|(s, _)| s.balance(&u.pool.id()) == 900 && !s.yielded()));
+        assert_supply(&world);
+        world.start(2).await;
+        world.request(&arbitrage(110, 1));
+        let id = arbitrage(110, 1).id();
+        for chain in Chain::ALL {
+            let ran = |s: &State, h: &History| h.outcome(&id) == Some(true) && s.locks.is_empty();
+            assert!(world.wait(chain, LIMIT, ran).await, "{chain:?} merges");
+        }
+        assert_supply(&world);
+    });
+}
+
+/// It gets the state of both chains, which is past what they settled themselves.
+#[test]
+fn a_validator_that_missed_an_exit_syncs() {
+    run(30, |context| async move {
+        let mut world = half_shared(&context).await;
+        world.request(&arbitrage(110, 0));
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, |s, _| !s.locks.is_empty()).await, "{chain:?} joins");
+        }
+        world.stop(2).await;
+        let over = |s: &State, _: &History| s.lane_height == 1 && s.locks.is_empty();
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, 2 * LIMIT, over).await, "{chain:?} skips the merge");
+        }
+        context.sleep(Duration::from_secs(20)).await;
+        world.start(2).await;
+        for chain in Chain::ALL {
+            // The first program may run by now.
+            assert!(world.wait(chain, LIMIT, |s, _| s.lane_height > 0).await);
+            assert!(world.synced(2, chain) > 0);
+        }
+        // Without it, no merge can commit.
+        world.request(&arbitrage(110, 1));
+        let id = arbitrage(110, 1).id();
+        for chain in Chain::ALL {
+            let ran = |s: &State, h: &History| h.outcome(&id) == Some(true) && s.locks.is_empty();
+            assert!(world.wait(chain, LIMIT, ran).await, "{chain:?} merges");
+        }
+        assert_supply(&world);
+    });
+}
+
+/// Chain B gives up its say while chain A is down. Then every machine restarts, twice.
+#[test]
+fn waiting_chains_survive_restarts() {
+    run(30, |context| async move {
+        let mut world = half_shared(&context).await;
+        world.request(&arbitrage(110, 0));
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, |s, _| !s.locks.is_empty()).await, "{chain:?} joins");
+        }
+        // Too late to skip the merge and too early to run it.
+        world.stop(2).await;
+        context.sleep(Duration::from_secs(30)).await;
+        assert!(world.views(Chain::A).iter().all(|(s, _)| !s.locks.is_empty()));
+        world.stop(0).await;
+        assert!(world.wait(Chain::B, LIMIT, |s, _| s.yielded()).await);
+        for i in [1, 3, 4, 5] {
+            world.stop(i).await;
+        }
+        for i in [1, 3, 4, 5] {
+            world.start(i).await;
+        }
+        context.sleep(Duration::from_secs(30)).await;
+        let waits = |(s, _): &(State, History)| s.yielded() && !s.locks.is_empty();
+        assert!(world.views(Chain::B).iter().all(waits), "chain B may not abort by itself");
+        world.start(0).await;
+        let over = |s: &State, _: &History| s.lane_height == 1 && s.locks.is_empty();
+        for chain in Chain::ALL {
+            assert!(world.wait(chain, LIMIT, over).await, "{chain:?} skips the merge");
+        }
+        // They read from their logs how the chains settled it.
+        for i in [0, 1, 3, 4, 5] {
+            world.stop(i).await;
+        }
+        for i in 0..6 {
+            world.start(i).await;
+        }
+        // Programs that wait are only in memory.
+        world.request(&arbitrage(110, 0));
+        let id = arbitrage(110, 0).id();
+        for chain in Chain::ALL {
+            let ran = |s: &State, h: &History| h.outcome(&id) == Some(true) && s.locks.is_empty();
+            assert!(world.wait(chain, LIMIT, ran).await, "{chain:?} merges");
+        }
+        assert_supply(&world);
+        context.sleep(Duration::from_secs(30)).await;
+        assert!(!world.merging(), "the connections close");
     });
 }

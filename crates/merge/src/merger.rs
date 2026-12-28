@@ -2,10 +2,14 @@
 use crate::{
     calls::{Called, Calls, Failure, Site, Words, World},
     demand, market,
-    tx::{Asset, Claim, Join, Merge, Request, Scheme, View},
+    state::State,
+    tx::{
+        Asset, Claim, Exit, Item, Join, MAX_ITEMS, Mark, Merge, Report, Request, Scheme, View,
+        lane_tip,
+    },
 };
 use bytes::Bytes;
-use chimera_lane::{Application, Chain, Decided, Key, Submission};
+use chimera_lane::{Application, Chain, Decided, Key, Submission, block_digest};
 use commonware_codec::{Decode as _, DecodeExt as _, Encode as _};
 use commonware_consensus::simplex::types::Finalization;
 use commonware_cryptography::sha256::Digest;
@@ -18,6 +22,8 @@ use std::{
 
 /// Largest merged block or claim.
 pub const MAX_PAYLOAD: usize = 3 * 1024 * 1024;
+/// Largest [`Item`]. A report has a certificate and may contain a merged block.
+pub const MAX_ITEM: usize = MAX_PAYLOAD + 1024 * 1024;
 
 /// What a merged block did with a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +76,8 @@ pub(crate) struct Missed {
 pub struct History {
     /// Last decided height.
     pub height: u64,
+    /// What the first merged block builds on.
+    origin: Digest,
     /// Merged blocks by height. Old ones are missing.
     tips: BTreeMap<u64, Digest>,
     /// Effects by height. Old ones are missing, and those that do not fit the open joins.
@@ -85,6 +93,12 @@ pub struct History {
     /// The minimum bid that each chain asked for in its last closed join, and the period of that. Only
     /// a preference too.
     asks: [(u64, u64); 2],
+    /// What merged blocks did that the chain settled itself, by height, see [`Exit`]. The lane may
+    /// have decided otherwise.
+    exits: BTreeMap<u64, Resolution>,
+    /// Merged blocks that the partner may not have applied, each after what it builds on, by height.
+    /// Only kept where chains can settle merges themselves.
+    owed: BTreeMap<u64, (Digest, Bytes)>,
 }
 
 impl History {
@@ -92,23 +106,43 @@ impl History {
     fn new(genesis: Digest) -> Self {
         Self {
             height: 0,
+            origin: genesis,
             tips: BTreeMap::from([(0, genesis)]),
             resolutions: BTreeMap::new(),
             closed: [0; 2],
             missed: BTreeMap::new(),
             absent: None,
             asks: [(0, 0); 2],
+            exits: BTreeMap::new(),
+            owed: BTreeMap::new(),
         }
+    }
+
+    /// What the merged blocks did, as far as the chain says.
+    fn settled(&self) -> impl Iterator<Item = &Resolution> {
+        let lane = self.resolutions.iter().filter(|(height, _)| !self.exits.contains_key(height));
+        self.exits.values().chain(lane.map(|(_, resolution)| resolution))
+    }
+
+    /// What the first merged block builds on.
+    pub(crate) fn origin(&self) -> Digest {
+        self.origin
+    }
+
+    /// Whether the lane continues from where the chain is. It does not if the chain settled a merge
+    /// itself, until [`Merger::restore`].
+    pub(crate) fn follows(&self, state: &State) -> bool {
+        self.tip(state.lane_height) == Some(state.lane_tip)
     }
 
     /// Whether a request took effect, or `None` if it is not settled or that was long ago.
     pub fn outcome(&self, request: &Digest) -> Option<bool> {
-        self.resolutions.values().find_map(|r| r.outcomes.get(request).map(|o| o.ran))
+        self.settled().find_map(|r| r.outcomes.get(request).map(|o| o.ran))
     }
 
     /// Why a request had no effect, if both chains joined it.
     pub fn failure(&self, request: &Digest) -> Option<Failure> {
-        self.resolutions.values().find_map(|r| r.outcomes.get(request)?.failure)
+        self.settled().find_map(|r| r.outcomes.get(request)?.failure)
     }
 
     /// Programs that only one chain had joined.
@@ -203,6 +237,11 @@ struct Inner {
     claims: BTreeMap<(Asset, u64), (Claim, SystemTime)>,
     /// When each chain last finalized a block, if this validator runs it.
     progress: [Option<SystemTime>; 2],
+    /// The newest report from each chain, and when it came that far. Only where chains can settle
+    /// merges themselves.
+    reports: [Option<(Report, SystemTime)>; 2],
+    /// Whether someone asked for that.
+    asked: bool,
     connected: bool,
 }
 
@@ -216,7 +255,9 @@ impl Merger {
         let history = History::new(genesis);
         let histories = [history.clone(), history];
         let (claims, progress, connected) = (BTreeMap::new(), [None; 2], false);
-        let inner = Inner { host, verifiers, histories, claims, progress, connected };
+        let (reports, asked) = ([None, None], false);
+        let inner =
+            Inner { host, verifiers, histories, claims, progress, reports, asked, connected };
         Self(Arc::new(Mutex::new(inner)))
     }
 
@@ -283,6 +324,84 @@ impl Merger {
         let history = &mut self.lock().histories[chain.index()];
         history.tips = history.tips.split_off(&height);
         history.resolutions = history.resolutions.split_off(&height);
+        history.exits = history.exits.split_off(&height);
+    }
+
+    /// The merged blocks that the partner of `chain` may still need, by height.
+    pub(crate) fn owed(&self, chain: Chain) -> Vec<(u64, (Digest, Bytes))> {
+        let owed = &self.lock().histories[chain.index()].owed;
+        owed.iter().map(|(height, merge)| (*height, merge.clone())).collect()
+    }
+
+    /// Takes back what [`Self::owed`] returned before a restart.
+    pub(crate) fn owe(&self, chain: Chain, owed: Vec<(u64, (Digest, Bytes))>) {
+        self.lock().histories[chain.index()].owed.extend(owed);
+    }
+
+    /// Notes that `chain` settled this merge in its own blocks. The merge has this height and builds on
+    /// `below`. `fits` says whether it had an effect.
+    pub(crate) fn exited(
+        &self,
+        chain: Chain,
+        height: u64,
+        below: Digest,
+        merge: &Merge,
+        fits: bool,
+    ) {
+        let history = &mut self.lock().histories[chain.index()];
+        history.owed.insert(height, (below, merge.encode()));
+        let mut resolution = resolve(merge);
+        if !fits {
+            resolution.outcomes.clear();
+        }
+        history.exits.insert(height, resolution);
+    }
+
+    /// Whether the certificates in it are genuine, and its merged blocks well-formed.
+    pub(crate) fn proves(&self, chain: Chain, exit: &Exit) -> bool {
+        let verifiers = match exit {
+            Exit::Yield => return true,
+            _ => self.lock().verifiers.clone(),
+        };
+        let (mark, merges) = match exit {
+            Exit::Yield => return true,
+            Exit::Abort(mark) => (mark, &[][..]),
+            Exit::Follow { mark, merges } => (mark, &merges[..]),
+        };
+        mark.chain() == Asset::from(chain).other()
+            && verify_mark(mark, &verifiers)
+            && merges.iter().all(|merge| allowed(merge, true) && verify_merge(merge, &verifiers))
+    }
+
+    /// How a chain in this state should settle the next merge, if the lane does not. `time` is that of
+    /// the next block.
+    pub(crate) fn exit(&self, chain: Chain, state: &State, time: u64) -> Option<Exit> {
+        let inner = self.lock();
+        let history = &inner.histories[chain.index()];
+        if state.give_up == 0
+            || !state.yielded && history.follows(state) && history.height > state.lane_height
+        {
+            return None;
+        }
+        let asset = Asset::from(chain);
+        if let Some((report, since)) = &inner.reports[asset.other() as usize] {
+            let mark = report.mark.clone();
+            let (height, yielded) = mark.stage();
+            if let Some(ahead) = height.checked_sub(state.lane_height).filter(|n| *n > 0) {
+                // Usually the lane tells the same a moment later.
+                let waited = (inner.host.now)().duration_since(*since).unwrap_or_default();
+                let missing = report.merges.len().checked_sub(usize::try_from(ahead).ok()?)?;
+                let merges = report.merges[missing..].to_vec();
+                let fits = lane_tip(height, state.lane_tip, &merges) == Some(mark.header.lane_tip);
+                let due = state.yielded || waited >= inner.host.patience;
+                return (due && fits).then_some(Exit::Follow { mark, merges });
+            }
+            let same = (height, mark.header.lane_tip) == (state.lane_height, state.lane_tip);
+            if asset == Asset::A && yielded && same {
+                return Some(Exit::Abort(mark));
+            }
+        }
+        state.may_yield(asset, time).then_some(Exit::Yield)
     }
 
     /// Whether a quorum of `chain` signed this certificate.
@@ -311,8 +430,85 @@ impl Inner {
         self.update_connection();
     }
 
+    /// How far a chain has come for certain.
+    fn stage(&self, chain: Asset) -> (u64, bool) {
+        self.reports[chain as usize].as_ref().map_or((0, false), |(report, _)| report.mark.stage())
+    }
+
+    /// Whether both chains have applied all merged blocks that this validator knows of, or do not have to
+    /// tell each other.
+    fn settled(&self) -> bool {
+        let stages = [Asset::A, Asset::B].map(|chain| self.stage(chain));
+        let heights = self.histories.iter().map(|history| history.height);
+        let top = heights.chain(stages.map(|(height, _)| height)).max();
+        !self.host.skips || stages.iter().all(|(height, yielded)| Some(*height) == top && !yielded)
+    }
+
+    /// Forgets merged blocks that the partner has applied.
+    fn drop_owed(&mut self) {
+        for chain in [Asset::A, Asset::B] {
+            let (height, _) = self.stage(chain.other());
+            let owed = &mut self.histories[chain as usize].owed;
+            *owed = owed.split_off(&height.saturating_add(1));
+        }
+    }
+
+    /// The newest report from a chain, along with what the partner needs to follow it.
+    fn full_report(&self, chain: Asset) -> Option<Report> {
+        let (report, _) = self.reports[chain as usize].as_ref()?;
+        let header = &report.mark.header;
+        let (mut merges, mut below, mut size) = (Vec::new(), header.lane_tip, 0);
+        let (partner, _) = self.stage(chain.other());
+        for height in (partner.saturating_add(1)..=header.lane_height).rev().take(MAX_ITEMS) {
+            let Some((parent, payload)) = self.histories[chain as usize].owed.get(&height) else {
+                break;
+            };
+            size += payload.len();
+            // The lane may have decided another block than the chain.
+            if size > MAX_PAYLOAD
+                || block_digest(&Key { height, parent: *parent }, payload) != below
+            {
+                break;
+            }
+            merges.push(Merge::decode(payload.clone()).expect("encoded by this validator"));
+            below = *parent;
+        }
+        merges.reverse();
+        // Someone else may have sent more.
+        let own = Report { asks: false, mark: report.mark.clone(), below, merges };
+        Some(if own.merges.len() > report.merges.len() { own } else { report.clone() })
+    }
+
+    fn accept_report(&mut self, report: Report) -> Submission {
+        if !self.host.skips {
+            return Submission::Invalid;
+        }
+        let (chain, stage) = (report.mark.chain(), report.mark.stage());
+        let (partner, _) = self.stage(chain.other());
+        // Nothing to add if the partner is still where the sender thinks.
+        self.asked |= report.asks && (partner > stage.0 || partner == stage.0 && !stage.1);
+        let known = self.reports[chain as usize].as_ref();
+        if known.is_some_and(|(known, _)| {
+            (known.mark.stage(), known.merges.len()) >= (stage, report.merges.len())
+        }) {
+            return Submission::Unneeded;
+        }
+        let since = known.filter(|(known, _)| known.mark.stage().0 == stage.0).map(|(_, t)| *t);
+        let genuine = report.links()
+            && verify_mark(&report.mark, &self.verifiers)
+            && report.merges.iter().all(|m| allowed(m, true) && verify_merge(m, &self.verifiers));
+        if !genuine {
+            return Submission::Invalid;
+        }
+        let since = since.unwrap_or_else(|| (self.host.now)());
+        self.reports[chain as usize] = Some((report, since));
+        self.drop_owed();
+        self.update_connection();
+        Submission::New
+    }
+
     fn update_connection(&mut self) {
-        let wanted = !self.claims.is_empty();
+        let wanted = !self.claims.is_empty() || !self.settled();
         if wanted != self.connected {
             self.connected = wanted;
             (self.host.connect)(wanted);
@@ -333,6 +529,22 @@ fn verify_claim(claim: &Claim, verifiers: &[Scheme; 2]) -> bool {
         && verify_join(claim)
 }
 
+/// Whether a quorum of its chain signed the mark.
+fn verify_mark(mark: &Mark, verifiers: &[Scheme; 2]) -> bool {
+    let verifier = &verifiers[mark.chain() as usize];
+    mark.header.digest() == mark.finalization.proposal.payload
+        && mark.finalization.verify(&mut rand::rng(), verifier, &Sequential)
+}
+
+/// Whether chains can decide such a merge, going by whether they only have one way to abort.
+fn allowed(merge: &Merge, skips: bool) -> bool {
+    match merge {
+        Merge::Execute { .. } => true,
+        Merge::Abort(_) => !skips,
+        Merge::Skip => skips,
+    }
+}
+
 /// Whether a merge is well-formed and `valid` accepts its claims.
 pub(crate) fn verify_merge_with(merge: &Merge, valid: impl Fn(&Claim) -> bool) -> bool {
     match merge {
@@ -350,7 +562,7 @@ fn verify_merge(merge: &Merge, verifiers: &[Scheme; 2]) -> bool {
 
 /// Runs a verified merge. Pure, so every validator of both chains gets the same result without
 /// holding the other chain's state.
-fn resolve(merge: &Merge) -> Resolution {
+pub(crate) fn resolve(merge: &Merge) -> Resolution {
     let mut outcomes = BTreeMap::new();
     let dropped = |request: &Request| {
         (request.id(), Outcome { ran: false, failure: None, expires: request.expires })
@@ -419,16 +631,14 @@ fn resolve(merge: &Merge) -> Resolution {
     Resolution { closes: [true; 2], outcomes, writes, words, calls, skips: false }
 }
 
-impl History {
-    /// Whether the merge closes the next join of every chain that it closes one of. Any other merge
-    /// has no effect. It repeats an old one, or a captured chain made its join up.
-    fn fits(&self, merge: &Merge) -> bool {
-        let next = |claim: &Claim| claim.seq == self.closed[claim.chain() as usize] + 1;
-        match merge {
-            Merge::Execute { a, b } => next(a) && next(b),
-            Merge::Abort(claim) => next(claim),
-            Merge::Skip => true,
-        }
+/// Whether the merge closes the next join of every chain that it closes one of, if so many are closed.
+/// Any other merge has no effect. It repeats an old one, or a captured chain made its join up.
+pub(crate) fn fits(merge: &Merge, closed: &[u64; 2]) -> bool {
+    let next = |claim: &Claim| claim.seq == closed[claim.chain() as usize] + 1;
+    match merge {
+        Merge::Execute { a, b } => next(a) && next(b),
+        Merge::Abort(claim) => next(claim),
+        Merge::Skip => true,
     }
 }
 
@@ -437,14 +647,9 @@ impl Application for Merger {
         let inner = self.lock();
         let (verifiers, skips) = (inner.verifiers.clone(), inner.host.skips);
         drop(inner);
-        Merge::decode(Bytes::copy_from_slice(payload)).is_ok_and(|merge| {
-            let known = match merge {
-                Merge::Execute { .. } => true,
-                Merge::Abort(_) => !skips,
-                Merge::Skip => skips,
-            };
-            known && verify_merge(&merge, &verifiers)
-        })
+        payload.len() <= MAX_PAYLOAD
+            && Merge::decode(Bytes::copy_from_slice(payload))
+                .is_ok_and(|merge| allowed(&merge, skips) && verify_merge(&merge, &verifiers))
     }
 
     fn abort(&self) -> Option<Bytes> {
@@ -473,15 +678,21 @@ impl Application for Merger {
     }
 
     fn submit(&mut self, item: Bytes) -> Submission {
+        let Some(claim) = Item::claim(&item) else {
+            return match Item::decode(item) {
+                Ok(Item::Report(report)) => self.lock().accept_report(report),
+                _ => Submission::Invalid,
+            };
+        };
         // Every peer passes on every claim, and decoding the block inside takes long.
-        let Ok(key) = Claim::peek(&item) else { return Submission::Invalid };
+        let Ok(key) = Claim::peek(&claim) else { return Submission::Invalid };
         let mut inner = self.lock();
         if inner.claims.contains_key(&key)
             || inner.histories.iter().any(|h| h.closed[key.0 as usize] >= key.1)
         {
             return Submission::Unneeded;
         }
-        let Ok(claim) = Claim::decode(item) else { return Submission::Invalid };
+        let Ok(claim) = Claim::decode(claim) else { return Submission::Invalid };
         if !verify_claim(&claim, &inner.verifiers) {
             return Submission::Invalid;
         }
@@ -492,19 +703,43 @@ impl Application for Merger {
     }
 
     fn pending(&self) -> Vec<Bytes> {
-        self.lock().claims.values().take(4).map(|(claim, _)| claim.encode()).collect()
+        self.lock().claims.values().take(4).map(|(claim, _)| claim.item()).collect()
+    }
+
+    fn news(&mut self) -> Vec<Bytes> {
+        let mut inner = self.lock();
+        let (asks, asked) = (!inner.settled(), std::mem::take(&mut inner.asked));
+        let report = |chain: Asset| match asked {
+            true => inner.full_report(chain),
+            // Merged blocks are large, so only those who ask get them.
+            false if asks => {
+                let (report, _) = inner.reports[chain as usize].as_ref()?;
+                Some(Report { merges: vec![], ..report.clone() })
+            }
+            false => None,
+        };
+        let reports = [Asset::A, Asset::B].into_iter().filter_map(report);
+        reports.map(|report| Item::Report(Report { asks, ..report }).encode()).collect()
+    }
+
+    fn agrees(&self, chain: Chain, next: &Key) -> bool {
+        let tip = self.lock().histories[chain.index()].tip(next.height - 1);
+        tip.is_none_or(|tip| tip == next.parent)
     }
 
     fn decided(&mut self, block: Decided) {
-        let merge = Merge::decode(block.payload).expect("verified before voting");
+        let merge = Merge::decode(block.payload.clone()).expect("verified before voting");
         let resolution = resolve(&merge);
         let mut guard = self.lock();
-        let Inner { histories, claims, .. } = &mut *guard;
+        let Inner { histories, claims, host, .. } = &mut *guard;
         let height = block.key.height;
         let history = &mut histories[block.chain.index()];
         history.height = height;
         history.tips.insert(height, block.digest);
-        if history.fits(&merge) {
+        if host.skips && !history.exits.contains_key(&height) {
+            history.owed.insert(height, (block.key.parent, block.payload));
+        }
+        if fits(&merge, &history.closed) {
             let joined = [Asset::A, Asset::B]
                 .map(|c| claims.get(&(c, history.closed[c as usize] + 1)).map(|(claim, _)| claim));
             for (closed, closes) in history.closed.iter_mut().zip(resolution.closes) {
@@ -526,6 +761,7 @@ impl Application for Merger {
             };
             history.resolutions.insert(height, resolution);
         }
+        guard.drop_owed();
         guard.drop_closed();
     }
 
@@ -536,6 +772,8 @@ impl Application for Merger {
         let history = &mut inner.histories[chain.index()];
         history.height = next.height - 1;
         history.tips = BTreeMap::from([(history.height, next.parent)]);
+        // The lane may have decided others that the chain does not accept.
+        history.resolutions.split_off(&next.height);
         history.closed = closed.into();
         history.missed.clear();
         history.absent = None;
@@ -611,10 +849,13 @@ pub(crate) mod tests {
             height: 1,
             time: 0,
             lane_height: 0,
+            lane_tip: Digest::from([0; 32]),
+            yielded: false,
             transfers: vec![],
             calls: vec![],
             ethereum: vec![],
             join: Some(state.join(chain, vec![request.clone()]).unwrap()),
+            exit: None,
             state: None,
         }
     }
@@ -936,10 +1177,10 @@ pub(crate) mod tests {
             };
             let gives_up = if skips { Merge::Skip } else { abort.clone() };
             assert_eq!(propose(&mut merger, 0), None);
-            assert_eq!(merger.submit(a.encode()), Submission::New);
+            assert_eq!(merger.submit(a.item()), Submission::New);
             assert_eq!(propose(&mut merger, 9), None);
             assert_eq!(propose(&mut merger, 10), Some(gives_up.clone()));
-            assert_eq!(merger.submit(b.encode()), Submission::New);
+            assert_eq!(merger.submit(b.item()), Submission::New);
             assert_eq!(propose(&mut merger, 19), Some(execute.clone()));
             // Too few shared validators seem to answer.
             let late = if skips { gives_up } else { execute };
@@ -1071,10 +1312,355 @@ pub(crate) mod tests {
         assert!(ran > 50 && late > 50 && unjoined > 50, "{ran} {late} {unjoined}");
     }
 
+    fn mark(state: &State, chain: Asset) -> Mark {
+        let block = Block {
+            lane_height: state.lane_height,
+            lane_tip: state.lane_tip,
+            yielded: state.yielded,
+            join: None,
+            ..block(chain, &request(0))
+        };
+        Mark { header: block.header(), finalization: certify(&block, &schemes(chain)[..3]) }
+    }
+
+    fn report(state: &State, chain: Asset) -> Report {
+        let mark = mark(state, chain);
+        Report { asks: false, below: mark.header.lane_tip, mark, merges: vec![] }
+    }
+
+    /// Two chains that joined, with one block each. Chain B may give up its say after 100 ms.
+    fn stuck() -> ([State; 2], Merger) {
+        let (merger, _) = timed(true);
+        let states = [Asset::A, Asset::B].map(|chain| {
+            let mut state = State::default();
+            state.give_up = 100;
+            for seed in [50, 51] {
+                state.balances.insert(Slot::Native(PrivateKey::from_seed(seed).id()), 500);
+            }
+            assert!(state.settle(chain, &merger.history(Chain::ALL[chain as usize]), 0));
+            assert!(state.begin(chain, 0));
+            state.join(chain, vec![request(0)]).unwrap();
+            state
+        });
+        (states, merger)
+    }
+
+    #[test]
+    fn chain_a_decides_once_chain_b_gives_up_its_say() {
+        let ([mut a, mut b], _) = stuck();
+        let abort = |b: &State| Exit::Abort(mark(b, Asset::B));
+        let never = |state: &State| {
+            let mut state = state.clone();
+            state.give_up = 0;
+            state
+        };
+        assert!(!a.clone().exit(Asset::A, &abort(&b), 1000), "chain B may have committed");
+        assert!(!a.clone().exit(Asset::A, &Exit::Yield, 1000), "chain B may wait for chain A");
+        assert!(!b.clone().exit(Asset::B, &Exit::Yield, 99), "too early");
+        assert!(!never(&b).exit(Asset::B, &Exit::Yield, 1000));
+        assert!(b.exit(Asset::B, &Exit::Yield, 100));
+        assert!(!b.clone().exit(Asset::B, &Exit::Yield, 200), "once is enough");
+        assert!(!b.idle(Asset::B) && !b.locks.is_empty(), "chain B only waits");
+
+        // The lane can still tell chain B something, but it does not listen any more.
+        let (mut merger, _) = timed(true);
+        let (parent, payload) = (Sha256::hash(&[b"any"]), Merge::Skip.encode());
+        let key = Key { height: 1, parent };
+        let digest = block_digest(&key, &payload);
+        for chain in Chain::ALL {
+            let payload = payload.clone();
+            merger.decided(Decided { chain, key, digest, payload, partner_bound: true });
+        }
+        assert!(!b.clone().settle(Asset::B, &merger.history(Chain::B), 1));
+        assert!(!b.clone().exit(Asset::B, &abort(&b), 1000), "nor does it abort by itself");
+
+        let follow = |mark: &Mark, merges: &[Merge]| Exit::Follow {
+            mark: mark.clone(),
+            merges: merges.to_vec(),
+        };
+        let mut ahead = b.clone();
+        ahead.lane_height += 1;
+        assert!(!a.clone().exit(Asset::A, &abort(&ahead), 1000), "of another merge");
+        let mut other = b.clone();
+        other.lane_tip = request(1).id();
+        assert!(!a.clone().exit(Asset::A, &abort(&other), 1000), "on top of another one");
+        assert!(!never(&a).exit(Asset::A, &abort(&b), 1000));
+        assert!(a.exit(Asset::A, &abort(&b), 1000));
+        assert_eq!((a.lane_height, a.lane_tip), (1, digest), "as if the lane had skipped it");
+        assert!(a.idle(Asset::A) && a.locks.is_empty());
+        assert!(!a.clone().exit(Asset::A, &abort(&b), 1000), "only once");
+
+        let shown = mark(&a, Asset::A);
+        let (skip, execute) = (
+            Merge::Skip,
+            Merge::Execute { a: claim(Asset::A, &request(0)), b: claim(Asset::B, &request(0)) },
+        );
+        assert!(!b.clone().exit(Asset::B, &follow(&shown, &[]), 1000));
+        assert!(!b.clone().exit(Asset::B, &follow(&shown, &[execute]), 1000), "not what A did");
+        assert!(!b.clone().exit(Asset::B, &follow(&shown, &[skip.clone(), skip.clone()]), 1000));
+        assert!(b.exit(Asset::B, &follow(&shown, &[skip]), 1000));
+        assert!(b.idle(Asset::B) && b.locks.is_empty() && !b.yielded);
+        assert_eq!((b.lane_height, b.lane_tip, b.closed()), (1, digest, a.closed()));
+    }
+
+    #[test]
+    fn blocks_with_an_exit_say_so() {
+        let ([_, b], merger) = stuck();
+        let history = merger.history(Chain::B);
+        let good = Block {
+            height: 2,
+            time: 100,
+            lane_tip: b.lane_tip,
+            yielded: true,
+            join: None,
+            exit: Some(Exit::Yield),
+            ..block(Asset::B, &request(0))
+        };
+        assert_eq!(Block::decode(good.encode()).unwrap(), good);
+        let run = |block: &Block| b.clone().execute(Asset::B, &history, block);
+        assert!(run(&good).unwrap().yielded);
+        for wrong in [
+            Block { yielded: false, ..good.clone() },
+            Block { exit: None, ..good.clone() },
+            Block { lane_height: 1, ..good.clone() },
+            Block { lane_tip: request(0).id(), ..good.clone() },
+            Block { time: 99, ..good.clone() },
+        ] {
+            assert!(run(&wrong).is_none(), "{:?}", wrong.header());
+            assert_ne!(wrong.digest(), good.digest());
+        }
+        // The partner has to be able to read a join, and a merged block could make it too large.
+        let ([a, mut b], merger) = stuck();
+        assert!(b.exit(Asset::B, &Exit::Yield, 100));
+        let mut next = a.clone();
+        let exit = Exit::Abort(mark(&b, Asset::B));
+        assert!(next.exit(Asset::A, &exit, 100) && next.begin(Asset::A, 100));
+        let with = |join| Block {
+            height: 2,
+            time: 100,
+            lane_height: 1,
+            lane_tip: next.lane_tip,
+            join,
+            exit: Some(exit.clone()),
+            ..block(Asset::A, &request(0))
+        };
+        let run = |block| a.clone().execute(Asset::A, &merger.history(Chain::A), &block).is_some();
+        assert!(run(with(None)));
+        assert!(!run(with(next.clone().join(Asset::A, vec![request(1)]))));
+    }
+
+    #[test]
+    fn only_quorums_can_say_what_a_chain_applied() {
+        let ([a, b], _) = stuck();
+        let (mut merger, _) = timed(true);
+        let good = report(&b, Asset::B);
+        let submit = |merger: &mut Merger, report: &Report| {
+            merger.submit(Item::Report(report.clone()).encode())
+        };
+        let mut forged = good.clone();
+        forged.mark.header.yielded = true;
+        assert_eq!(submit(&mut merger, &forged), Submission::Invalid);
+        let mut stolen = good.clone();
+        stolen.mark.header.chain = Asset::A;
+        stolen.mark.finalization.proposal.payload = stolen.mark.header.digest();
+        assert_eq!(submit(&mut merger, &stolen), Submission::Invalid, "signed by chain B");
+        assert!(!merger.proves(Chain::A, &Exit::Abort(forged.mark)));
+        assert!(merger.proves(Chain::A, &Exit::Abort(good.mark.clone())));
+        assert!(!merger.proves(Chain::B, &Exit::Abort(good.mark.clone())), "its own mark");
+        let extra = Report { merges: vec![Merge::Skip], ..good.clone() };
+        assert_eq!(submit(&mut merger, &extra), Submission::Invalid, "leads somewhere else");
+
+        assert_eq!(submit(&mut timed(false).0, &good), Submission::Invalid, "nobody needs it");
+        assert_eq!(submit(&mut merger, &good), Submission::New);
+        assert_eq!(submit(&mut merger, &good), Submission::Unneeded);
+        assert_eq!(submit(&mut merger, &report(&a, Asset::A)), Submission::New);
+        assert!(!merger.connected() && merger.news().is_empty(), "both are at the start");
+        let mut yielded = b.clone();
+        assert!(yielded.exit(Asset::B, &Exit::Yield, 100));
+        assert_eq!(submit(&mut merger, &report(&yielded, Asset::B)), Submission::New);
+        assert_eq!(submit(&mut merger, &good), Submission::Unneeded, "that was before");
+        assert!(merger.connected());
+        assert_eq!(merger.news().len(), 2);
+        // A captured partner can say anything.
+        let mut far = b.clone();
+        far.lane_height = u64::MAX;
+        let (mut fresh, _) = timed(true);
+        assert_eq!(submit(&mut fresh, &report(&far, Asset::B)), Submission::New);
+        assert_eq!(submit(&mut fresh, &report(&a, Asset::A)), Submission::New);
+        assert!(fresh.lock().full_report(Asset::A).unwrap().merges.is_empty());
+        assert_eq!(fresh.exit(Chain::A, &a, 0), None);
+        assert_eq!(merger.exit(Chain::A, &a, 0), Some(Exit::Abort(mark(&yielded, Asset::B))));
+        // Joins that nobody certified make a merged block worthless.
+        let mut lies = claim(Asset::B, &request(0));
+        lies.block.join.as_mut().unwrap().locked[0].1 += 1;
+        let merge = Merge::Execute { a: claim(Asset::A, &request(0)), b: lies };
+        let follow = |merges| Exit::Follow { mark: good.mark.clone(), merges };
+        assert!(!merger.proves(Chain::A, &follow(vec![merge])));
+        assert!(
+            !merger.proves(Chain::A, &follow(vec![Merge::Abort(claim(Asset::A, &request(0)))]))
+        );
+        assert!(merger.proves(Chain::A, &follow(vec![Merge::Skip])));
+    }
+
+    /// The lane tells the chains what it decided late or never, and they settle the rest themselves.
+    #[test]
+    fn random_exits_keep_the_chains_in_step() {
+        let mut r = StdRng::seed_from_u64(2);
+        let mut seen = BTreeMap::<&str, usize>::new();
+        for _ in 0..40 {
+            let clock = Arc::new(AtomicU64::new(0));
+            let mut mergers = [0, 1].map(|_| {
+                let (time, merger) = (clock.clone(), timed(true).0);
+                merger.lock().host.now = Box::new(move || {
+                    SystemTime::UNIX_EPOCH + Duration::from_millis(time.load(Ordering::Relaxed))
+                });
+                merger.lock().host.patience = Duration::from_millis(50);
+                merger
+            });
+            let mut states = [0, 1].map(|_| {
+                let mut state = State::default();
+                state.give_up = 100;
+                for seed in [50, 51] {
+                    state.balances.insert(Slot::Native(PrivateKey::from_seed(seed).id()), 500);
+                }
+                state
+            });
+            // What the lane decides after each merged block, and what each chain did.
+            let mut lane: BTreeMap<Key, Merge> = BTreeMap::new();
+            let mut done: [Vec<Digest>; 2] = Default::default();
+            let mut claims: [Vec<Claim>; 2] = Default::default();
+            for step in 0..200 {
+                let time = clock.fetch_add(10, Ordering::Relaxed) + 10;
+                let c = r.random_range(0..2);
+                let (chain, asset) = (Chain::ALL[c], [Asset::A, Asset::B][c]);
+                match r.random_range(0..4) {
+                    // The lane decides, for one chain at first, unless it is stuck.
+                    0 => {
+                        let history = mergers[c].history(chain);
+                        let height = history.height + 1;
+                        let key = Key { height, parent: history.tip(height - 1).unwrap() };
+                        let stuck = height % 3 == 0 && r.random_ratio(9, 10);
+                        let next = |c: usize| {
+                            claims[c].iter().find(|claim| claim.seq == history.closed[c] + 1)
+                        };
+                        if !lane.contains_key(&key) && !stuck {
+                            let merge = match (next(0), next(1)) {
+                                (Some(a), Some(b)) => Merge::Execute { a: a.clone(), b: b.clone() },
+                                (None, None) => continue,
+                                _ if r.random_ratio(1, 4) => Merge::Skip,
+                                _ => continue,
+                            };
+                            lane.insert(key, merge);
+                        }
+                        // Only sometimes tells both.
+                        if let Some(merge) = lane.get(&key).filter(|_| !stuck) {
+                            let payload = merge.encode();
+                            let digest = block_digest(&key, &payload);
+                            let decided =
+                                Decided { chain, key, digest, payload, partner_bound: true };
+                            mergers[c].decided(decided);
+                        }
+                    }
+                    // The chain hears from its partner.
+                    1 => {
+                        let partner = &mergers[1 - c];
+                        let news = partner.lock().full_report(asset.other());
+                        if let Some(news) = news {
+                            assert!(news.links());
+                            mergers[c].submit(Item::Report(news).encode());
+                        }
+                    }
+                    // The chain makes a block.
+                    _ => {
+                        let (merger, before) = (&mut mergers[c], states[c].clone());
+                        let exit = merger.exit(chain, &before, time);
+                        let mut state = before.clone();
+                        let history = merger.history(chain);
+                        let follows = state.lane_height == 0 || history.follows(&state);
+                        let to = match follows && exit.is_none() && !state.yielded {
+                            true => history.height,
+                            false => state.lane_height,
+                        };
+                        assert!(state.settle(asset, &history, to));
+                        let below = state.lane_tip;
+                        if let Some(exit) = &exit {
+                            *seen
+                                .entry(match exit {
+                                    Exit::Yield => "yield",
+                                    Exit::Abort(_) => "abort",
+                                    Exit::Follow { .. } if before.yielded => "follow after yield",
+                                    Exit::Follow { .. } => "follow",
+                                })
+                                .or_default() += 1;
+                            assert!(merger.proves(chain, exit));
+                            assert!(state.exit(asset, exit, time));
+                            let mut below = below;
+                            for (height, merge) in (before.lane_height + 1..).zip(exit.merges()) {
+                                let fits = fits(merge, &before.closed());
+                                merger.exited(chain, height, below, merge, fits);
+                                below =
+                                    lane_tip(height, below, std::slice::from_ref(merge)).unwrap();
+                                done[c].push(below);
+                            }
+                            if !exit.merges().is_empty() {
+                                let ahead = history.height > before.lane_height;
+                                *seen.entry("lane decided otherwise").or_default() +=
+                                    usize::from(ahead);
+                                let next = Key { height: state.lane_height + 1, parent: below };
+                                merger.restore(
+                                    chain,
+                                    &next,
+                                    <(u64, u64)>::from(state.closed()).encode(),
+                                );
+                            }
+                        } else {
+                            done[c].extend(
+                                (before.lane_height + 1..=to).map(|h| history.tip(h).unwrap()),
+                            );
+                        }
+                        assert!(state.begin(asset, time));
+                        let programs = [request(step), request(step / 7 % 20)];
+                        let mut batch: Vec<_> =
+                            programs.into_iter().filter(|r| state.ready(asset, r)).collect();
+                        batch.sort_by_key(Request::rank);
+                        batch.dedup();
+                        let mut next = state.clone();
+                        if exit.is_none()
+                            && let Some(join) = next.join(asset, batch)
+                        {
+                            claims[c].push(prove(asset, join));
+                            state = next;
+                        }
+                        merger.submit(Item::Report(report(&state, asset)).encode());
+                        states[c] = state;
+                    }
+                }
+                let both = done[0].len().min(done[1].len());
+                assert_eq!(done[0][..both], done[1][..both], "the chains disagree");
+                for (state, done) in states.iter().zip(&done) {
+                    assert_eq!(state.lane_height as usize, done.len());
+                    let total = state.balances.values().sum::<u64>() + state.get(&Slot::Fees);
+                    assert_eq!(total, 1000);
+                }
+            }
+            *seen.entry("merges").or_default() += done[0].len();
+        }
+        for (what, least) in [
+            ("yield", 50),
+            ("abort", 30),
+            ("follow", 20),
+            ("follow after yield", 50),
+            ("lane decided otherwise", 20),
+            ("merges", 200),
+        ] {
+            assert!(seen.get(what).is_some_and(|times| *times >= least), "{seen:?}");
+        }
+    }
+
     #[test]
     fn a_skipped_program_goes_first_in_the_next_join() {
         let (mut merger, _) = timed(true);
-        assert_eq!(merger.submit(claim(Asset::A, &request(0)).encode()), Submission::New);
+        assert_eq!(merger.submit(claim(Asset::A, &request(0)).item()), Submission::New);
         assert!(merger.connected());
         let (parent, chain) = (Sha256::hash(&[b"any"]), Chain::A);
         let (key, payload) = (Key { height: 1, parent }, Merge::Skip.encode());
@@ -1082,7 +1668,8 @@ pub(crate) mod tests {
         let history = merger.history(Chain::A);
         assert_eq!(history.missed().keys().copied().collect::<Vec<_>>(), [request(0).id()]);
         assert_eq!(history.absent, Some(Asset::B));
-        assert!(!merger.connected(), "the claim is closed");
+        assert!(merger.lock().claims.is_empty(), "it is closed");
+        assert!(merger.connected(), "until both chains have applied the merge");
     }
 
     #[test]

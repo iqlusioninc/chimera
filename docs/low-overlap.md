@@ -1,7 +1,7 @@
 # Merges with fewer shared validators
 
-**Status:** the voting rule and the single abort are built, for networks that set `faulty_shared`. The [way out](#a-way-out-without-the-shared-validators)
-and [an `r` for each merge](#choosing-r-for-each-merge) are not. That chains agree is [proven](../proofs/README.md#voting-rules-hpaxos) for networks of any size. The rest is
+**Status:** the voting rule, the single abort and the [way out](#a-way-out-without-the-shared-validators) are built, for networks that set
+`faulty_shared`. [An `r` for each merge](#choosing-r-for-each-merge) is not. That chains agree is [proven](../proofs/README.md#voting-rules-hpaxos) for networks of any size. The rest is
 [model-checked](#what-was-checked) on small ones. "Today" means networks without `faulty_shared`.
 
 Two chains can only merge today if they share about two thirds of their validators: 67 of 100. Could the shared ones get
@@ -109,6 +109,12 @@ If one chain already applied the merge, the other one can always follow the bloc
 - **Aborting after a while without asking is wrong,** however long the time is. If the other chain had committed, one chain would release what
   the other already used.
 
+**How it is built.** Every block header says which merged block the chain applied last, and whether it gave up its say on the next one. So one
+finalized header proves either to the partner. Chains tell each other after every merge, and validators stay connected until both have applied it. A block can
+then have an [`Exit`](../crates/merge/src/tx.rs): give up the say, abort with proof that chain B did, or apply what the partner applied, with
+proof and the merged blocks themselves. What a chain finalizes this way counts more than what its validators decide together, which
+continue from there. They may have decided otherwise by then, and go back.
+
 Then a chain only waits if too many shared validators are silent **and** its partner is down or captured, **and** the merge had come to the point
 of no return, or chain B gave up its say.
 
@@ -183,8 +189,9 @@ What this does not show:
 
 ## Building it
 
-**Built:** steps 1 and 2, with tests like in step 6, except for a partner that stops at the point of no return on purpose. `x` is
-the same for all merges of a network. A leader proposes to skip if the partner does not join in time, or if both joined and the merge is not
+**Built:** steps 1, 2 and 5, with tests like in step 6, except for a captured partner that stops at the point of no return on purpose. `x` is
+the same for all merges of a network. Chain B gives up its say `give_up_ms` after its join, by default a minute. A chain follows its partner once it
+has known for `patience_ms` that the partner is ahead. A leader proposes to skip if the partner does not join in time, or if both joined and the merge is not
 decided within that time. The Lean model of votes has the new rule, and is compared with the Rust code. The model of merges has no skips.
 
 1. **Voting:** `Graph` gets `r`, and the voting rules need to know which values commit. Everything that asks for a quorum then depends on
