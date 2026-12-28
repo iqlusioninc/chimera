@@ -1,7 +1,7 @@
 # Merges with fewer shared validators
 
 **Status:** the voting rule, the single abort and the [way out](#a-way-out-without-the-shared-validators) are built, for networks that set
-`faulty_shared`. [An `r` for each merge](#choosing-r-for-each-merge) is not. That chains agree is [proven](../proofs/README.md#voting-rules-hpaxos) for networks of any size. The rest is
+`faulty_shared`. [An `r` for each merge](#choosing-r-for-each-merge) is not. That chains agree is [proven](../proofs/README.md#voting-rules-hpaxos) for networks of any size, also after the [way out](../proofs/README.md#exits-exit). The rest is
 [model-checked](#what-was-checked) on small ones. "Today" means networks without `faulty_shared`.
 
 Two chains can only merge today if they share about two thirds of their validators: 67 of 100. Could the shared ones get
@@ -180,7 +180,7 @@ For the way out, with 2 + 2 + 2 validators and `r = 2`:
 
 What this does not show:
 
-- **Only small networks with 2 or 3 ballots.** For agreement, the proof covers all others. What a chain can do alone, and the way out, are
+- **Only small networks with 2 or 3 ballots.** For agreement and the way out, the proofs cover all others. What a chain can do alone is
   only checked here.
 - **It leaves out orders of events that cannot matter.** To test that, we compared it with a search that leaves out nothing, in 46 runs
   with 2 or 3 ballots. The chains could decide the same in both. That search is too slow for the larger networks.
@@ -193,7 +193,7 @@ What this does not show:
 **Built:** steps 1, 2 and 5, with tests like in step 6, except for a captured partner that stops at the point of no return on purpose. `x` is
 the same for all merges of a network. Chain B gives up its say `give_up_ms` after its join, by default a minute. A chain follows its partner once it
 has known for `patience_ms` that the partner is ahead. A leader proposes to skip if the partner does not join in time, or if both joined and the merge is not
-decided within that time. The Lean model of votes has the new rule, and is compared with the Rust code. The model of merges has no skips.
+decided within that time. The Lean model of votes has the new rule, and is compared with the Rust code.
 
 1. **Voting:** `Graph` gets `r`, and the voting rules need to know which values commit. Everything that asks for a quorum then depends on
    the value: first votes, later votes, and decisions. If more than `x` shared validators are caught contradicting themselves, a
@@ -202,7 +202,7 @@ decided within that time. The Lean model of votes has the new rule, and is compa
 2. **Aborts** become a single value that names no join, and skips the next join of both chains.
 3. **Merged blocks** that commit set `x` for the next one.
 4. **Proofs:** agreement is proven for these rules already. `Progress` assumes that a chain's honest validators can decide any value. It
-   needs the new case in which they can only abort, or wait. The way out is not proven either.
+   needs the new case in which they can only abort, or wait. The way out is proven.
 5. **The way out:** a new entry in the blocks of the base chains to give up the say, one to abort after it, and following the partner's
    block.
 6. **Tests** like for the present rules: runs of the Rust code compared with the model, and a captured partner that stops at the point of no return.
