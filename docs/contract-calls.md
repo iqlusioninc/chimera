@@ -1,7 +1,7 @@
 # Design: contract calls in merged blocks
 
-**Status:** stage 1 is built, see the [README](../README.md#calls-to-contracts-in-merges) for how to use it. Stages 2 to 4 are
-not. [What changed](#what-changed-while-building-it) lists where stage 1 differs from the first version of this document.
+**Status:** stages 1 and 2 are built, see the [README](../README.md#calls-to-contracts-in-merges) for how to use them. Stages 3
+and 4 are not. [What changed](#what-changed-while-building-it) lists where they differ from the first version of this document.
 
 Today a merged program has a fixed set of steps, such as payments and swaps in the built-in pool. This design lets it
 call any contract that opts in, on either chain, and use the results on the other one. Either all of it takes
@@ -208,6 +208,12 @@ The most important tests:
 - **Impossible code:** a join cannot bring code that starts with `0xef`. No EVM creates it, and the library stops the
   whole process if it is malformed. A captured chain could have used that against its partner.
 - **`EXTCODEHASH`** only works for listed contracts, because for others it depends on their number of transactions.
+- **Tokens of contracts:** a pool holds the partner's asset in the market contract, where its balance has a name like a
+  user's. Such numbers count like the pool's ether: if it is open and its ether is listed, it need not agree each time.
+- **Results** replace parts of steps through one list for the whole program (`fills`), not one per call. An amount
+  that results in the largest number fails, because it would mean `ALL`.
+- **Accounts on the other chain** cannot pay for programs. Their owner's chain could not tell what they pay.
+- **`simulate`** cannot name every number of the market. It tries the users, contracts and arguments that it saw.
 - **The leader** has to count words and slots as well as bytes. Otherwise it could build a join that nobody can decode.
 
 ## Questions that are settled

@@ -79,7 +79,14 @@ enum Command {
         /// user, an address, or "new" to create a contract.
         ///
         /// In a merge, "call B 0x... 10 100000 bf72d917 dave" does the same as "evm", and can stand between other steps. It
-        /// needs a `--uses` for everything that the contract uses.
+        /// needs everything that the contract uses, from `--simulate` or `--uses`.
+        ///
+        /// "{3}" stands for the result of step 3, as an amount or within the input of a call. Payments result in their
+        /// amount, swaps in what they pay out, and "require" in the whole balance. "{3.1}" is the second word of what a
+        /// call returns.
+        ///
+        /// "0x...@A" is the account on chain B of a wallet or contract of chain A. It needs no key there, because
+        /// its owner agrees on chain A.
         ///
         /// "transit" is an account of nobody, for assets on their way between two steps. A program has to leave it as it
         /// was. "ALL" as an amount takes everything that the program put there.
@@ -98,6 +105,19 @@ enum Command {
         dir: PathBuf,
         /// Steps in order, see `merge --help`. Name wallets and contracts by their address with "0x", such as in
         /// "cross B 100 to A 0x... transit".
+        #[arg(required = true)]
+        ops: Vec<String>,
+        #[command(flatten)]
+        fee: client::FeeArgs,
+    },
+    /// Run a program for a merged block on the last state of both chains, without sending it.
+    ///
+    /// Shows what each step returns, and what the calls use, in the form that `--uses` takes.
+    Simulate {
+        /// Network directory.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Steps in order, see `merge --help`.
         #[arg(required = true)]
         ops: Vec<String>,
         #[command(flatten)]
@@ -182,6 +202,9 @@ fn main() -> Result<()> {
             println!("0x{}", commonware_formatting::hex(&request.program()));
             println!("0x{}", commonware_formatting::hex(&request.id()));
             Ok(())
+        }
+        Command::Simulate { dir, ops, fee } => {
+            client::Client::open(&dir)?.print_simulation(&ops, &fee)
         }
         Command::Sign { dir, program } => {
             let program = commonware_formatting::from_hex(program.trim_start_matches("0x"));

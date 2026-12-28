@@ -6,6 +6,7 @@ use crate::{
     evm::Evm,
     market::Slot,
     merger::History,
+    simulate::{Found, Need},
     sync,
     tx::{
         Asset, Block, Join, Keys, MAX_TRIES, Program, Request, Role, TRANSIT, Transfer, UserId,
@@ -371,8 +372,9 @@ impl State {
         let pays = |user: &UserId| {
             request.bid(asset) > 0 && request.fee.as_ref().is_some_and(|fee| fee.payer == *user)
         };
+        let owned = request.owned();
         let knows = request.asked.is_empty()
-            || request.asked.iter().any(|user| pays(user) || request.uses(asset, user));
+            || request.asked.iter().any(|user| pays(user) || owned.contains(&(asset, *user)));
         tried || knows && request.bid(asset) >= self.current_bid()
     }
 
@@ -384,7 +386,9 @@ impl State {
         let free = self.price(asset, request) == Some(0);
         let pays =
             |user: &UserId| !free && request.fee.as_ref().is_some_and(|fee| fee.payer == *user);
-        let mut here = request.asked.iter().filter(|user| pays(user) || request.uses(asset, user));
+        let owned = request.owned();
+        let mut here =
+            request.asked.iter().filter(|user| pays(user) || owned.contains(&(asset, **user)));
         request.verify_with(&self.keys)
             && here.all(|user| self.evm.as_ref().is_some_and(|evm| evm.agreed(&id, user)))
     }
@@ -526,6 +530,23 @@ impl State {
         match &self.evm {
             Some(evm) => evm.lists(request),
             None => request.calls().all(|(_, call)| call.chain != asset),
+        }
+    }
+
+    /// What a program would find here now, see [`crate::simulate`].
+    pub fn find(&self, need: &Need) -> Found {
+        let evm = self.evm.as_ref();
+        let wanted = need.contracts.iter().map(|(a, words)| (*a, words.iter().copied().collect()));
+        let wanted: BTreeMap<_, _> = wanted.collect();
+        let open = wanted.keys().map(|address| evm.is_some_and(|evm| evm.is_open(address)));
+        Found {
+            version: calls::VERSION,
+            chain_id: evm.map_or(0, |evm| evm.rules.chain_id),
+            height: self.height,
+            time: self.time,
+            numbers: need.slots.iter().map(|slot| self.get(slot)).collect(),
+            open: open.collect(),
+            contracts: evm.map(|evm| evm.load(wanted)).unwrap_or_default(),
         }
     }
 

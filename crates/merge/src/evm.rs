@@ -432,9 +432,10 @@ impl Evm {
                 let mut asked = request.asked.iter().filter(|asked| address(asked) == user);
                 let pays =
                     |user: &UserId| request.fee.as_ref().is_some_and(|fee| fee.payer == *user);
-                request.merges()
-                    && !request.early(time)
-                    && asked.any(|user| pays(user) || request.uses(self.home, user))
+                request.merges() && !request.early(time) && {
+                    let owned = request.owned();
+                    asked.any(|user| pays(user) || owned.contains(&(self.home, *user)))
+                }
             });
             // Hears that it did not run if the chain cannot do anything with it, or if it is too late already.
             let expires = request.map_or(0, |request| request.expires);
@@ -1239,6 +1240,7 @@ mod tests {
                 expires,
                 asked: vec![],
                 list: Default::default(),
+                fills: vec![],
                 signatures: vec![],
             };
             assert_eq!(state.ready(Asset::B, &request), evm.is_none());

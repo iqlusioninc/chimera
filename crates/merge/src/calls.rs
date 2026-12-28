@@ -61,7 +61,8 @@ record!(
         hash: [u8; 32] = (),
         /// Size of its code.
         size: u32 = (),
-        /// Whether calls can use its ether. Otherwise they can only run its code and use its words.
+        /// Whether calls can use its ether, and what it has in the market if that is on the list. Otherwise they can
+        /// only run its code and use its words.
         ether: bool = (),
         /// The storage that calls can use. Empty for [`MARKET`], whose numbers have names.
         words: Vec<[u8; 32]> = (RangeCfg::from(..=MAX_SLOTS), ()),
@@ -76,7 +77,7 @@ record!(
     List {
         /// Every contract whose code runs, or that has storage or ether which they use.
         contracts: Vec<Contract> = (RangeCfg::from(..=MAX_CONTRACTS), ()),
-        /// Numbers with names. Users have to agree if it is about their balances.
+        /// Numbers with names. Users have to agree if it is about their balances, but not contracts whose ether is listed.
         slots: Vec<(Asset, Slot)> = (RangeCfg::from(..=MAX_SLOTS), ((), ())),
     }
 );
@@ -159,10 +160,10 @@ impl List {
 pub(crate) struct Call<'a> {
     pub(crate) chain: Asset,
     pub(crate) from: &'a UserId,
-    to: &'a Address,
+    pub(crate) to: &'a Address,
     value: u64,
     pub(crate) gas: u64,
-    data: &'a Bytes,
+    pub(crate) data: &'a Bytes,
 }
 
 impl<'a> Call<'a> {
@@ -293,6 +294,8 @@ pub enum Why {
     Unbalanced,
     /// The chains have different rules for calls.
     Rules,
+    /// The step needs a result that an earlier one does not have, or one that is too large for an amount.
+    Result,
 }
 
 impl std::fmt::Display for Failure {
@@ -309,6 +312,9 @@ impl std::fmt::Display for Failure {
             }
             Why::Creates => write!(f, "the call created or destroyed a contract"),
             Why::Unbalanced => write!(f, "the numbers do not add up after the call"),
+            Why::Result => {
+                write!(f, "an earlier step has no such result, or it is too large for an amount")
+            }
             Why::Rules => write!(f, "the chains have different rules for calls"),
         }
     }
@@ -361,8 +367,9 @@ impl<'a> Calls<'a> {
         Self { world, request, words, done: Vec::new() }
     }
 
-    /// Runs a call on these numbers, or leaves some of its changes behind if it fails.
-    pub(crate) fn call(&mut self, op: &Op, step: usize, view: &mut View) -> Result<(), Why> {
+    /// Runs a call on these numbers and returns what the contract does, or leaves some of its changes behind if it
+    /// fails.
+    pub(crate) fn call(&mut self, op: &Op, step: usize, view: &mut View) -> Result<Bytes, Why> {
         let call = Call::new(op).expect("a call");
         let chain = call.chain;
         let place = self.world.chains[chain as usize];
@@ -415,8 +422,10 @@ impl<'a> Calls<'a> {
             EVMError::Database(Missing { account, .. }) => Why::Account(account),
             _ => Why::Refused,
         })?;
-        let logs = match &done.result {
-            ExecutionResult::Success { logs, .. } => logs.iter().map(Log::from).collect(),
+        let (logs, output) = match &done.result {
+            ExecutionResult::Success { logs, output, .. } => {
+                (logs.iter().map(Log::from).collect(), output.data().0.clone())
+            }
             ExecutionResult::Revert { .. } => return Err(Why::Reverted),
             ExecutionResult::Halt { .. } => return Err(Why::Halted),
         };
@@ -464,7 +473,7 @@ impl<'a> Calls<'a> {
         let receipt = Receipt { ran: true, gas: done.result.tx_gas_used(), created: None };
         let done = Done { id: Sha256::hash(&id), from, nonce: 0, price: 0, receipt, logs };
         self.done.push(Called { chain, op: op.clone(), done });
-        Ok(())
+        Ok(output)
     }
 }
 

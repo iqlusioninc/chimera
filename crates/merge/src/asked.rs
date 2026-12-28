@@ -55,7 +55,7 @@ pub(crate) fn ask(program: &[u8], gas: u64) -> Vec<u8> {
 pub(crate) struct Chains {
     pub(crate) states: [State; 2],
     pub(crate) history: History,
-    nonces: BTreeMap<u8, u64>,
+    nonces: BTreeMap<(Asset, u8), u64>,
 }
 
 impl Chains {
@@ -82,12 +82,24 @@ impl Chains {
         value: u64,
         data: Vec<u8>,
     ) -> bool {
-        let nonce = self.nonces.entry(seed).or_default();
+        self.send_on(B, seed, to, value, data)
+    }
+
+    pub(crate) fn send_on(
+        &mut self,
+        chain: Asset,
+        seed: u8,
+        to: Option<Address>,
+        value: u64,
+        data: Vec<u8>,
+    ) -> bool {
+        let nonce = self.nonces.entry((chain, seed)).or_default();
         let gas = if to.is_some() { 1_000_000 } else { 3_000_000 };
         let terms = Terms { to, value, data, gas, ..Terms::pay(*nonce, [0; 20], 0) };
-        assert_eq!(self.states[1].ethereum(&terms.sign(&wallet(seed).0)), Ok(()));
+        let state = &mut self.states[chain as usize];
+        assert_eq!(state.ethereum(&terms.sign(&wallet(seed).0)), Ok(()));
         *nonce += 1;
-        self.evm().results.last().unwrap().receipt.ran
+        state.evm.as_ref().unwrap().results.last().unwrap().receipt.ran
     }
 
     pub(crate) fn ask(&mut self, seed: u8, program: &Request) -> bool {
@@ -149,7 +161,16 @@ pub(crate) fn me(seed: u8) -> UserId {
 pub(crate) fn unsigned(ops: Vec<Op>, fee: Option<Fee>, asked: &[UserId]) -> Request {
     let mut asked = asked.to_vec();
     asked.sort();
-    Request { ops, nonce: 0, fee, expires: 1000, asked, list: List::default(), signatures: vec![] }
+    Request {
+        ops,
+        nonce: 0,
+        fee,
+        expires: 1000,
+        asked,
+        list: List::default(),
+        fills: vec![],
+        signatures: vec![],
+    }
 }
 
 /// Buys A for this much B, over the transit account.

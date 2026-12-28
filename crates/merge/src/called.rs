@@ -1,5 +1,6 @@
 //! Tests of merged programs that call contracts.
 use crate::{
+    across::simulate_on,
     asked::{Chains, input, me, pays, unsigned, user, word},
     calls::{
         Budget, Calls, Contract, Failure, JOIN_CODE, JOIN_GAS, List, Loaded, MAX_CODE, Site,
@@ -202,8 +203,9 @@ fn users_with_one_address_cannot_share_ether() {
         words: [((B, test.open, word(0)), word(0))].into(),
         codes: [((B, test.open), code)].into(),
     };
-    let run =
-        |view: View| market::execute(&program.ops, view, Some(&mut Calls::new(&world, &program)));
+    let run = |view: View| {
+        market::execute(&program.ops, &program.fills, view, Some(&mut Calls::new(&world, &program)))
+    };
     let mut view: View = [((B, Slot::Native(me)), 5)].into();
     assert!(run(view.clone()).is_ok());
     view.insert((B, Slot::Native(twin)), 0);
@@ -229,9 +231,9 @@ fn a_forged_market_has_to_add_up() {
         let codes = [((B, MARKET), code)].into();
         let world = World { chains: [site; 2], words: Default::default(), codes };
         let view = [((B, Slot::Native(me)), 9), ((B, reserve.clone()), 100)].into();
-        market::execute(&program.ops, view, Some(&mut Calls::new(&world, &program)))
+        market::execute(&program.ops, &program.fills, view, Some(&mut Calls::new(&world, &program)))
     };
-    assert_eq!(run(105).unwrap()[&(B, reserve.clone())], 105, "it got 5");
+    assert_eq!(run(105).unwrap().0[&(B, reserve.clone())], 105, "it got 5");
     for wrong in [0, 100, 104, 106, 255] {
         assert_eq!(run(wrong), Err(Failure { step: 0, why: Why::Unbalanced }));
     }
@@ -883,6 +885,9 @@ fn random_contracts_do_the_same_as_in_a_transaction() {
             assert!(lists.len() < 100);
         };
         let outcome = *resolution.outcomes.values().next().unwrap();
+        // The simulation finds the same.
+        let found = simulate_on(&test.chains, &unsigned(ops.clone(), None, &[me]), &[]);
+        assert_eq!((found.failure, &found.request.list), (outcome.failure, &list), "seed {seed}");
         // The same as a transaction in the block that joined.
         let mut evm = test.chains.evm().clone();
         let empty = BTreeSet::new();

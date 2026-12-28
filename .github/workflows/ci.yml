@@ -32,6 +32,7 @@ jobs:
       - run: |
           npm ci --ignore-scripts --prefix crates/node/tests/wallets
           crates/node/tests/wallets/run.sh target/debug/chimera-node
+          crates/node/tests/wallets/run.sh target/debug/chimera-node 22000 both
   proofs:
     runs-on: ubuntu-latest
     steps:

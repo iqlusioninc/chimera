@@ -380,12 +380,12 @@ fn resolve(merge: &Merge) -> Resolution {
             let own = request.footprint().into_iter();
             let own = own.map(|key| (key.clone(), writes[&key])).collect();
             let mut run = Calls::new(&world, request);
-            let result = market::execute(&request.ops, own, Some(&mut run));
+            let result = market::execute(&request.ops, &request.fills, own, Some(&mut run));
             let Calls { words, done, .. } = run;
             let failure = result.as_ref().err().copied();
             let ran = failure.is_none();
             outcomes.insert(id, Outcome { ran, failure, expires: request.expires });
-            if let Ok(own) = result {
+            if let Ok((own, _)) = result {
                 writes.extend(own);
                 world.words.extend(words);
                 calls.extend(done);

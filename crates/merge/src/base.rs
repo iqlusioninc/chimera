@@ -2002,8 +2002,16 @@ mod tests {
         let fee = Some(Fee { payer: sponsor.id(), bid_a: 1, bid_b: 0 });
         let expires = ledger.merger.now() + 1000;
         let (ops, asked, signatures) = (vec![cross], vec![from], vec![]);
-        let program =
-            Request { ops, nonce: 0, fee, expires, asked, list: Default::default(), signatures };
+        let program = Request {
+            ops,
+            nonce: 0,
+            fee,
+            expires,
+            asked,
+            list: Default::default(),
+            fills: vec![],
+            signatures,
+        };
         let program = program.sign_rest(&[&sponsor], |_| false).unwrap();
         assert!(ledger.add_request(program.clone()), "it may be right");
         assert!(next(&mut ledger).join.is_none(), "but the sponsor would pay for it");
@@ -2034,6 +2042,7 @@ mod tests {
             expires,
             asked,
             list: Default::default(),
+            fills: vec![],
             signatures,
         };
         // Somebody still has to sign this one.

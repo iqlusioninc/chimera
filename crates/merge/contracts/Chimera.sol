@@ -31,6 +31,12 @@ library Chimera {
         return bytes32(uint256(uint160(who)));
     }
 
+    /// The account on the other chain of someone who agrees by `request` on chain `home`. There, the same address can
+    /// belong to someone else. A program that `who` agrees to at home can use this account, and call contracts with it.
+    function guest(uint8 home, address who) internal pure returns (address) {
+        return address(uint160(uint256(sha256(abi.encodePacked("chimera-guest", home, user(who))))));
+    }
+
     /// Pays from one user to another on a chain.
     function move(uint8 chain, uint8 asset, bytes32 from, bytes32 to, uint64 amount)
         internal
@@ -76,7 +82,8 @@ library Chimera {
         return abi.encodePacked(uint8(11), chain, from, to, value, gas, length(data.length), data);
     }
 
-    /// A contract that calls use: its code, some words of its storage in ascending order, and maybe its ether.
+    /// A contract that calls use: its code, some words of its storage in ascending order, and maybe its ether. With
+    /// that, calls can also use what it has in the market.
     function uses(uint8 chain, address contract_, bytes32 codehash, uint32 size, bool ether_, bytes32[] memory words)
         internal
         pure
@@ -101,12 +108,29 @@ library Chimera {
         return abi.encodePacked(length(contracts), each, length(users), accounts);
     }
 
-    /// Adds a list to a program that has none.
-    function using_(bytes memory program_, bytes memory list_) internal pure returns (bytes memory) {
+    /// Replaces the amount of a step with a word of what an earlier step returns, right before it runs. That is the first
+    /// amount of the step, or what a call sends along. Steps count from 0. Payments and crossings return their amount,
+    /// swaps what they pay out, and `atLeast` the whole balance.
+    function amountFrom(uint8 step, uint8 from, uint16 word) internal pure returns (bytes memory) {
+        return abi.encodePacked(step, uint8(0), from, word);
+    }
+
+    /// The same for 32 bytes of the input of a call, from this place on.
+    function inputFrom(uint8 step, uint32 place, uint8 from, uint16 word) internal pure returns (bytes memory) {
+        return abi.encodePacked(step, uint8(2), place, from, word);
+    }
+
+    /// Adds a list to a program that has none, and a number of `amountFrom` and `inputFrom` in the order of their steps
+    /// and places.
+    function using_(bytes memory program_, bytes memory list_, uint256 fills, bytes memory each)
+        internal
+        pure
+        returns (bytes memory)
+    {
         assembly ("memory-safe") {
-            mstore(program_, sub(mload(program_), 2)) // The empty list.
+            mstore(program_, sub(mload(program_), 3)) // Nothing listed or replaced.
         }
-        return bytes.concat(program_, list_);
+        return abi.encodePacked(program_, list_, length(fills), each);
     }
 
     /// How programs encode a length.
@@ -132,7 +156,7 @@ library Chimera {
     ) internal pure returns (bytes memory) {
         require(count > 0 && count <= 64 && asked.length < 128, "too long");
         bytes memory head = abi.encodePacked(count, steps, nonce, uint8(1), payer, bidA, bidB);
-        // The last two are an empty list, see `using_`.
-        return abi.encodePacked(head, expires, uint8(asked.length), asked, uint16(0));
+        // The last three say that nothing is listed or replaced, see `using_`.
+        return abi.encodePacked(head, expires, uint8(asked.length), asked, uint24(0));
     }
 }

@@ -129,6 +129,13 @@ impl UserId {
         id[12..].copy_from_slice(&address);
         Self(Digest::from(id))
     }
+
+    /// The account that this user of chain `home` has on the other chain, for those who agree on chain. There,
+    /// the same address can belong to someone else. A program can use this account if they agreed at home.
+    pub fn guest(&self, home: Asset) -> Self {
+        let id = Sha256::hash(&[b"chimera-guest", &[home as u8], self.as_ref()]);
+        Self::wallet(id.as_ref()[12..].try_into().expect("20 bytes"))
+    }
 }
 
 impl AsRef<[u8]> for UserId {
@@ -563,6 +570,108 @@ impl Op {
     }
 }
 
+record!(
+    /// Replaces a part of a step with the result of an earlier one, right before the step runs.
+    ///
+    /// The result of a payment, crossing, loan or repayment is its amount, that of a swap or liquidation is what it
+    /// pays out, and that of [`Op::Require`] is the whole balance. Calls result in what they return.
+    #[derive(Copy, PartialOrd, Ord)]
+    Fill {
+        /// The step, counted from 0.
+        step: u8 = (),
+        /// Which part of it.
+        part: Part = (),
+        /// The step with the result.
+        from: u8 = (),
+        /// Which word of 32 bytes of the result.
+        word: u16 = (),
+    }
+);
+
+/// A part of a step that a [`Fill`] can replace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    /// The first amount, such as what a payment pays, a swap sells, or a call sends along.
+    Amount,
+    /// The second one: the least that a swap accepts, or the collateral of a loan.
+    Other,
+    /// 32 bytes of the input of a call from here on.
+    Input(u32),
+}
+
+impl Write for Part {
+    fn write(&self, buf: &mut impl BufMut) {
+        match self {
+            Self::Amount => 0u8.write(buf),
+            Self::Other => 1u8.write(buf),
+            Self::Input(at) => {
+                2u8.write(buf);
+                at.write(buf);
+            }
+        }
+    }
+}
+
+impl EncodeSize for Part {
+    fn encode_size(&self) -> usize {
+        1 + match self {
+            Self::Input(at) => at.encode_size(),
+            _ => 0,
+        }
+    }
+}
+
+impl Read for Part {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        match u8::read(buf)? {
+            0 => Ok(Self::Amount),
+            1 => Ok(Self::Other),
+            2 => Ok(Self::Input(u32::read(buf)?)),
+            tag => Err(Error::InvalidEnum(tag)),
+        }
+    }
+}
+
+impl Op {
+    /// The amounts that a [`Fill`] can replace.
+    fn amounts(&mut self) -> [Option<&mut u64>; 2] {
+        match self {
+            Self::Move { amount, .. } | Self::Cross { amount, .. } | Self::Flash { amount, .. } => {
+                [Some(amount), None]
+            }
+            Self::Require { at_least, .. } => [Some(at_least), None],
+            Self::Swap { amount, at_least, .. } => [Some(amount), Some(at_least)],
+            Self::Borrow { amount, collateral, .. } | Self::Repay { amount, collateral, .. } => {
+                [Some(amount), Some(collateral)]
+            }
+            Self::Liquidate { repay, seize, .. } => [Some(repay), Some(seize)],
+            Self::Call { value, .. } => [Some(value), None],
+            Self::SetPrice { .. } | Self::Withdraw { .. } | Self::Evm { .. } => [None, None],
+        }
+    }
+
+    /// Replaces this part, or returns `None` if there is none, or if an amount is too large. An amount cannot
+    /// turn out to mean [`ALL`](market::ALL).
+    pub(crate) fn fill(&mut self, part: Part, word: &[u8; 32]) -> Option<()> {
+        let [amount, other] = match part {
+            Part::Input(at) => {
+                let Self::Call { data, .. } = self else { return None };
+                let at = at as usize;
+                let mut input = data.0.to_vec();
+                input.get_mut(at..at.checked_add(32)?)?.copy_from_slice(word);
+                data.0 = input.into();
+                return Some(());
+            }
+            _ => self.amounts(),
+        };
+        let number = u64::from_be_bytes(word[24..].try_into().expect("8 bytes"));
+        (word[..24] == [0; 24] && number != market::ALL).then_some(())?;
+        *(if part == Part::Amount { amount } else { other })? = number;
+        Some(())
+    }
+}
+
 /// A user with a special right on one chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -606,6 +715,8 @@ record!(
         asked: Vec<UserId> = (RangeCfg::from(..=MAX_ITEMS), ()),
         /// What its calls use.
         list: List = (),
+        /// Parts of its steps that only show when it runs, in order.
+        fills: Vec<Fill> = (RangeCfg::from(..=MAX_ITEMS), ()),
         /// Keys and signatures of the payer and every user whose balance the program touches, in the
         /// order of their ids, except for those who were `asked`.
         signatures: Vec<Witness> = (RangeCfg::from(..=MAX_ITEMS), ()),
@@ -839,8 +950,9 @@ impl Request {
         keys: &[&PrivateKey],
         known: impl Fn(&UserId) -> bool,
     ) -> Self {
-        let (asked, list, signatures) = (Vec::new(), List::default(), Vec::new());
-        let request = Self { ops, nonce, fee, expires, asked, list, signatures };
+        let (asked, list, fills) = (Vec::new(), List::default(), Vec::new());
+        let signatures = Vec::new();
+        let request = Self { ops, nonce, fee, expires, asked, list, fills, signatures };
         request.sign_rest(keys, known).expect("a key per user")
     }
 
@@ -863,9 +975,8 @@ impl Request {
     /// The program without signatures, as contracts and wallets pass it to the system contract.
     pub fn program(&self) -> Vec<u8> {
         let fee = self.fee.clone();
-        (self.ops.clone(), self.nonce, fee, self.expires, (self.asked.clone(), self.list.clone()))
-            .encode()
-            .into()
+        let rest = (self.asked.clone(), self.list.clone(), self.fills.clone());
+        (self.ops.clone(), self.nonce, fee, self.expires, rest).encode().into()
     }
 
     /// Reads what [`Self::program`] wrote.
@@ -956,21 +1067,38 @@ impl Request {
         let officials = self.officials().map(|(_, user)| *user);
         let payer = self.fee.iter().map(|fee| fee.payer);
         let mut owners: Vec<_> =
-            self.owned().map(|(_, user)| user).chain(officials).chain(payer).collect();
+            self.owned().into_iter().map(|(_, user)| user).chain(officials).chain(payer).collect();
         owners.sort();
         owners.dedup();
         owners
     }
 
-    /// Whose accounts the program uses, and on which chain. Contracts whose ether is on its list are not among
-    /// them: they agree to that once for all programs. Can have repetitions.
-    fn owned(&self) -> impl Iterator<Item = (Asset, UserId)> {
-        let slots = self.ops.iter().flat_map(Op::touches).chain(self.list.slots.iter().cloned());
-        let users = slots.filter_map(|(chain, slot)| Some((chain, *slot.owner()?)));
-        users.chain(self.ops.iter().filter_map(|op| match op {
+    /// Whose accounts the program uses, and on which chain they have to agree to that. For the account that someone
+    /// has on the other chain, see [`UserId::guest`], that is their home chain.
+    ///
+    /// Contracts whose ether is on its list are not among them, unless a step uses their accounts directly: they
+    /// agreed to calls once for all programs.
+    pub(crate) fn owned(&self) -> BTreeSet<(Asset, UserId)> {
+        let open = self.list.contracts.iter().filter(|contract| contract.ether);
+        let open: BTreeSet<_> = open.map(|c| (c.chain, UserId::wallet(c.address))).collect();
+        let owner = |(chain, slot): &(Asset, Slot)| Some((*chain, *slot.owner()?));
+        let steps = self.ops.iter().flat_map(Op::touches);
+        let steps = steps.filter_map(|key| owner(&key));
+        let callers = self.ops.iter().filter_map(|op| match op {
             Op::Evm { chain, from, .. } | Op::Call { chain, from, .. } => Some((*chain, *from)),
             _ => None,
-        }))
+        });
+        let listed = self.list.slots.iter().filter_map(owner).filter(|key| !open.contains(key));
+        let guests: BTreeMap<_, _> = self
+            .asked
+            .iter()
+            .flat_map(|user| {
+                let homes = [Asset::A, Asset::B];
+                homes.map(|home| ((home.other(), user.guest(home)), (home, *user)))
+            })
+            .collect();
+        let users = steps.chain(callers).chain(listed);
+        users.map(|key| guests.get(&key).copied().unwrap_or(key)).collect()
     }
 
     /// The owners who have to sign it, because they do not agree on chain.
@@ -980,9 +1108,17 @@ impl Request {
         signers
     }
 
-    /// Whether this user has accounts on the chain that the program touches.
-    pub(crate) fn uses(&self, chain: Asset, user: &UserId) -> bool {
-        self.owned().any(|owned| owned == (chain, *user))
+    /// Whether each fill replaces a different part that exists, with the result of an earlier step.
+    fn fills_fit(&self) -> bool {
+        let last = |fill: &Fill| match fill.part {
+            Part::Input(at) => (fill.step, Part::Input(at.saturating_add(31))),
+            part => (fill.step, part),
+        };
+        let fits = |fill: &Fill| {
+            let op = self.ops.get(usize::from(fill.step)).cloned();
+            fill.from < fill.step && op.is_some_and(|mut op| op.fill(fill.part, &[0; 32]).is_some())
+        };
+        self.fills.is_sorted_by(|a, b| last(a) < (b.step, b.part)) && self.fills.iter().all(fits)
     }
 
     /// Whether the witnesses are those of the owners, and `valid` accepts each of them. Does not say if those
@@ -1004,6 +1140,7 @@ impl Request {
         self.local().is_none()
             && self.officials().next().is_none()
             && !self.ops.iter().any(|op| matches!(op, Op::Evm { .. }))
+            && self.fills_fit()
             && List::fits(self)
     }
 
@@ -1045,7 +1182,10 @@ impl Request {
     /// Whether the program only touches this chain, which has seen these keys, and everyone who has
     /// to agree signed it.
     pub fn verify_local(&self, chain: Asset, keys: &Keys) -> bool {
-        self.local() == Some(chain) && self.asked.is_empty() && self.signed_with(keys)
+        self.local() == Some(chain)
+            && self.asked.is_empty()
+            && self.fills_fit()
+            && self.signed_with(keys)
     }
 
     /// All that can be checked without knowing which keys a chain has seen: signatures that come
@@ -1060,7 +1200,7 @@ impl Request {
 
     /// Runs the program without calls. Returns the new values, or why it fails.
     pub fn execute(&self, view: View) -> Result<View, Failure> {
-        market::execute(&self.ops, view, None)
+        market::execute(&self.ops, &self.fills, view, None).map(|(view, _)| view)
     }
 }
 
