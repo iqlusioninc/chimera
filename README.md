@@ -427,8 +427,8 @@ Any base consensus works if it produces finality certificates that the partner c
   who agree for an account that is not theirs, results that are missing or too large, and simulations of the same
   400 random sets of contracts.
 - **Rollups:** random runs of two rollups and their contract, compared with the [model](proofs/README.md#rollups-rollup), with reorgs, dead rollups and
-  committees that confirm two outcomes, forged certificates and proofs, a user who gets tokens before the L1 knows of the merge, and an L1 that ends one when the lane
-  is stuck.
+  committees that confirm two outcomes, forged certificates and proofs, a user who gets tokens before the L1 knows of the merge, an L1 that ends one when the lane
+  is stuck, and merges that miss their deadline after they were confirmed, also with validators that are down during the undo or all restart after it.
 - **Processes:** the demos above, including a withdrawal of the fees, with real sockets, disks and `SIGKILL`.
 
 Removing the freshness rule, the cross-chain check, a quorum member or either log sync each makes a
@@ -454,7 +454,7 @@ validator restarts, of leader rounds, of merges, of how chains settle a merge th
 - With `faulty_shared`, chains that settle merges themselves still agree on every merge. While both are within their limits, they can always
   settle one with at most three blocks, even if no shared validator ever comes back to vote on it.
 - With [rollups](docs/rollups.md), both have the same outcome for every merge, and their bridges can pay, whatever the sequencers do. Confirmed merges
-  run, unless a rollup misses the deadline.
+  run, unless a rollup misses the deadline. Then both undo what they built on it.
 
 The merge proofs assume that all owners sign, so they do not cover those who agree on chain, or the transit account.
 They cover payments of a chain's own asset, not the contracts, assets on the other chain, or

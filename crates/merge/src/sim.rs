@@ -138,13 +138,27 @@ impl World {
     /// The next L1 block. The operators post, settle and prove what they can, going by these validators, one for
     /// each rollup. Has to be called first right after these validators started.
     pub fn l1_block(&self, l1: &L1, operators: &mut [Operator; 2], sources: [usize; 2]) {
+        self.l1_block_from(l1, operators, sources.map(Some));
+    }
+
+    /// The same if some operators are down, which have no source here. They catch up later.
+    pub fn l1_block_from(
+        &self,
+        l1: &L1,
+        operators: &mut [Operator; 2],
+        sources: [Option<usize>; 2],
+    ) {
         let time = self.context.current().duration_since(std::time::UNIX_EPOCH);
         let time = time.expect("after 1970").as_millis() as u64;
         for (chain, (operator, source)) in
             Chain::ALL.into_iter().zip(operators.iter_mut().zip(sources))
         {
-            self.inform(source, operator, chain);
+            if let Some(source) = source {
+                self.inform(source, operator, chain);
+            }
         }
+        let up = operators.iter_mut().zip(sources).filter(|(_, source)| source.is_some());
+        let mut operators: Vec<_> = up.map(|(operator, _)| operator).collect();
         l1.call(|contract| -> Result<(), Refusal> {
             contract.block(time);
             for operator in operators.iter_mut() {

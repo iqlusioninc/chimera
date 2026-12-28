@@ -248,11 +248,16 @@ pub struct Host {
     /// [`Merge::Skip`].
     pub skips: bool,
     /// What the L1 decided about a merge, if both chains are [rollups](crate::rollup).
-    pub l1: Option<Decision>,
+    pub l1: Option<Box<dyn Decisions>>,
 }
 
-/// Returns the merged block with this height, on top of this parent, once the L1 decided about it.
-pub type Decision = Box<dyn Fn(&Key) -> Option<Bytes> + Send>;
+/// What the L1 of two rollups decided. Never changes.
+pub trait Decisions: Send {
+    /// The merged block with this height, on top of this parent, once that is decided.
+    fn merge(&self, key: &Key) -> Option<Bytes>;
+    /// Digest of the merged block with this height, once that is decided, or what the first one builds on.
+    fn tip(&self, height: u64) -> Option<Digest>;
+}
 
 impl Host {
     /// Whether chains tell each other which merged blocks they applied. Rollups ask the L1 instead.
@@ -261,13 +266,17 @@ impl Host {
     }
 }
 
+/// Which join a claim is about: the chain, its number, and for rollups the merged block before it. A rollup that
+/// gave up some blocks uses their numbers again. Digests are zero for other chains.
+type Place = (Asset, u64, Digest);
+
 struct Inner {
     host: Host,
     verifiers: [Scheme; 2],
     /// Each chain's view. They are equal unless too many shared validators are faulty.
     histories: [History; 2],
     /// Finalized joins that are not closed, and when they arrived.
-    claims: BTreeMap<(Asset, u64), (Claim, SystemTime)>,
+    claims: BTreeMap<Place, (Claim, SystemTime)>,
     /// When each chain last finalized a block, if this validator runs it.
     progress: [Option<SystemTime>; 2],
     /// The newest report from each chain, and when it came that far. Only where chains can settle
@@ -325,7 +334,7 @@ impl Merger {
         let inner = self.lock();
         let history = &inner.histories[chain.index()];
         let partner = Asset::from(chain).other();
-        let claim = inner.claims.get(&(partner, history.closed[partner as usize] + 1));
+        let claim = inner.next_claim(history, partner);
         // A join that the partner never answers locks accounts for nothing, and costs its programs one
         // of their tries. A validator of both chains sees whether the partner makes progress. Others
         // only see that it did not answer, and wait until it joins first.
@@ -414,23 +423,12 @@ impl Merger {
         let inner = self.lock();
         // At the start, a chain has not noted what the lane builds on.
         let parent = if height == 0 { inner.histories[0].origin } else { parent };
-        inner.host.l1.as_ref()?(&Key { height: height + 1, parent })
+        inner.host.l1.as_ref()?.merge(&Key { height: height + 1, parent })
     }
 
-    /// Whether the L1 decided something else than the lane about one of the merges up to `tip`, which is at
-    /// this height. A rollup that applied it cannot prove that, nor anything after it.
-    pub(crate) fn strays(&self, chain: Chain, height: u64, tip: Digest) -> bool {
-        let inner = self.lock();
-        let Some(l1) = &inner.host.l1 else { return false };
-        let history = &inner.histories[chain.index()];
-        // Otherwise the last one is from the L1.
-        history.tip(height) == Some(tip)
-            && history.tips.range(..height).any(|(below, parent)| {
-                let key = Key { height: below + 1, parent: *parent };
-                l1(&key).is_some_and(|merge| {
-                    Some(block_digest(&key, &merge)) != history.tip(key.height)
-                })
-            })
+    /// Digest of the merged block that the L1 decided at this height, or `None` if it did not.
+    pub(crate) fn l1_tip(&self, height: u64) -> Option<Digest> {
+        self.lock().host.l1.as_ref()?.tip(height)
     }
 
     /// How a chain in this state should settle the next merge, if the lane does not. `time` is that of
@@ -494,12 +492,36 @@ impl Merger {
 }
 
 impl Inner {
+    /// The next join of `chain` after these merged blocks, if it is known.
+    fn next_claim(&self, history: &History, chain: Asset) -> Option<&(Claim, SystemTime)> {
+        self.claims.get(&self.place(chain, history.closed[chain as usize] + 1, || {
+            // It is missing if a state sync is ahead of the lane.
+            history.tip(history.height).unwrap_or(Digest::from([0; 32]))
+        }))
+    }
+
+    /// `below` returns the merged block before the join.
+    fn place(&self, chain: Asset, seq: u64, below: impl FnOnce() -> Digest) -> Place {
+        let below = self.host.l1.as_ref().map_or(Digest::from([0; 32]), |_| below());
+        (chain, seq, below)
+    }
+
+    /// Whether nobody needs this claim, because the join is closed, or was given up.
+    fn passed(&self, (chain, seq, below): &Place) -> bool {
+        let closed = |history: &History| history.closed[*chain as usize] >= *seq;
+        let Some(l1) = &self.host.l1 else { return self.histories.iter().any(closed) };
+        // Every merged block closes a join of both rollups. One with another number is invalid.
+        let Some(height) = seq.checked_sub(1) else { return true };
+        let elsewhere = |tip: Option<Digest>| tip.is_some_and(|tip| tip != *below);
+        elsewhere(l1.tip(height))
+            || self.histories.iter().any(|h| closed(h) && !elsewhere(h.tip(height)))
+    }
+
     /// Forgets claims for joins that are closed.
     fn drop_closed(&mut self) {
-        let Self { histories, claims, .. } = self;
-        claims.retain(|(chain, seq), _| {
-            histories.iter().all(|history| *seq > history.closed[*chain as usize])
-        });
+        let mut claims = std::mem::take(&mut self.claims);
+        claims.retain(|place, _| !self.passed(place));
+        self.claims = claims;
         self.update_connection();
     }
 
@@ -521,11 +543,11 @@ impl Inner {
     /// Forgets merged blocks that the partner has applied.
     fn drop_owed(&mut self) {
         if let Some(l1) = &self.host.l1 {
-            // Whoever brings merges to the L1 needs the others.
+            // Whoever brings merges to the L1 needs the others, unless they build on what it decided otherwise.
             for history in &mut self.histories {
-                history
-                    .owed
-                    .retain(|h, (parent, _)| l1(&Key { height: *h, parent: *parent }).is_none());
+                history.owed.retain(|height, (parent, _)| {
+                    l1.tip(*height).is_none() && l1.tip(height - 1).is_none_or(|tip| tip == *parent)
+                });
             }
             return;
         }
@@ -638,6 +660,16 @@ pub(crate) fn numbered(merge: &Merge, height: u64) -> bool {
     }
 }
 
+/// Whether the rollups made the joins after the merged block `below`. One that has to give up blocks may have
+/// finalized a join in them, which must not run in the place of the one that replaces it.
+pub(crate) fn builds_on(merge: &Merge, below: Digest) -> bool {
+    match merge {
+        Merge::Execute { a, b } => [a, b].iter().all(|claim| claim.block.lane_tip == below),
+        Merge::Abort(claim) => claim.block.lane_tip == below,
+        Merge::Skip => true,
+    }
+}
+
 /// Whether a merge is well-formed and `valid` accepts its claims.
 pub(crate) fn verify_merge_with(merge: &Merge, valid: impl Fn(&Claim) -> bool) -> bool {
     match merge {
@@ -739,11 +771,13 @@ impl Application for Merger {
     fn verify(&self, key: &Key, payload: &[u8]) -> bool {
         let inner = self.lock();
         let (verifiers, skips) = (inner.verifiers.clone(), inner.host.skips);
+        let rollups = inner.host.l1.is_some();
         drop(inner);
         payload.len() <= MAX_PAYLOAD
             && Merge::decode(Bytes::copy_from_slice(payload)).is_ok_and(|merge| {
                 allowed(&merge, skips)
                     && (!skips || numbered(&merge, key.height))
+                    && (!rollups || builds_on(&merge, key.parent))
                     && verify_merge(&merge, &verifiers)
             })
     }
@@ -755,12 +789,11 @@ impl Application for Merger {
     fn propose(&mut self, key: &Key) -> Option<Bytes> {
         let inner = self.lock();
         let history = inner.histories.iter().find(|h| h.tip(h.height) == Some(key.parent))?;
-        if let Some(merge) = inner.host.l1.as_ref().and_then(|l1| l1(key)) {
+        if let Some(merge) = inner.host.l1.as_ref().and_then(|l1| l1.merge(key)) {
             return Some(merge);
         }
         let now = (inner.host.now)();
-        let [a, b] = [Asset::A, Asset::B]
-            .map(|chain| inner.claims.get(&(chain, history.closed[chain as usize] + 1)));
+        let [a, b] = [Asset::A, Asset::B].map(|chain| inner.next_claim(history, chain));
         let waited = |since: &SystemTime| {
             now.duration_since(*since).unwrap_or_default() >= inner.host.patience
         };
@@ -784,11 +817,10 @@ impl Application for Merger {
             };
         };
         // Every peer passes on every claim, and decoding the block inside takes long.
-        let Ok(key) = Claim::peek(&claim) else { return Submission::Invalid };
+        let Ok((chain, seq, below)) = Claim::peek(&claim) else { return Submission::Invalid };
         let mut inner = self.lock();
-        if inner.claims.contains_key(&key)
-            || inner.histories.iter().any(|h| h.closed[key.0 as usize] >= key.1)
-        {
+        let place = inner.place(chain, seq, || below);
+        if inner.claims.contains_key(&place) || inner.passed(&place) {
             return Submission::Unneeded;
         }
         let Ok(claim) = Claim::decode(claim) else { return Submission::Invalid };
@@ -796,7 +828,7 @@ impl Application for Merger {
             return Submission::Invalid;
         }
         let now = (inner.host.now)();
-        inner.claims.insert(key, (claim, now));
+        inner.claims.insert(place, (claim, now));
         inner.update_connection();
         Submission::New
     }
@@ -830,7 +862,13 @@ impl Application for Merger {
         let merge = Merge::decode(block.payload.clone()).expect("verified before voting");
         let resolution = resolve(&merge);
         let mut guard = self.lock();
-        let Inner { histories, claims, host, .. } = &mut *guard;
+        let history = &guard.histories[block.chain.index()];
+        // Joins are large, and only a skip does not have them itself.
+        let joined = [Asset::A, Asset::B].map(|chain| {
+            let claim = (merge == Merge::Skip).then(|| guard.next_claim(history, chain));
+            claim.flatten().map(|(claim, _)| claim.clone())
+        });
+        let Inner { histories, host, .. } = &mut *guard;
         let height = block.key.height;
         let history = &mut histories[block.chain.index()];
         history.height = height;
@@ -839,8 +877,6 @@ impl Application for Merger {
             history.owed.insert(height, (block.key.parent, block.payload));
         }
         if fits(&merge, &history.closed) {
-            let joined = [Asset::A, Asset::B]
-                .map(|c| claims.get(&(c, history.closed[c as usize] + 1)).map(|(claim, _)| claim));
             for (closed, closes) in history.closed.iter_mut().zip(resolution.closes) {
                 *closed += u64::from(closes);
             }
@@ -850,7 +886,7 @@ impl Application for Merger {
                 Merge::Abort(claim) => Some(claim.chain().other()),
                 Merge::Skip => {
                     // As far as this validator knows. All of this is only a preference.
-                    history.note(joined.into_iter().flatten().collect(), 0, &resolution.outcomes);
+                    history.note(joined.iter().flatten().collect(), 0, &resolution.outcomes);
                     match joined {
                         [Some(_), None] => Some(Asset::B),
                         [None, Some(_)] => Some(Asset::A),
@@ -876,6 +912,7 @@ impl Application for Merger {
         history.closed = closed.into();
         history.missed.clear();
         history.absent = None;
+        inner.drop_owed();
         inner.drop_closed();
     }
 }
@@ -1793,7 +1830,8 @@ pub(crate) mod tests {
         assert!(ok(&execute(&a, &b)));
         assert!(ok(&Merge::Abort(b.clone())));
         for claim in [&a, &b] {
-            assert_eq!(Claim::peek(&claim.encode()).unwrap(), (claim.chain(), claim.seq));
+            let place = (claim.chain(), claim.seq, claim.block.lane_tip);
+            assert_eq!(Claim::peek(&claim.encode()).unwrap(), place);
         }
 
         assert!(!ok(&execute(&b, &a)), "sides swapped");

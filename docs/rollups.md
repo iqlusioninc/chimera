@@ -47,7 +47,7 @@ also for several merges in a row.
 - A confirmed merge runs, **unless a join is not proven before the deadline**, or nobody sends the certificate by then. Anybody who has it can send it.
 
 **What if a confirmed merge misses the deadline?** Then it is skipped on both rollups. Both have to give up the batches that they built on it, and make new
-ones. That undoes what users did since, also those who had nothing to do with the merge. So this is the price: **for unproven batches, each rollup now depends on the
+ones. What other users did since can go into the new ones, as far as it does not depend on the merge. But everybody who relied on the old batches was wrong. So this is the price: **for unproven batches, each rollup now depends on the
 other one to prove in time.** The committees should only confirm merges while there is plenty of time left, and rollups should limit how much they build on
 merges that the L1 has not run.
 
@@ -227,14 +227,14 @@ cargo run --release -p chimera-merge --example settle
 
 Alice sends tokens to Bob on the other rollup, who withdraws them. The committees have four members each and share two. The L1 makes a block every 12 seconds:
 
-| Seconds after the request | Both shared sequencers vote | One of them does not |
-| --- | --- | --- |
-| 0.4 | Alice's tokens are locked. | Alice's tokens are locked. |
-| 0.9 | **Bob has them on rollup B.** | |
-| 1.1 | Bob withdraws them. | |
-| 12.0 | The L1 runs the merge and pays Bob. | The L1 has a proof of the join. |
-| 72.0 | | The deadline passes. |
-| 72.4 | | **Alice can use them again.** |
+| Seconds after the request | Both shared sequencers vote | One of them does not | Both vote, but rollup B proves nothing |
+| --- | --- | --- | --- |
+| 0.4 | Alice's tokens are locked. | Alice's tokens are locked. | Alice's tokens are locked. |
+| 0.9 | **Bob has them on rollup B.** | | Bob has them on rollup B. |
+| 1.1 | Bob withdraws them. | | Bob withdraws them. |
+| 12.0 | The L1 runs the merge and pays Bob. | The L1 has a proof of the join. | The L1 has a proof of A's join. |
+| 72.0 | | The deadline passes. | The deadline passes. |
+| 72.3 to 72.4 | | **Alice can use them again.** | **Both rollups undo their blocks. Alice has the tokens, and Bob has nothing.** |
 
 These are times on a simulated network with 40 ms between any two sequencers. **Proofs take no time here,** and real ones would add to everything from 12.0 on.
 
@@ -244,11 +244,25 @@ These are times on a simulated network with 40 ms between any two sequencers. **
 - **To withdraw,** a user pays a reserved account, and the L1 pays them once that is proven.
 - **If the L1 decides first,** the next block applies that, and validators do not vote for blocks that contradict it.
 
+### Undoing blocks
+
+If the L1 skips a merge that the committees confirmed, each rollup goes back by itself, in its next block:
+
+- **That block builds on an earlier one:** the last one before the merge. It settles the merge as the L1 decided. For the consensus of the committee, it is a block like any other, so it
+  needs a quorum, and it comes after the ones that it replaces. The contract accepts it in their place, because its certificate is newer.
+- **Validators only vote for it if the L1 decided so,** and if it goes back exactly that far. Whoever has not heard from the L1 yet waits.
+- **What users sent waits again.** Payments, programs and merges from the undone blocks go into the next ones, if they still can run. What needed tokens
+  from the merge cannot, unless they arrive in another way. Who does not want that should let programs expire. The programs in the skipped merge itself have to be sent again. A validator that restarts in that moment may forget them, but the others have them.
+- **The lane goes back, too.** Later merges that were confirmed on top of the skipped one are gone. Validators remember their old votes. A join only counts for a merge that
+  directly follows the last one that its rollup had applied. Otherwise, one from an undone block could take the place of the new one.
+- **Validators keep what they may need:** the state before each merge that the L1 has not decided, and all blocks since the first of them. They only save states, and only send them to
+  others, once the L1 agrees with them.
+
 What is missing:
 
-- **Undoing blocks after a missed deadline.** If a confirmed merge does not run in time, validators do not vote for more blocks on it, but they cannot give up finalized ones. The
-  rollup stops then, and its users have to leave with what is proven. Only the random runs, which have no network, go back and continue.
-- **Reorgs of the L1** for running validators. Again, only the random runs have them.
+- **A limit for that.** If nobody proves anything, no deadline runs, and validators keep more and more. See the fifth [question](#open-questions).
+- **Reorgs of the L1** for running validators. They believe the first decision that they see, so they should only read L1 blocks that are final. Only the random runs, which
+  have no network, have reorgs.
 - **Deposits.** All tokens are there from the start.
 - **Rollups with an EVM** were not tried. Withdrawing from contracts, and Ethereum transactions that withdraw, do not exist.
 - **Publishing the data.** The contract has all merges, as if from blobs, but nobody checks that batches are published.

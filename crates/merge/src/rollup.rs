@@ -11,7 +11,7 @@
 //! what it is about. `proofs/Rollup` has a model of the contract, and what is proven about it.
 use crate::{
     base,
-    merger::{History, numbered, resolve, verify_join, verify_merge_with},
+    merger::{Decisions, History, numbered, resolve, verify_join, verify_merge_with},
     state::State,
     sync,
     tx::{Asset, Block, Header, Merge, Scheme, UserId, WITHDRAWN, lane_tip},
@@ -559,11 +559,16 @@ impl L1 {
     pub fn call<T>(&self, call: impl FnOnce(&mut Contract) -> T) -> T {
         call(self.0.lock().expect("no panics while held").as_mut().expect("the contract is there"))
     }
+}
 
-    /// See [`Contract::decision`].
-    pub(crate) fn decision(&self, key: &Key) -> Option<Bytes> {
+impl Decisions for L1 {
+    fn merge(&self, key: &Key) -> Option<Bytes> {
         let contract = self.0.lock().expect("no panics while held");
         contract.as_ref()?.decision(key).cloned()
+    }
+
+    fn tip(&self, height: u64) -> Option<Digest> {
+        self.0.lock().expect("no panics while held").as_ref()?.tip(height)
     }
 }
 
@@ -610,13 +615,29 @@ impl Operator {
         }
     }
 
-    /// Takes in finalized blocks, and merges that were confirmed, by height.
+    /// Takes in finalized blocks, and merges that were confirmed, by height. A block that builds on an earlier one
+    /// than the last replaces all after that.
     pub fn learn(&mut self, feed: Feed, merges: impl IntoIterator<Item = (u64, Merge)>) {
-        self.merges.extend(merges);
-        self.blocks.extend(feed.blocks.iter().cloned());
-        self.headers.extend(feed.blocks.iter().map(Block::header));
+        for block in feed.blocks {
+            let last = self.blocks.back().map_or(self.block, Block::digest);
+            if block.parent != last {
+                self.undo(block.parent);
+            }
+            self.headers.push(block.header());
+            self.unposted.push(block.clone());
+            self.blocks.push_back(block);
+        }
         self.newest = feed.finalization.or(self.newest.take());
-        self.unposted.extend(feed.blocks);
+        self.merges.extend(merges);
+    }
+
+    /// Forgets all blocks after this one. The contract drops those that are posted when others replace them.
+    fn undo(&mut self, to: Digest) {
+        let kept = |found: Option<usize>| found.map_or(0, |i| i + 1);
+        self.blocks.truncate(kept(self.blocks.iter().position(|block| block.digest() == to)));
+        self.unposted.truncate(kept(self.unposted.iter().position(|block| block.digest() == to)));
+        self.headers.truncate(kept(self.headers.iter().position(|header| header.digest() == to)));
+        self.merges.clear();
     }
 
     /// Posts what is new.
@@ -630,8 +651,10 @@ impl Operator {
 
     /// Proves as many posted blocks as the contract accepts now. Returns how many.
     pub fn prove(&mut self, contract: &mut Contract) -> Result<usize, Refusal> {
+        // The rollup gives up those that applied something else than what the contract decided.
         let ready = self.blocks.iter().take_while(|block| {
-            block.lane_height <= contract.decided() && contract.posted(self.chain, &block.digest())
+            contract.tip(block.lane_height) == Some(block.lane_tip)
+                && contract.posted(self.chain, &block.digest())
         });
         let blocks: Vec<_> = ready.cloned().collect();
         let Some(last) = blocks.last() else { return Ok(0) };
@@ -639,12 +662,9 @@ impl Operator {
         let mut height = self.state.lane_height;
         let mut merges = Vec::new();
         for block in &blocks {
-            for (height, (merge, tip)) in (1u64..).zip(&contract.decided).skip(height as usize) {
+            for (height, (merge, _)) in (1u64..).zip(&contract.decided).skip(height as usize) {
                 if height > block.lane_height {
                     break;
-                }
-                if height == block.lane_height && *tip != block.lane_tip {
-                    return Err(Refusal::Contradicts);
                 }
                 if block.exit.is_none() {
                     merges.push(Merge::decode(merge.clone()).expect("encoded by the contract"));
@@ -671,7 +691,10 @@ impl Operator {
         let (Some(header), Some(merge)) = (self.headers.first(), self.merges.get(&next)) else {
             return Ok(false);
         };
-        if header.lane_height > next || header.from_l1 {
+        let Key { height, parent } = contract.next();
+        let builds = lane_tip(height, parent, std::slice::from_ref(merge)) == Some(header.lane_tip);
+        // Otherwise the rollup has to give up this block.
+        if header.lane_height > next || header.from_l1 || !builds {
             return Ok(false);
         }
         let finalization = self.newest.clone().expect("proves the last block");
