@@ -3,7 +3,7 @@
 Machine-checked proofs, in Lean 4, that the voting rules in `crates/hpaxos` are safe and that merges
 in `crates/merge` are atomic. They also show that crashes and restarts never make a validator
 contradict itself, that a chain keeps deciding once the network is stable, and that chains with few
-shared validators can always settle a merge themselves. One more model is about a design for rollups that is not built.
+shared validators can always settle a merge themselves. One more model is about the contract between two rollups.
 
 ## Check them
 
@@ -176,8 +176,9 @@ partner, that a leader then makes the block, and that the base chain finalizes i
 
 ## Rollups (`Rollup`)
 
-A model of the [design for rollups](../docs/rollups.md) on the same L1. Committees of sequencers certify what becomes of a merge, rollups build on that at once, and
-a contract on the L1 decides. **There is no Rust code for this yet,** so nothing is compared.
+A model of [rollups](../docs/rollups.md) on the same L1. Committees of sequencers certify what becomes of a merge, rollups build on that at once, and
+a contract on the L1 decides. `Rollup.Exec` has the contract as a program, and `exec_sound` shows
+that it only does what the model allows. `compare.sh` runs it next to the Rust contract.
 
 These hold for any certificates, so also if all sequencers are faulty:
 
@@ -208,7 +209,7 @@ These assume that there are never certificates for two outcomes of the same merg
 | `Examples.uncertified_breaks_confirmation` | If running a merge needs no certificate, another one than the confirmed one can run in time. |
 
 These assume that validity proofs are right, and say which outcomes a batch applied. Reorgs of the L1 are not in the model. The theorems hold for every
-chain that the L1 can end up on. New deposits are left out.
+chain that the L1 can end up on. The comparison has reorgs: both sides go back to an earlier block. It looks at one asset at a time. New deposits are left out.
 
 ## How the models map to the Rust
 
@@ -225,6 +226,7 @@ chain that the L1 can end up on. New deposits are left out.
 | `Move`, `Replay` | `Node::advance`, `Node::new` |
 | `Step` | `Node::settle`, `propose` and `vote`, and the loop in `engine.rs` |
 | `Lane.settle`, `exit`, `execute` in `Exit` | `State::settle`, `State::exit`, and the checks of the lane in `State::execute` |
+| `exec` in `Rollup` | `Contract` in `rollup.rs`. A `batch` is one block of `Contract::post`, and `revert` is a post that replaces others |
 | `Timing`, `Stable` | `Node::leader`, `turn`, `round_length`, `tick`, `enter`, `on_have`, `propose` |
 
 `Dag.lean` transcribes the algorithm. `Rules.lean` proves what its output means. `Main.lean` shows
@@ -247,6 +249,8 @@ join it proves, a digest to what it identifies, and a signature list to who vali
 - Integer overflow, except where the Rust code checks for it. Models use natural numbers.
 - In `Exit`, what merged blocks do to accounts. `Merge` covers that for a list of merged blocks, wherever they come from. That a
   block with an exit runs them like any other block is tested.
+- In `Rollup`, when a rollup counts as dead, who signed a certificate or a batch, and whether a merge runs exactly the joins that are open, instead of
+  others with the same amounts. That the Rust contract checks this is tested.
 - How chains tell each other what they applied, and how the lane goes on after an exit. That a validator still knows its
   votes when the lane goes back is tested.
 - `Move`, `Replay`, `Step` and `Stable` are not part of the comparison, only `Acceptor` is. The tests

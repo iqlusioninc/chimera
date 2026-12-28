@@ -10,14 +10,14 @@ use crate::{
     sync,
     tx::{
         Asset, Block, Exit, Join, Keys, MAX_TRIES, Program, Request, Role, TRANSIT, Transfer,
-        UserId, View, lane_tip,
+        UserId, View, WITHDRAWN, lane_tip,
     },
 };
 use bytes::BufMut;
 use commonware_codec::{
-    Buf, EncodeSize, Error, FixedSize as _, RangeCfg, Read, ReadExt as _, Write,
+    Buf, Encode as _, EncodeSize, Error, FixedSize as _, RangeCfg, Read, ReadExt as _, Write,
 };
-use commonware_cryptography::sha256::Digest;
+use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
@@ -80,6 +80,12 @@ pub struct State {
     /// How long after a join chain B may do that, in milliseconds. Never changes. 0 if the chains share
     /// enough validators to do without.
     pub(crate) give_up: u64,
+    /// Whether the chain is a [rollup](crate::rollup). Never changes.
+    pub(crate) rollup: bool,
+    /// Whether the last merged block came from the L1 and not from the lane.
+    pub(crate) from_l1: bool,
+    /// Digest of the open join of a rollup.
+    pub(crate) open: Option<Digest>,
 }
 
 /// Why a program cannot run now.
@@ -126,6 +132,9 @@ impl Default for State {
             joined_at: 0,
             yielded: false,
             give_up: 0,
+            rollup: false,
+            from_l1: false,
+            open: None,
         }
     }
 }
@@ -156,6 +165,9 @@ impl Write for State {
         self.joined_at.write(buf);
         self.yielded.write(buf);
         self.give_up.write(buf);
+        self.rollup.write(buf);
+        self.from_l1.write(buf);
+        self.open.write(buf);
     }
 }
 
@@ -185,6 +197,9 @@ impl EncodeSize for State {
             + self.joined_at.encode_size()
             + self.yielded.encode_size()
             + self.give_up.encode_size()
+            + self.rollup.encode_size()
+            + self.from_l1.encode_size()
+            + self.open.encode_size()
     }
 }
 
@@ -217,6 +232,9 @@ impl Read for State {
             joined_at: u64::read(buf)?,
             yielded: bool::read(buf)?,
             give_up: u64::read(buf)?,
+            rollup: bool::read(buf)?,
+            from_l1: bool::read(buf)?,
+            open: Option::read(buf)?,
         })
     }
 }
@@ -286,13 +304,7 @@ impl State {
         if let Some(evm) = &self.evm {
             return evm.holdings(asset);
         }
-        let counts = |slot: &Slot| match slot {
-            Slot::Native(_) | Slot::Collateral(_) | Slot::Fees => asset == chain,
-            Slot::Bridged(_) | Slot::Cash => asset != chain,
-            Slot::Reserve(of) => *of == asset,
-            Slot::Debt(_) | Slot::Price | Slot::Abroad => false,
-        };
-        let held = self.balances.iter().filter(|(slot, _)| counts(slot));
+        let held = self.balances.iter().filter(|(slot, _)| slot.asset(chain) == Some(asset));
         held.map(|(_, amount)| u128::from(*amount)).sum()
     }
 
@@ -335,6 +347,7 @@ impl State {
         let slots = [t.from, t.to].map(Slot::Native);
         t.asset == asset
             && t.to != TRANSIT
+            && (self.rollup || t.to != WITHDRAWN)
             && t.nonce == self.nonce(&t.from)
             && !locked
             && self.affords(t)
@@ -438,6 +451,7 @@ impl State {
             return Err(Refusal::Early);
         }
         if footprint.iter().any(|(chain, _)| *chain != asset)
+            || !self.rollup && request.withdrawal().is_some()
             || request.officials().any(|(role, user)| {
                 let holder = match role {
                     Role::Oracle => &self.oracle,
@@ -513,6 +527,16 @@ impl State {
         evm.run(tx.hash, &tx.call(from), price, locks, (self.height, self.time))?;
         self.claim([UserId::wallet(from)].into_iter());
         Ok(())
+    }
+
+    /// Digest of the open join, if this is a rollup that has one.
+    pub(crate) fn open_join(&self) -> Option<Digest> {
+        self.open
+    }
+
+    /// Whether the L1 decided the last merge, and not the lane.
+    pub fn from_l1(&self) -> bool {
+        self.from_l1
     }
 
     /// Number of joins of each chain that are closed.
@@ -623,7 +647,11 @@ impl State {
         let locked = self.locks.iter().map(|slot| (slot.clone(), self.get(slot))).collect();
         let (asks, period) = (self.current_bid(), self.demand.period);
         let seq = self.joined;
-        Join { seq, programs, locked, contracts, version, chain_id, asks, period }
+        let join = Join { seq, programs, locked, contracts, version, chain_id, asks, period };
+        if self.rollup {
+            self.open = Some(Sha256::hash(&[join.encode().as_ref()]));
+        }
+        join
     }
 
     /// Commits to running these programs in the next merged block, best bid first. If this returns
@@ -655,12 +683,17 @@ impl State {
         if to < self.lane_height || to > history.height || self.yielded || !history.follows(self) {
             return false;
         }
+        // So that there is a block for each merge that shows that the lane decided it.
+        if self.rollup && to > self.lane_height + 1 {
+            return false;
+        }
         let Some(tip) = history.tip(to) else { return false };
         self.lane_tip = tip;
         for (_, resolution) in history.resolutions.range(self.lane_height + 1..to + 1) {
             self.apply(asset, resolution);
         }
         self.lane_height = to;
+        self.from_l1 = false;
         true
     }
 
@@ -680,6 +713,7 @@ impl State {
             *closed += u64::from(closes);
         }
         if resolution.closes[asset as usize] {
+            self.open = None;
             let locks = std::mem::take(&mut self.locks);
             let words = std::mem::take(&mut self.words);
             if let Some(evm) = &mut self.evm {
@@ -720,7 +754,8 @@ impl State {
             // From now on, the partner only does what this chain finalizes.
             Exit::Abort(mark) => {
                 let header = &mark.header;
-                if asset != Asset::A
+                if self.give_up == 0
+                    || asset != Asset::A
                     || !header.yielded
                     || (header.lane_height, header.lane_tip) != (self.lane_height, self.lane_tip)
                 {
@@ -729,16 +764,19 @@ impl State {
             }
             Exit::Follow { mark, merges } => {
                 let height = self.lane_height + merges.len() as u64;
-                if merges.is_empty()
+                if self.give_up == 0
+                    || merges.is_empty()
                     || mark.header.lane_height != height
                     || lane_tip(height, self.lane_tip, merges) != Some(mark.header.lane_tip)
                 {
                     return false;
                 }
             }
-        }
-        if self.give_up == 0 {
-            return false;
+            Exit::Settled(_) => {
+                if !self.rollup {
+                    return false;
+                }
+            }
         }
         for merge in exit.merges() {
             let height = self.lane_height + 1;
@@ -749,6 +787,7 @@ impl State {
             (self.lane_height, self.lane_tip) = (height, tip.expect("above zero"));
         }
         self.yielded = false;
+        self.from_l1 = matches!(exit, Exit::Settled(_));
         true
     }
 
@@ -825,8 +864,8 @@ impl State {
         if !self.begin(asset, block.time) {
             return None;
         }
-        let lane = (block.lane_height, block.lane_tip, block.yielded);
-        if lane != (self.lane_height, self.lane_tip, self.yielded) {
+        let lane = (block.lane_height, block.lane_tip, block.yielded, block.from_l1);
+        if lane != (self.lane_height, self.lane_tip, self.yielded, self.from_l1) {
             return None;
         }
         let valid = block.transfers.iter().all(|t| self.transfer(asset, t))

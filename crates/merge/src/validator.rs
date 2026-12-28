@@ -2,7 +2,8 @@
 use crate::{
     base::{self, Actor, Base},
     market::{self, Contracts},
-    merger::{Host, MAX_ITEM, Merger},
+    merger::{Decision, Host, MAX_ITEM, Merger},
+    rollup::{Contract, Operator},
     state::State,
     tx::{Asset, MAX_VALIDATORS, Request, Scheme, Transfer, UserId},
 };
@@ -52,6 +53,8 @@ pub struct Setup {
     /// [`Exit`](crate::tx::Exit). It depends on chain A then, so this should be much longer than
     /// `patience`. Only matters if the chains share few validators.
     pub give_up: Duration,
+    /// The contract that decides about merges, if both chains are [rollups](crate::rollup).
+    pub l1: Option<crate::rollup::L1>,
     /// Base chain blocks from one state commitment to the next. Must be positive. Validators that
     /// miss more than twice as many skip them with a state sync.
     pub checkpoint: u64,
@@ -81,7 +84,29 @@ impl Setup {
             let give_up = self.give_up.as_millis().max(1) as u64;
             states.iter_mut().for_each(|state| state.give_up = give_up);
         }
+        if self.l1.is_some() {
+            // If the committees are stuck, the L1 settles the merge.
+            for state in &mut states {
+                (state.rollup, state.give_up) = (true, 0);
+            }
+        }
         states
+    }
+
+    /// Puts the contract for these rollups on their L1. `wait` and `patience` are in milliseconds, see
+    /// [`Contract::new`](crate::rollup::Contract::new). Returns an operator for each.
+    ///
+    /// # Panics
+    ///
+    /// If they are not rollups.
+    pub fn deploy(&self, wait: u64, patience: u64) -> [Operator; 2] {
+        let (states, origin) = (self.genesis(), self.digest());
+        let committees =
+            Chain::ALL.map(|c| Scheme::verifier(&self.chain_namespace(c), self.committee(c)));
+        let contract = Contract::new(committees, origin, &states, wait, patience);
+        self.l1.as_ref().expect("they have an L1").deploy(contract);
+        let [a, b] = states;
+        [Operator::new(Asset::A, origin, a), Operator::new(Asset::B, origin, b)]
     }
 
     /// Commits to everything the chains start from, so that validators with different settings
@@ -173,7 +198,8 @@ impl Validator {
             now: Box::new(move || clock.current()),
             connect,
             patience: setup.patience,
-            skips: setup.graph.needed() > 0,
+            skips: setup.graph.needed() > 0 || setup.l1.is_some(),
+            l1: setup.l1.clone().map(|l1| -> Decision { Box::new(move |key| l1.decision(key)) }),
         };
         let merger = Merger::new(host, verifiers, genesis);
         let config = EngineConfig {
@@ -298,9 +324,11 @@ mod tests {
             merge_timeout: Duration::ZERO,
             patience: Duration::ZERO,
             give_up: Duration::ZERO,
+            l1: None,
             checkpoint: 1,
         };
-        let changes: [fn(&mut Setup); 11] = [
+        let changes: [fn(&mut Setup); 12] = [
+            |s| s.l1 = Some(Default::default()),
             |s| s.accounts[0].clear(),
             |s| s.accounts.swap(0, 1),
             |s| s.contracts[0].cash = 1,

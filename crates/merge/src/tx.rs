@@ -14,6 +14,7 @@ use commonware_codec::{
 use commonware_consensus::simplex::{scheme::ml_dsa, types::Finalization};
 use commonware_cryptography::{Hasher as _, Sha256, Signer as _, Verifier as _, sha256::Digest};
 use std::{
+    cell::Cell,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -169,18 +170,24 @@ impl Read for UserId {
     }
 }
 
-/// Belongs to nobody. A program can use its accounts without asking anyone, for what is on its way between
-/// two steps, but fails unless it leaves them as they were. So someone who has nothing on the other chain
-/// can still trade there.
-pub const TRANSIT: UserId = {
+const fn named(name: &[u8]) -> UserId {
     let mut id = [0; 32];
-    let (name, mut i) = (b"chimera-merge-travel", 0);
+    let mut i = 0;
     while i < name.len() {
         id[12 + i] = name[i];
         i += 1;
     }
     UserId(Digest(id))
-};
+}
+
+/// What a rollup's users withdraw goes to this account, and stays there. The [contract](crate::rollup) on the
+/// L1 pays it out to whoever sent it. Only a payment, or a program that is nothing but one, can do that.
+pub const WITHDRAWN: UserId = named(b"chimera-merge-leaves");
+
+/// Belongs to nobody. A program can use its accounts without asking anyone, for what is on its way between
+/// two steps, but fails unless it leaves them as they were. So someone who has nothing on the other chain
+/// can still trade there.
+pub const TRANSIT: UserId = named(b"chimera-merge-travel");
 
 /// Someone who can act as a user.
 pub trait User {
@@ -773,6 +780,8 @@ record!(
         lane_tip: Digest = (),
         /// Whether the chain has given up its say on the next one, see [`Exit`].
         yielded: bool = (),
+        /// Whether the last merged block came from the L1 and not from the lane, see [`Exit::Settled`].
+        from_l1: bool = (),
         /// Payments.
         transfers: Vec<Transfer> = (RangeCfg::from(..=MAX_ITEMS), ()),
         /// Programs that only concern this chain. They run right away.
@@ -805,6 +814,8 @@ record!(
         lane_tip: Digest = (),
         /// Whether the chain has given up its say on the next one.
         yielded: bool = (),
+        /// Whether the last merged block came from the L1 and not from the lane, see [`Exit::Settled`].
+        from_l1: bool = (),
         /// Digest of the transactions.
         body: Digest = (),
         /// Commits to all accounts after this block, in every so many blocks.
@@ -926,6 +937,9 @@ pub enum Exit {
         /// All that this chain lacks, oldest first.
         merges: Vec<Merge>,
     },
+    /// Applies what the contract on the L1 decided about the next merge, see [`crate::rollup`]. Only for
+    /// rollups, and none of the others are.
+    Settled(Box<Merge>),
 }
 
 impl Exit {
@@ -935,6 +949,7 @@ impl Exit {
             Self::Yield => &[],
             Self::Abort(_) => &[Merge::Skip],
             Self::Follow { merges, .. } => merges,
+            Self::Settled(merge) => std::slice::from_ref(&**merge),
         }
     }
 }
@@ -952,6 +967,10 @@ impl Write for Exit {
                 mark.write(buf);
                 merges.write(buf);
             }
+            Self::Settled(merge) => {
+                3u8.write(buf);
+                merge.write(buf);
+            }
         }
     }
 }
@@ -962,6 +981,7 @@ impl EncodeSize for Exit {
             Self::Yield => 0,
             Self::Abort(mark) => mark.encode_size(),
             Self::Follow { mark, merges } => mark.encode_size() + merges.encode_size(),
+            Self::Settled(merge) => merge.encode_size(),
         }
     }
 }
@@ -969,6 +989,20 @@ impl EncodeSize for Exit {
 impl Read for Exit {
     type Cfg = ();
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        thread_local!(static INSIDE: Cell<bool> = const { Cell::new(false) });
+        // The blocks in its merges have joins, and no block has both. Without this, a peer could nest them until
+        // the stack is full.
+        if INSIDE.replace(true) {
+            return Err(Error::Invalid("Exit", "inside another one"));
+        }
+        let exit = Self::read_one(buf);
+        INSIDE.set(false);
+        exit
+    }
+}
+
+impl Exit {
+    fn read_one(buf: &mut impl Buf) -> Result<Self, Error> {
         match u8::read(buf)? {
             0 => Ok(Self::Yield),
             1 => Ok(Self::Abort(Mark::read(buf)?)),
@@ -977,6 +1011,7 @@ impl Read for Exit {
                 let merges = Vec::read_cfg(buf, &(RangeCfg::from(1..=MAX_ITEMS), ()))?;
                 Ok(Self::Follow { mark, merges })
             }
+            3 => Ok(Self::Settled(Box::new(Merge::read(buf)?))),
             tag => Err(Error::InvalidEnum(tag)),
         }
     }
@@ -1339,6 +1374,7 @@ impl Request {
     /// Whether the program is one for a merged block, whoever signed it.
     pub fn merges(&self) -> bool {
         self.local().is_none()
+            && !self.withdraws()
             && self.officials().next().is_none()
             && !self.ops.iter().any(|op| matches!(op, Op::Evm { .. }))
             && self.fills_fit()
@@ -1349,6 +1385,21 @@ impl Request {
     pub fn evm(&self) -> Option<Call> {
         match self.ops.as_slice() {
             [op @ Op::Evm { .. }] => op.transaction(),
+            _ => None,
+        }
+    }
+
+    /// Whether the program touches what users withdrew.
+    fn withdraws(&self) -> bool {
+        self.footprint().iter().any(|(_, slot)| slot.user() == Some(&WITHDRAWN))
+    }
+
+    /// Who withdraws how much of which asset, if that is all the program does.
+    pub(crate) fn withdrawal(&self) -> Option<(Asset, UserId, u64)> {
+        match self.ops.as_slice() {
+            [Op::Move { asset, from, to, amount, .. }] if *to == WITHDRAWN && from != to => {
+                Some((*asset, *from, *amount))
+            }
             _ => None,
         }
     }
@@ -1384,6 +1435,7 @@ impl Request {
     /// to agree signed it.
     pub fn verify_local(&self, chain: Asset, keys: &Keys) -> bool {
         self.local() == Some(chain)
+            && (!self.withdraws() || self.withdrawal().is_some())
             && self.asked.is_empty()
             && self.fills_fit()
             && self.signed_with(keys)
@@ -1442,6 +1494,7 @@ impl Block {
             lane_height: self.lane_height,
             lane_tip: self.lane_tip,
             yielded: self.yielded,
+            from_l1: self.from_l1,
             body: Sha256::hash(&[b"chimera-merge-body", body.as_ref(), exit.as_ref()]),
             state: self.state,
         }

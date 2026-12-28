@@ -52,6 +52,7 @@ impl Certificate {
             lane_height: 0,
             lane_tip: Digest::from([0; 32]),
             yielded: false,
+            from_l1: false,
             transfers: vec![],
             calls: vec![],
             ethereum: vec![],
@@ -73,6 +74,7 @@ impl Certificate {
             lane_height: 0,
             lane_tip: Digest::from([0; 32]),
             yielded: false,
+            from_l1: false,
             transfers: vec![],
             calls: vec![],
             ethereum: vec![],
@@ -106,6 +108,7 @@ impl<'a> World<'a> {
         keys.sort_by_key(|k| k.id()); // So that the numbers are in the same order.
         let host = Host {
             skips: false,
+            l1: None,
             now: Box::new(|| SystemTime::UNIX_EPOCH),
             connect: Box::new(|_| {}),
             patience: Duration::ZERO,
@@ -426,6 +429,7 @@ impl<'a> World<'a> {
             lane_height,
             lane_tip: history.tip(lane_height).unwrap_or(state.lane_tip),
             yielded: false,
+            from_l1: false,
             transfers,
             calls: vec![],
             ethereum: vec![],
@@ -687,6 +691,7 @@ fn trace_exits() {
         // What the lane told this validator.
         let host = Host {
             skips: true,
+            l1: None,
             now: Box::new(|| SystemTime::UNIX_EPOCH),
             connect: Box::new(|_| {}),
             patience: Duration::ZERO,
@@ -753,6 +758,7 @@ fn trace_exits() {
             lane_height: claims.0.len() as u64,
             lane_tip: tip(&claims.0),
             yielded: claims.1,
+            from_l1: false,
             ..block
         };
         let output = match state.execute(asset, &history, &block) {

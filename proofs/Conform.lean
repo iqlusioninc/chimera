@@ -2,6 +2,7 @@ import HPaxos.Dag
 import Merge.Model
 import Exit.Model
 import Restart.Model
+import Rollup.Exec
 
 /-!
 # Does the Rust code behave like the model?
@@ -266,6 +267,90 @@ def stepExit (_ : Unit) (tag : String) : Parse (Unit × List Nat) := do
     | none => [0]
     | some s => [1, s.applied.length, flag s.yielded])
 
+/-! ## Rollups -/
+
+/-- A merge with what it does to one asset. -/
+structure Moved where
+  id : Nat
+  old : Nat × Nat
+  new : Nat × Nat
+deriving DecidableEq
+
+def side (p : Nat × Nat) : Chain → Nat
+  | .A => p.1
+  | .B => p.2
+
+def moves : Rollup.Moves Moved := ⟨fun v c => side v.old c, fun v c => side v.new c⟩
+
+def moved : Parse Moved := do
+  return ⟨← next, (← next, ← next), (← next, ← next)⟩
+
+def act : Parse (Rollup.Act Moved) := do
+  match ← next with
+  | 0 => return .apply none
+  | 1 => return .apply (some (← moved))
+  | 2 => return .join (← next)
+  | _ => return .withdraw (← next)
+
+structure Settling where
+  wait : Nat
+  world : Rollup.World Moved
+  /-- The contract at the start of every L1 block so far, the newest first. -/
+  past : List (Rollup.World Moved)
+
+/-- Looks everything up once, so that long runs stay fast. -/
+def flat (w : Rollup.World Moved) (used : Nat) : Rollup.World Moved :=
+  let both {α : Type} (f : Chain → α) : Chain → α :=
+    let (a, b) := (f .A, f .B)
+    fun | .A => a | .B => b
+  let slots := (Array.range (used + 2)).map w.slots
+  { w with
+    slots := fun i => slots[i]?.getD ⟨none, none, false⟩
+    posted := both w.posted, proven := both w.proven, bridge := both w.bridge
+    paid := both w.paid, left := both w.left }
+
+def showSettling (w : Rollup.World Moved) (decided : Nat) : List Nat :=
+  let state (r : Rollup.State Moved) := [r.closed.length]
+    ++ (match r.held with | none => [0] | some h => [1, h]) ++ [r.free, r.out]
+  let outcome (k : Nat) := match (w.slots k).outcome w.time with
+    | none => 0
+    | some none => 1
+    | some (some v) => v.id + 2
+  (List.range (decided + 1)).map outcome
+    ++ (match (w.slots decided).deadline with | none => [0] | some d => [1, d])
+    ++ [Chain.A, .B].flatMap fun c =>
+      [w.bridge c, w.paid c, flag (w.left c)] ++ state (w.proven c) ++ counted' (w.posted c |>.map state)
+where counted' (l : List (List Nat)) : List Nat := l.length :: l.flatten
+
+def stepSettling (s : Settling) (tag : String) : Parse (Settling × List Nat) := do
+  if tag == "S" then
+    let wait ← next
+    let tokens := (← next, ← next)
+    let world := .start (side tokens)
+    return (⟨wait, world, [world]⟩, [])
+  let decided ← next
+  if tag == "R" then
+    -- The L1 drops its last blocks, and this one starts instead.
+    let past := s.past.drop (← next)
+    let some world := past.head? | failure
+    return ({ s with world, past }, showSettling world decided)
+  let call : Rollup.Call Moved ← match tag with
+    | "N" => pure (.block (← next))
+    | "P" => pure (.batch (← chain) (← many act))
+    | "Q" => pure (.prove (← chain) (← next))
+    | "V" => pure (.revert (← chain) (← next))
+    | "U" => pure (.run (← next) (← moved))
+    | "K" => pure (.skip (← next))
+    | "Y" => pure (.pay (← chain) (← next))
+    | "L" => pure (.leave (← chain) (← many act))
+    | _ => failure
+  match Rollup.exec moves s.wait s.world call with
+  | none => return (s, [0])
+  | some w =>
+    let world := flat w decided
+    let past := if tag == "N" then world :: s.past else s.past
+    return ({ s with world, past }, 1 :: showSettling world decided)
+
 /-- Replays one file. Returns the number of lines, or fails at the first difference. -/
 def replay {σ : Type} (path : String) (start : σ)
     (step : σ → String → Parse (σ × List Nat)) : IO Nat := do
@@ -286,18 +371,19 @@ def replay {σ : Type} (path : String) (start : σ)
   return count
 
 def main (args : List String) : IO UInt32 := do
-  let [voting, acceptors, merges, exits] := args
-    | throw <| IO.userError "usage: conform VOTING_TRACE ACCEPTOR_TRACE MERGE_TRACE EXIT_TRACE"
+  let [voting, acceptors, merges, exits, rollups] := args
+    | throw <| IO.userError "usage: conform VOTING_TRACE ACCEPTOR_TRACE MERGE_TRACE EXIT_TRACE ROLLUP_TRACE"
   let a ← IO.asTask (prio := .dedicated)
     (replay voting ⟨.plain 0 fun _ _ => false, fun _ => 1, .empty⟩ stepVoting)
   let c ← IO.asTask (prio := .dedicated)
     (replay acceptors ⟨.plain 0 fun _ _ => false, 0, 0, .new⟩ stepVoter)
   let b ← replay merges ⟨0, fun _ => .new (fun _ => 0) 0 0 0, fun _ => .empty⟩ stepMerge
   let e ← replay exits () stepExit
+  let r ← replay rollups ⟨1, .start fun _ => 0, []⟩ stepSettling
   let a ← IO.ofExcept a.get
   let c ← IO.ofExcept c.get
-  if a < 1000 || b < 1000 || c < 1000 || e < 1000 then
-    throw <| IO.userError s!"traces are too short: {a}, {c}, {b} and {e} lines"
+  if a < 1000 || b < 1000 || c < 1000 || e < 1000 || r < 1000 then
+    throw <| IO.userError s!"traces are too short: {a}, {c}, {b}, {e} and {r} lines"
   IO.println s!"The model matches the Rust code on {a} voting steps, {c} acceptor steps, {b} \
-    merge steps and {e} exits."
+    merge steps, {e} exits and {r} steps of rollups."
   return 0

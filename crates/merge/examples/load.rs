@@ -127,6 +127,7 @@ fn claim(namespace: &[u8], seq: u64, requests: &[Request], users: u64) -> Claim 
         lane_height: 0,
         lane_tip: Digest::from([0; 32]),
         yielded: false,
+        from_l1: false,
         transfers: vec![],
         calls: vec![],
         ethereum: vec![],
@@ -152,6 +153,7 @@ fn costs() {
     let genesis = Sha256::hash(&[b"genesis"]);
     let host = || Host {
         skips: false,
+        l1: None,
         now: Box::new(move || start),
         connect: Box::new(|_| {}),
         patience: Duration::from_secs(10),
@@ -391,6 +393,7 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
             merge_timeout: Duration::from_millis(500),
             patience: Duration::from_secs(5),
             give_up: Duration::from_secs(60),
+            l1: None,
             checkpoint: 256,
         };
         let traffic = TrafficLog::default();

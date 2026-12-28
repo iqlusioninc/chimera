@@ -6,7 +6,7 @@ use crate::{
     calls::{Calls, Failure, Why},
     evm::{Evm, Rules},
     state::State,
-    tx::{Asset, Fill, Op, TRANSIT, UserId, View},
+    tx::{Asset, Fill, Op, TRANSIT, UserId, View, WITHDRAWN},
 };
 use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, EncodeSize, Error, Read, ReadExt as _, Write};
@@ -56,10 +56,22 @@ impl Slot {
         if chain == asset { Self::Native(*user) } else { Self::Bridged(*user) }
     }
 
+    /// Which asset the number is an amount of, if it is one that `chain` has.
+    pub(crate) fn asset(&self, chain: Asset) -> Option<Asset> {
+        match self {
+            Self::Native(_) | Self::Collateral(_) | Self::Fees => Some(chain),
+            Self::Bridged(_) | Self::Cash => Some(chain.other()),
+            Self::Reserve(asset) => Some(*asset),
+            Self::Debt(_) | Self::Price | Self::Abroad => None,
+        }
+    }
+
     /// The user who has to agree to any change.
     pub fn owner(&self) -> Option<&UserId> {
         match self {
-            Self::Native(user) | Self::Bridged(user) => Some(user).filter(|user| **user != TRANSIT),
+            Self::Native(user) | Self::Bridged(user) => {
+                Some(user).filter(|user| ![TRANSIT, WITHDRAWN].contains(user))
+            }
             _ => None,
         }
     }

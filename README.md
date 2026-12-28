@@ -364,8 +364,12 @@ the partner is down, too, or captured. The [design](docs/low-overlap.md) explain
 
 ### Rollups
 
-Rollups on the same L1 can merge, too. Committees of sequencers would confirm merges with the same voting protocol, and a contract on the L1 would decide them, so the
-tokens never depend on the committees. There is a [design](docs/rollups.md) for that, with proofs of its rules. It is not built.
+Rollups on the same L1 can merge, too. Committees of sequencers confirm merges with the same voting protocol, and a contract on the L1 decides them, so the
+tokens never depend on the committees. A [prototype](docs/rollups.md) runs in a simulation, without a real L1 or real validity proofs:
+
+```sh
+cargo run --release -p chimera-merge --example settle
+```
 
 Without failures a merged block takes four message delays: a proposal and three rounds of votes.
 
@@ -422,6 +426,9 @@ Any base consensus works if it produces finality certificates that the partner c
 - **Calls across chains:** the vault and the pool above, also on a real network, a vault that refuses the result, others
   who agree for an account that is not theirs, results that are missing or too large, and simulations of the same
   400 random sets of contracts.
+- **Rollups:** random runs of two rollups and their contract, compared with the [model](proofs/README.md#rollups-rollup), with reorgs, dead rollups and
+  committees that confirm two outcomes, forged certificates and proofs, a user who gets tokens before the L1 knows of the merge, and an L1 that ends one when the lane
+  is stuck.
 - **Processes:** the demos above, including a withdrawal of the fees, with real sockets, disks and `SIGKILL`.
 
 Removing the freshness rule, the cross-chain check, a quorum member or either log sync each makes a
@@ -430,7 +437,7 @@ test fail.
 ## Proofs
 
 [`proofs`](proofs) contains machine-checked Lean 4 proofs about models of the voting rules, of
-validator restarts, of leader rounds, of merges, of how chains settle a merge themselves, and of a design for rollups:
+validator restarts, of leader rounds, of merges, of how chains settle a merge themselves, and of rollups:
 
 - A chain within its own fault limit never decides two values, even if every validator that belongs
   only to the partner, and every tolerated shared one, is faulty.
@@ -446,7 +453,7 @@ validator restarts, of leader rounds, of merges, of how chains settle a merge th
 - Only accounts whose owners signed are locked, and closing a join always unlocks them.
 - With `faulty_shared`, chains that settle merges themselves still agree on every merge. While both are within their limits, they can always
   settle one with at most three blocks, even if no shared validator ever comes back to vote on it.
-- In the [design for rollups](docs/rollups.md), both have the same outcome for every merge, and their bridges can pay, whatever the sequencers do. Confirmed merges
+- With [rollups](docs/rollups.md), both have the same outcome for every merge, and their bridges can pay, whatever the sequencers do. Confirmed merges
   run, unless a rollup misses the deadline.
 
 The merge proofs assume that all owners sign, so they do not cover those who agree on chain, or the transit account.

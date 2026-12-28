@@ -8,6 +8,7 @@ use crate::{
     eth::{Past, Pool, Transaction},
     evm::{BLOCK_GAS, Evm},
     merger::{MAX_PAYLOAD, Merger, fits},
+    rollup::Feed,
     state::{Refusal, State},
     sync::{Ask, Manifest, Snapshot, Sync},
     tx::{
@@ -302,9 +303,17 @@ pub struct Base {
     synced: Arc<AtomicU64>,
     pool: Arc<Mutex<Pool>>,
     past: Arc<Mutex<Past>>,
+    feed: Arc<Mutex<Option<Feed>>>,
 }
 
 impl Base {
+    /// The blocks that this validator saw finalized since the last call, for whoever brings them to an L1. The
+    /// first call has to come before the first block, or else some are missing. So they are after a
+    /// restart or a state sync.
+    pub fn feed(&self) -> Feed {
+        self.feed.lock().expect("no panics while held").replace(Feed::default()).unwrap_or_default()
+    }
+
     /// Accounts after the last finalized block that this validator has executed.
     pub fn finalized(&self) -> Arc<State> {
         self.finalized.lock().expect("no panics while held").clone()
@@ -476,6 +485,8 @@ struct Ledger {
     pool: Arc<Mutex<Pool>>,
     /// Recent blocks, shared with [`Base`].
     past: Arc<Mutex<Past>>,
+    /// Finalized blocks, if someone takes them.
+    feed: Arc<Mutex<Option<Feed>>>,
     /// Claims for this chain's finalized joins, by request, until they are settled.
     claims: BTreeMap<u64, Claim>,
     /// Entries to append to the log.
@@ -524,6 +535,7 @@ impl Ledger {
             requests: BTreeMap::new(),
             pool: Arc::default(),
             past: Arc::default(),
+            feed: Arc::default(),
             claims: BTreeMap::new(),
             records: Vec::new(),
             positions: HashMap::new(),
@@ -639,6 +651,13 @@ impl Ledger {
             if block.exit.as_ref().is_some_and(|exit| !self.merger.proves(self.chain, exit)) {
                 return Err(Unknown::Invalid);
             }
+            if let Some(Exit::Settled(merge)) = &block.exit {
+                // The L1 may just not have told this validator yet.
+                let decision = self.merger.decision(state.lane_height, state.lane_tip);
+                if decision.ok_or(Unknown::Lane)? != merge.encode() {
+                    return Err(Unknown::Invalid);
+                }
+            }
             let state = self.merger.with_history(self.chain, |history| {
                 if !state.has_lane(history, block) {
                     return Err(Unknown::Lane);
@@ -671,7 +690,8 @@ impl Ledger {
             // The chain may have settled a merge without the lane, which then has to catch up.
             let lane =
                 exit.is_none() && !state.yielded && (state.height == 0 || history.follows(&state));
-            let height = if lane { history.height } else { state.lane_height };
+            let next = if state.rollup { state.lane_height + 1 } else { u64::MAX };
+            let height = if lane { history.height.min(next) } else { state.lane_height };
             if !state.settle(asset, history, height)
                 || exit.as_ref().is_some_and(|exit| !state.exit(asset, exit, time))
             {
@@ -821,7 +841,8 @@ impl Ledger {
                 }
             }
             let join = (!programs.is_empty()).then(|| state.lock(asset, programs));
-            let (chain, height, yielded) = (asset, state.height, state.yielded);
+            let (chain, height) = (asset, state.height);
+            let (yielded, from_l1) = (state.yielded, state.from_l1);
             let (lane_height, lane_tip) = (state.lane_height, state.lane_tip);
             let state = state.commitment(self.checkpoint);
             Ok(Block {
@@ -832,6 +853,7 @@ impl Ledger {
                 lane_height,
                 lane_tip,
                 yielded,
+                from_l1,
                 transfers,
                 calls,
                 ethereum,
@@ -861,8 +883,9 @@ impl Ledger {
         if known.time > now.saturating_add(MAX_AHEAD) {
             return Err(Unknown::Early);
         }
+        let (height, tip) = (known.lane_height, known.lane_tip);
         match self.state(block) {
-            Ok(_) => Ok(true),
+            Ok(_) => Ok(!self.merger.strays(self.chain, height, tip)),
             Err(Unknown::Invalid) => Ok(false),
             Err(unknown) => Err(unknown),
         }
@@ -895,6 +918,10 @@ impl Ledger {
         self.records.push(Record::Finalized(finalization.clone()));
         self.certificate = Some(finalization.clone());
         path.reverse();
+        if let Some(feed) = self.feed.lock().expect("no panics while held").as_mut() {
+            feed.blocks.extend(path.iter().map(|digest| self.blocks[digest].clone()));
+            feed.finalization = Some(finalization.clone());
+        }
         let mut claims = Vec::new();
         for (i, digest) in path.iter().enumerate() {
             let block = &self.blocks[digest];
@@ -909,11 +936,11 @@ impl Ledger {
             let seq = join.seq;
             // The lane may have closed joins that the chain did not, if it settles merges without it.
             let own = &self.states[&self.executed];
-            let done = match own.give_up {
-                0 => self
-                    .merger
-                    .with_history(self.chain, |history| history.closed[self.chain.index()] >= seq),
-                _ => own.closed[self.chain.index()] >= seq,
+            let done = if own.give_up == 0 && !own.rollup {
+                let chain = self.chain;
+                self.merger.with_history(chain, |history| history.closed[chain.index()] >= seq)
+            } else {
+                own.closed[self.chain.index()] >= seq
             };
             // A longer gap means this validator was offline. Others made the claim.
             if !done && path.len() - i <= MAX_ITEMS {
@@ -987,7 +1014,7 @@ impl Ledger {
     /// Notes how the chain settled merges itself since the last executed block, and what the partner
     /// should hear about this state after the last finalized one.
     fn note_exits(&mut self, state: &State) {
-        if state.give_up == 0 {
+        if state.give_up == 0 && !state.rollup {
             return;
         }
         let mut cursor = self.finalized;
@@ -1008,6 +1035,7 @@ impl Ledger {
                     Exit::Yield => "gave up its say on a merge",
                     Exit::Abort(_) => "skipped a merge without the lane",
                     Exit::Follow { .. } => "followed its partner",
+                    Exit::Settled(_) => "settled a merge as the L1 decided",
                 };
                 info!(?chain, height = height + 1, "{how}");
                 if !exit.merges().is_empty() {
@@ -1017,7 +1045,8 @@ impl Ledger {
             cursor = block.parent;
         }
         let stage = Some((state.lane_height, state.yielded));
-        if self.reported != stage
+        if !state.rollup
+            && self.reported != stage
             && let Some(finalization) = &self.certificate
             && let Some(block) = self.blocks.get(&finalization.proposal.payload)
         {
@@ -1193,6 +1222,7 @@ struct Shared {
     synced: Arc<AtomicU64>,
     pool: Arc<Mutex<Pool>>,
     past: Arc<Mutex<Past>>,
+    feed: Arc<Mutex<Option<Feed>>>,
 }
 
 impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
@@ -1206,12 +1236,14 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
             synced: Arc::default(),
             pool: Arc::default(),
             past: Arc::default(),
+            feed: Arc::default(),
         };
         let shared = Shared {
             finalized: base.finalized.clone(),
             synced: base.synced.clone(),
             pool: base.pool.clone(),
             past: base.past.clone(),
+            feed: base.feed.clone(),
         };
         (Self { context, config, merger, lane, mailbox, base: shared }, base)
     }
@@ -1259,6 +1291,7 @@ impl<E: Clock + Spawner + Metrics + Storage> Actor<E> {
         ledger.published = self.base.finalized.clone();
         ledger.pool = self.base.pool.clone();
         ledger.past = self.base.past.clone();
+        ledger.feed = self.base.feed.clone();
         {
             let mut position = journal.bounds().start;
             let stream = journal.replay(journal.bounds(), BUFFER, ReadOptions::default()).await?;
@@ -1586,6 +1619,7 @@ mod tests {
     fn ledger() -> Ledger {
         let host = Host {
             skips: false,
+            l1: None,
             now: Box::new(|| SystemTime::UNIX_EPOCH),
             connect: Box::new(|_| {}),
             patience: Duration::ZERO,
@@ -1610,11 +1644,22 @@ mod tests {
     /// Two chains that share few validators and joined the same program, on validators that are in one
     /// each. Their clock has the number, in milliseconds.
     fn undecided() -> ([Ledger; 2], Arc<AtomicU64>, Merge) {
+        undecided_on(None)
+    }
+
+    /// What an L1 decided, by place.
+    type Decisions = Arc<Mutex<HashMap<Key, Bytes>>>;
+
+    /// The same for rollups on this L1, if there is one.
+    fn undecided_on(l1: Option<&Decisions>) -> ([Ledger; 2], Arc<AtomicU64>, Merge) {
         let clock = Arc::new(AtomicU64::new(0));
         let mut ledgers = Chain::ALL.map(|chain| {
             let time = clock.clone();
             let host = Host {
                 skips: true,
+                l1: l1.cloned().map(|l1| -> crate::merger::Decision {
+                    Box::new(move |key| l1.lock().unwrap().get(key).cloned())
+                }),
                 now: Box::new(move || {
                     SystemTime::UNIX_EPOCH + Duration::from_millis(time.load(Ordering::Relaxed))
                 }),
@@ -1625,7 +1670,7 @@ mod tests {
             let merger = Merger::new(host, verifiers, Sha256::hash(&[b"lane"]));
             let balances = [50, 51].map(|seed| (PrivateKey::from_seed(seed).id(), 10)).into();
             let mut state = State::new(balances);
-            state.give_up = 100;
+            (state.rollup, state.give_up) = (l1.is_some(), if l1.is_some() { 0 } else { 100 });
             let mut ledger = Ledger::new(chain, state, merger, CHECKPOINT);
             assert!(ledger.add_request(request(0)));
             extend(&mut ledger, 1);
@@ -1710,6 +1755,75 @@ mod tests {
         let own = &b.states[&b.executed];
         assert_eq!((own.lane_height, own.lane_tip), (1, state.lane_tip));
         assert!(!own.yielded && own.locks.is_empty() && b.realign.is_some());
+    }
+
+    #[test]
+    fn rollups_only_vote_for_what_the_l1_decided() {
+        let l1 = Decisions::default();
+        let ([mut a, mut b], _, execute) = undecided_on(Some(&l1));
+        let check = |ledger: &mut Ledger, block: &Block| {
+            ledger.arrived(block.clone(), true);
+            ledger.check(block.parent, block.digest())
+        };
+        let settled = |good: &Block, merge: &Merge| {
+            let key = Key { height: 1, parent: Sha256::hash(&[b"lane"]) };
+            let lane_tip = block_digest(&key, &merge.encode());
+            let exit = Some(Exit::Settled(Box::new(merge.clone())));
+            Block { lane_height: 1, lane_tip, from_l1: true, exit, ..good.clone() }
+        };
+        // Nothing is decided. Maybe this validator just does not know yet.
+        let waiting = next(&mut a);
+        assert!(waiting.exit.is_none() && waiting.lane_height == 0);
+        assert_eq!(check(&mut a, &settled(&waiting, &Merge::Skip)), Err(Unknown::Lane));
+        // They go on from what the lane decided.
+        lane_decides(&mut a, &execute);
+        let confirmed = next(&mut a);
+        assert!(confirmed.exit.is_none() && !confirmed.from_l1);
+        assert_eq!(confirmed.lane_height, 1);
+        assert_eq!(check(&mut a, &confirmed), Ok(true));
+
+        // Then the deadline passes.
+        let key = Key { height: 1, parent: Sha256::hash(&[b"lane"]) };
+        l1.lock().unwrap().insert(key, Merge::Skip.encode());
+        assert_eq!(check(&mut a, &confirmed), Ok(false));
+        assert_eq!(check(&mut a, &settled(&waiting, &execute)), Ok(false));
+        let good = next(&mut a);
+        assert_eq!(good, settled(&good, &Merge::Skip));
+        assert_eq!(check(&mut a, &good), Ok(true));
+        assert_eq!(check(&mut a, &Block { from_l1: false, ..good }), Ok(false));
+        extend(&mut a, 1);
+        let state = &a.states[&a.executed];
+        assert!(state.from_l1() && state.locks.is_empty() && state.closed() == [1, 1]);
+        assert_eq!(a.realign, Some(continuation(state)));
+
+        // The lane catches up, and then it is the one that says so.
+        assert_eq!(b.merger.propose(&key), Some(Merge::Skip.encode()));
+        lane_decides(&mut b, &Merge::Skip);
+        let same = next(&mut b);
+        assert!(same.exit.is_none() && !same.from_l1 && same.lane_height == 1);
+    }
+
+    /// Nobody could prove those blocks.
+    #[test]
+    fn rollups_stop_if_the_l1_did_not_run_a_confirmed_merge() {
+        let l1 = Decisions::default();
+        let ([mut a, _], _, execute) = undecided_on(Some(&l1));
+        lane_decides(&mut a, &execute);
+        extend(&mut a, 1);
+        let check = |ledger: &mut Ledger| {
+            let block = next(ledger);
+            ledger.arrived(block.clone(), true);
+            ledger.check(block.parent, block.digest())
+        };
+        assert_eq!(check(&mut a), Ok(true));
+        lane_decides(&mut a, &Merge::Skip);
+        extend(&mut a, 1);
+        assert_eq!(check(&mut a), Ok(true));
+        let key = Key { height: 1, parent: Sha256::hash(&[b"lane"]) };
+        l1.lock().unwrap().insert(key, Merge::Skip.encode());
+        assert_eq!(check(&mut a), Ok(false));
+        l1.lock().unwrap().insert(key, execute.encode());
+        assert_eq!(check(&mut a), Ok(true));
     }
 
     /// The lane may forget what the partner still needs, and a validator may restart.
@@ -1988,6 +2102,7 @@ mod tests {
         let (time, mut ledger) = (clock.clone(), self::ledger());
         let host = Host {
             skips: false,
+            l1: None,
             now: Box::new(move || {
                 SystemTime::UNIX_EPOCH + Duration::from_millis(*time.lock().unwrap())
             }),
@@ -2028,6 +2143,7 @@ mod tests {
         let mut ledger = self::ledger();
         let host = Host {
             skips: false,
+            l1: None,
             now: Box::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(100 * PERIOD)),
             connect: Box::new(|_| {}),
             patience: Duration::ZERO,
@@ -2326,6 +2442,7 @@ mod tests {
             let mut ledger = ledger();
             let host = Host {
                 skips: false,
+                l1: None,
                 now: Box::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(100 * PERIOD)),
                 connect: Box::new(|_| {}),
                 patience: Duration::ZERO,
@@ -2358,6 +2475,7 @@ mod tests {
         let (time, mut ledger) = (clock.clone(), ledger());
         let host = Host {
             skips: false,
+            l1: None,
             now: Box::new(move || *time.lock().unwrap()),
             connect: Box::new(|_| {}),
             patience: Duration::ZERO,
@@ -2393,6 +2511,7 @@ mod tests {
         let mut ledger = ledger();
         let host = Host {
             skips: false,
+            l1: None,
             now: Box::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(NOW)),
             connect: Box::new(|_| {}),
             patience: Duration::ZERO,
@@ -2428,6 +2547,7 @@ mod tests {
             let time = clock.clone();
             let host = Host {
                 skips: false,
+                l1: None,
                 now: Box::new(move || *time.lock().unwrap()),
                 connect: Box::new(|_| {}),
                 patience,
