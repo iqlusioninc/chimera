@@ -1,4 +1,5 @@
 //! Model checks for `docs/rollups.md`: merges between two rollups that settle on the same L1.
+//! Here rollups always wait for the L1. The proofs in `proofs/Rollup` also cover those that go on once a merge is confirmed.
 //!
 //! This is a model of a proposal. Nothing in this crate implements it.
 //!
