@@ -336,13 +336,28 @@ The last row sets how much the validator sets must overlap. With 100 validators 
 | 100 | 33 |
 | 80 | 13 |
 | 67 | 0 |
-| 66 or fewer | not supported, but there is a [design](docs/low-overlap.md) for 34 and more |
+| 66 or fewer | none, unless the network uses the rule below |
 
 Beyond that limit the chains can disagree about whether a merge happened, although neither forks.
 A captured chain can also lie about its own accounts, so a counterparty can be paid in worthless
 units of the captured chain's asset. This includes a lending market or pool that holds that asset. It can
 also take what the other chain's users keep there. But it can never bring back more of the other chain's
 asset than went there, so it cannot create any.
+
+### Fewer shared validators
+
+From 34 shared validators of 100, chains can still merge if a merge needs more signatures of them:
+
+```sh
+chimera-node init --dir net --only-a 2 --shared 2 --only-b 2 --faulty-shared 0
+cargo run -p chimera-node -- halves    # the same network, with a shared validator that goes missing
+```
+
+`--faulty-shared` says how many faulty shared validators a merge has to survive. If one chain tolerates `f` faulty validators, a merge then
+needs the votes of `f + faulty_shared + 1` shared ones, and not just a quorum of each chain. Giving up on a merge still takes only a
+quorum. The price is that **a merge can get stuck**. If too many shared validators stop after a quorum has shown that it may commit, neither chain
+can finish without them, since the other may have committed. What the merge locked then stays locked until they
+are back. Everything else goes on. The [design](docs/low-overlap.md) explains why no rule can avoid that, and has a way out that is not built yet.
 
 Without failures a merged block takes four message delays: a proposal and three rounds of votes.
 
@@ -549,7 +564,12 @@ after 0.3 s instead of 1.8 s.
   round trip. A validator that is missing over 32 MiB of one signer's history for a block cannot
   catch up on that block.
 - Exactly two chains with fixed validator sets and one vote per validator. They have to share about two thirds of
-  their validators. A [design](docs/low-overlap.md) says how fewer could be enough, and what that costs.
+  their validators, or a bit more than one third with `faulty_shared`.
+- With `faulty_shared`, a merge can wait until its shared validators are back, and there is no way out yet. Faulty shared validators
+  can cause that on purpose, if merges cannot commit without them. How many faulty ones to survive is fixed for the network. The proofs cover how such
+  chains vote, but not progress, nor how a merged block skips their joins.
+- When a merge that both chains joined is skipped, only the chain that gives up on a program after three tries knows that. The other one can
+  charge for it, and tells its contracts only when it expires.
 - Votes are individual ML-DSA signatures, with no aggregation. A certificate from 5 validators has
   17 KB, and one from 86, the quorum of the largest chain, 285 KB.
 - A chain keeps the key of everyone who ever sent it a transaction, 2 KB each. So a state can hold about

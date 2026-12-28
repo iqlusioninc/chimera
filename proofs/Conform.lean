@@ -34,6 +34,13 @@ def counted (l : List Nat) : List Nat := l.length :: l
 
 /-! ## Voting rules -/
 
+/-- `Graph::new`, or `Graph::with_few_shared` if values need `r` shared validators. -/
+def build (n : Nat) (a b : Nat × Nat) (abort r : Nat) : HPaxos.Graph :=
+  let mem : Chain → HPaxos.Validators
+    | .A => fun i => decide (a.1 ≤ i ∧ i < a.2)
+    | .B => fun i => decide (b.1 ≤ i ∧ i < b.2)
+  if r = 0 then .plain n mem else .lowOverlap n mem abort r
+
 structure Voting where
   graph : HPaxos.Graph
   depth : Chain → Nat
@@ -55,9 +62,7 @@ def stepVoting (s : Voting) (tag : String) : Parse (Voting × List Nat) := do
     let n ← next
     let a := (← next, ← next)
     let b := (← next, ← next)
-    let graph : HPaxos.Graph := .plain n (fun
-      | .A => fun i => decide (a.1 ≤ i ∧ i < a.2)
-      | .B => fun i => decide (b.1 ≤ i ∧ i < b.2))
+    let graph := build n a b (← next) (← next)
     -- Computed once, because it is needed for every message.
     let real := (graph.maxDepth .A, graph.maxDepth .B)
     let real := if (← next) == 1 then (1, 1) else real
@@ -91,9 +96,8 @@ def stepVoter (s : Voter) (tag : String) : Parse (Voter × List Nat) := do
     let n ← next
     let a := (← next, ← next)
     let b := (← next, ← next)
-    return (⟨.plain n (fun
-      | .A => fun i => decide (a.1 ≤ i ∧ i < a.2)
-      | .B => fun i => decide (b.1 ≤ i ∧ i < b.2)), ← next, 0, .new⟩, [])
+    let graph := build n a b (← next) (← next)
+    return (⟨graph, ← next, 0, .new⟩, [])
   else
     let m ← message
     let known := s.acceptor.node.dag.any (·.msg.id == m.id)

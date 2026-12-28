@@ -89,6 +89,9 @@ impl Setup {
             hasher.update(&(state.len() as u64).to_be_bytes()).update(&state);
         }
         hasher.update(&self.checkpoint.to_be_bytes());
+        if self.graph.needed() > 0 {
+            hasher.update(&(self.graph.needed() as u64).to_be_bytes());
+        }
         hasher.finalize().1
     }
 
@@ -157,8 +160,12 @@ impl Validator {
             Chain::ALL.map(|c| Scheme::verifier(&setup.chain_namespace(c), setup.committee(c)));
         let clock = context.child("clock");
         connect(false);
-        let host =
-            Host { now: Box::new(move || clock.current()), connect, patience: setup.patience };
+        let host = Host {
+            now: Box::new(move || clock.current()),
+            connect,
+            patience: setup.patience,
+            skips: setup.graph.needed() > 0,
+        };
         let merger = Merger::new(host, verifiers, genesis);
         let config = EngineConfig {
             lane: chimera_lane::Config {
@@ -283,7 +290,7 @@ mod tests {
             patience: Duration::ZERO,
             checkpoint: 1,
         };
-        let changes: [fn(&mut Setup); 9] = [
+        let changes: [fn(&mut Setup); 11] = [
             |s| s.accounts[0].clear(),
             |s| s.accounts.swap(0, 1),
             |s| s.contracts[0].cash = 1,
@@ -293,6 +300,8 @@ mod tests {
             |s| s.contracts[0].treasurer = Some(UserId::new(&s.validators[0])),
             |s| s.contracts[0].min_fee = 1,
             |s| s.contracts[0].key_fee = 1,
+            |s| s.graph = Graph::with_few_shared(0..7, 1..8, 0).unwrap(),
+            |s| s.graph = Graph::with_few_shared(0..7, 1..8, 3).unwrap(),
         ];
         for change in changes {
             let mut other = setup.clone();

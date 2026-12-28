@@ -31,6 +31,12 @@ impl<D: Copy + Ord + Hash + fmt::Debug> Acceptor<D> {
         Self { me, dag: Dag::new(graph), tips: BTreeSet::new(), last: None, round: 0 }
     }
 
+    /// Names the value that aborts, see [`Dag::aborting`].
+    pub fn aborting(mut self, value: D) -> Self {
+        self.dag = self.dag.aborting(value);
+        self
+    }
+
     /// Moves to a later round. Ballots of earlier rounds get no more votes, so whoever hears
     /// everything sent until now knows every earlier vote of this validator.
     pub fn enter(&mut self, round: u64) {

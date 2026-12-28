@@ -24,6 +24,22 @@ struct Coverage {
     decided: [usize; 2],
 }
 
+/// The value that aborts, if the chains share few validators.
+const ABORT: u64 = 0;
+
+type Shape = ([usize; 2], [usize; 2], Option<usize>);
+
+/// The graph, and what the model needs to build the same one.
+fn build((a, b, survives): Shape) -> (Graph, String) {
+    let graph = match survives {
+        None => Graph::new(a[0]..a[1], b[0]..b[1]),
+        Some(faults) => Graph::with_few_shared(a[0]..a[1], b[0]..b[1], faults),
+    };
+    let (graph, n) = (graph.unwrap(), a[1].max(b[1]));
+    let text = format!("{n} {} {} {} {} {ABORT} {}", a[0], a[1], b[0], b[1], graph.needed());
+    (graph, text)
+}
+
 struct Recorder {
     dag: Dag<u64>,
     text: String,
@@ -32,17 +48,14 @@ struct Recorder {
 
 impl Recorder {
     /// `one_round` decides at depth 1, which is unsafe, to compare the rules there too.
-    fn begin(&mut self, a: [usize; 2], b: [usize; 2], one_round: bool) {
-        let mut graph = Graph::new(a[0]..a[1], b[0]..b[1]).unwrap();
+    fn begin(&mut self, shape: Shape, one_round: bool) {
+        let (mut graph, text) = build(shape);
         if one_round {
             graph = graph.with_max_depth([1, 1]);
         }
         let [x, y] = Chain::ALL.map(|c| graph.max_depth(c));
-        let n = a[1].max(b[1]);
-        let forced = u8::from(one_round);
-        writeln!(self.text, "G {n} {} {} {} {} {forced} = {x} {y}", a[0], a[1], b[0], b[1])
-            .unwrap();
-        self.dag = Dag::new(graph);
+        writeln!(self.text, "G {text} {} = {x} {y}", u8::from(one_round)).unwrap();
+        self.dag = Dag::new(graph).aborting(ABORT);
     }
 
     fn insert(&mut self, message: Message<u64>) {
@@ -166,22 +179,28 @@ fn attempt(r: &mut Rng, dag: &Dag<u64>, cast: &Cast, step: u64) -> Message<u64> 
 #[test]
 fn trace() {
     let shapes = [
-        ([0, 4], [1, 5]),
-        ([0, 4], [0, 4]),
-        ([0, 5], [1, 7]),
-        ([0, 4], [1, 5]),
-        ([0, 7], [2, 9]),
-        ([0, 7], [2, 9]),
-        ([0, 4], [0, 7]),
-        ([0, 1], [0, 1]),
-        ([0, 2], [0, 5]),
+        ([0, 4], [1, 5], None),
+        ([0, 4], [0, 4], None),
+        ([0, 5], [1, 7], None),
+        ([0, 4], [1, 5], None),
+        ([0, 7], [2, 9], None),
+        ([0, 7], [2, 9], None),
+        ([0, 4], [0, 7], None),
+        ([0, 1], [0, 1], None),
+        ([0, 2], [0, 5], None),
+        ([0, 4], [2, 6], Some(0)),
+        ([0, 4], [2, 6], Some(0)),
+        ([0, 4], [1, 5], Some(1)),
+        ([0, 7], [3, 10], Some(1)),
+        ([0, 5], [3, 7], Some(0)),
     ];
     let dag = Dag::new(Graph::new(0..1, 0..1).unwrap());
     let mut recorder = Recorder { dag, text: String::new(), coverage: Coverage::default() };
     for seed in 0..4000 {
         let mut r = Rng(seed);
-        let (a, b) = shapes[r.below(shapes.len())];
-        recorder.begin(a, b, r.below(4) == 0);
+        let shape = shapes[r.below(shapes.len())];
+        let (a, b, _) = shape;
+        recorder.begin(shape, r.below(4) == 0);
         let n = a[1].max(b[1]);
         let faulty = (0..r.below(4)).map(|_| r.below(n)).collect();
         let mut cast = Cast { n, faulty, active: vec![] };
@@ -207,16 +226,24 @@ fn trace() {
 /// Records which votes an acceptor asks for. `trace` covers how it reads messages.
 #[test]
 fn trace_acceptors() {
-    let shapes = [([0, 4], [1, 5]), ([0, 4], [0, 4]), ([0, 5], [1, 7]), ([0, 2], [0, 5])];
+    let shapes = [
+        ([0, 4], [1, 5], None),
+        ([0, 4], [0, 4], None),
+        ([0, 5], [1, 7], None),
+        ([0, 2], [0, 5], None),
+        ([0, 4], [2, 6], Some(0)),
+    ];
     let mut text = String::new();
     let (mut first, mut again, mut withheld, mut rejected, mut repeated) = (0, 0, 0, 0, 0);
     for seed in 0..1000 {
         let mut r = Rng(seed);
-        let (a, b) = shapes[r.below(shapes.len())];
+        let shape = shapes[r.below(shapes.len())];
+        let (a, b, _) = shape;
         let n = a[1].max(b[1]);
         let me = r.below(n);
-        writeln!(text, "A {n} {} {} {} {} {me} =", a[0], a[1], b[0], b[1]).unwrap();
-        let mut acceptor = Acceptor::new(me, Graph::new(a[0]..a[1], b[0]..b[1]).unwrap());
+        let (graph, setup) = build(shape);
+        writeln!(text, "A {setup} {me} =").unwrap();
+        let mut acceptor = Acceptor::new(me, graph).aborting(ABORT);
         let faulty = (0..r.below(3)).map(|_| r.below(n)).collect();
         // Sometimes a vote of its own arrives from elsewhere, as when it replays a log.
         let active = (0..n).filter(|i| *i != me || r.below(4) == 0).collect();

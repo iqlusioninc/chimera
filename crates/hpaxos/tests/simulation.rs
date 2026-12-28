@@ -40,6 +40,9 @@ enum Kind {
     Byzantine,
 }
 
+/// The value that aborts, in networks with few shared validators.
+const ABORT: D = 1;
+
 struct Net {
     kinds: Vec<Kind>,
     nodes: Vec<Acceptor<D>>,
@@ -49,19 +52,22 @@ struct Net {
     waiting: Vec<BTreeMap<D, Message<D>>>,
     rng: Rng,
     votes: HashMap<usize, usize>,
+    /// How often, in percent, correct leaders propose to abort if they are free to choose.
+    aborts: usize,
 }
 
 impl Net {
     fn new(graph: &Graph, kinds: Vec<Kind>, seed: u64) -> Self {
         let n = kinds.len();
         Self {
-            nodes: (0..n).map(|i| Acceptor::new(i, graph.clone())).collect(),
-            all: Dag::new(graph.clone()),
+            nodes: (0..n).map(|i| Acceptor::new(i, graph.clone()).aborting(ABORT)).collect(),
+            all: Dag::new(graph.clone()).aborting(ABORT),
             inbox: vec![vec![]; n],
             waiting: vec![BTreeMap::new(); n],
             kinds,
             rng: Rng(seed),
             votes: HashMap::new(),
+            aborts: 0,
         }
     }
 
@@ -122,6 +128,7 @@ impl Net {
     fn propose(&mut self, i: usize, round: u64, target: Chain) {
         let own = 1000 + self.rng.next() % 1000;
         if self.kinds[i] == Kind::Honest {
+            let own = if self.rng.below(100) < self.aborts { ABORT } else { own };
             let value = self.nodes[i].dag().required_value(target).unwrap_or(own);
             let refs = self.nodes[i].proposal_refs();
             let m = message(i, Body::Proposal(Ballot { round, value }), refs);
@@ -130,7 +137,8 @@ impl Net {
             }
         } else if self.kinds[i] == Kind::Byzantine {
             // Two different values, each shown to a random subset first.
-            for value in [own, own + 5000] {
+            let second = if self.aborts > 0 { ABORT } else { own + 5000 };
+            for value in [own, second] {
                 let refs = self.random_refs();
                 let m = message(i, Body::Proposal(Ballot { round, value }), refs);
                 let to: Vec<usize> =
@@ -290,6 +298,70 @@ fn a_captured_partner_cannot_fork_or_stall_a_chain() {
         let mut net = Net::new(&graph, kinds, seed);
         net.run(30, 6);
         assert_eq!(check(&net, &graph, &[Chain::A], &format!("seed {seed}")), 0, "seed {seed}");
+    }
+}
+
+/// Like the first two tests, for chains that share only four of seven validators.
+#[test]
+fn few_shared_validators_agree_and_decide() {
+    // Four shared validators have to vote for anything but the abort, so none may be missing.
+    let graph = Graph::with_few_shared(0..7, 3..10, 1).unwrap();
+    assert_eq!((graph.needed(), graph.max_depth(Chain::A)), (4, 2));
+    let mut committed = 0;
+    for seed in 0..RUNS / 4 {
+        let mut kinds = vec![Kind::Honest; 10];
+        // A faulty shared one can sign two histories, but also refuse to help.
+        let liar = seed % 2 == 0;
+        kinds[3 + (seed as usize) % 4] = if liar { Kind::Byzantine } else { Kind::Honest };
+        kinds[0] = [Kind::Honest, Kind::Dead, Kind::Byzantine][seed as usize % 3];
+        kinds[9] = [Kind::Dead, Kind::Honest, Kind::Byzantine][seed as usize % 3];
+        let mut net = Net::new(&graph, kinds, seed);
+        net.aborts = 50;
+        net.run(24, 6);
+        let live: &[Chain] = if liar { &[] } else { &Chain::ALL };
+        assert_eq!(check(&net, &graph, live, &format!("seed {seed}")), 0, "seed {seed}");
+        let decided = net.decisions(Chain::A, &graph);
+        committed += usize::from(decided.iter().flatten().any(|value| *value != ABORT));
+    }
+    assert!(committed > 15, "only {committed} runs committed");
+}
+
+/// A chain's usual quorum aborts without its partner, but does nothing else.
+#[test]
+fn few_shared_validators_let_a_chain_abort_alone() {
+    let graph = Graph::with_few_shared(0..4, 2..6, 0).unwrap();
+    let kinds = |shared: usize| {
+        let mut kinds = vec![Kind::Dead; 6];
+        kinds[..2 + shared].fill(Kind::Honest);
+        kinds
+    };
+    for (shared, aborts, live) in [(1, 100, true), (1, 0, false), (2, 0, true)] {
+        for seed in 0..RUNS / 4 {
+            let mut net = Net::new(&graph, kinds(shared), seed);
+            net.aborts = aborts;
+            net.run(16, 4);
+            let decided = net.decisions(Chain::A, &graph);
+            assert!(decided.iter().all(|value| value.is_some() == live), "seed {seed}");
+        }
+    }
+}
+
+/// A captured partner with a faulty shared validator cannot make a chain contradict itself.
+#[test]
+fn few_shared_validators_survive_a_captured_partner() {
+    let graph = Graph::with_few_shared(0..4, 2..6, 0).unwrap();
+    for seed in 0..2 * RUNS {
+        let mut kinds = vec![Kind::Honest; 6];
+        kinds[2..].copy_from_slice(&[
+            Kind::Byzantine,
+            Kind::Honest,
+            Kind::Byzantine,
+            Kind::Byzantine,
+        ]);
+        let mut net = Net::new(&graph, kinds, seed);
+        net.aborts = 50;
+        net.run(24, 12);
+        check(&net, &graph, &[], &format!("seed {seed}"));
     }
 }
 

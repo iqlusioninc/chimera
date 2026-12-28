@@ -1484,6 +1484,7 @@ mod tests {
 
     fn ledger() -> Ledger {
         let host = Host {
+            skips: false,
             now: Box::new(|| SystemTime::UNIX_EPOCH),
             connect: Box::new(|_| {}),
             patience: Duration::ZERO,
@@ -1752,6 +1753,7 @@ mod tests {
         let clock = Arc::new(Mutex::new(100 * PERIOD));
         let (time, mut ledger) = (clock.clone(), self::ledger());
         let host = Host {
+            skips: false,
             now: Box::new(move || {
                 SystemTime::UNIX_EPOCH + Duration::from_millis(*time.lock().unwrap())
             }),
@@ -1791,6 +1793,7 @@ mod tests {
     fn a_program_waits_until_the_partner_accepts_its_bid() {
         let mut ledger = self::ledger();
         let host = Host {
+            skips: false,
             now: Box::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(100 * PERIOD)),
             connect: Box::new(|_| {}),
             patience: Duration::ZERO,
@@ -2088,6 +2091,7 @@ mod tests {
         for (missed, asks, picks) in [(false, 2, false), (true, 2, true), (true, 3, false)] {
             let mut ledger = ledger();
             let host = Host {
+                skips: false,
                 now: Box::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(100 * PERIOD)),
                 connect: Box::new(|_| {}),
                 patience: Duration::ZERO,
@@ -2119,6 +2123,7 @@ mod tests {
         let set = |ms| *clock.lock().unwrap() = SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
         let (time, mut ledger) = (clock.clone(), ledger());
         let host = Host {
+            skips: false,
             now: Box::new(move || *time.lock().unwrap()),
             connect: Box::new(|_| {}),
             patience: Duration::ZERO,
@@ -2153,6 +2158,7 @@ mod tests {
         const NOW: u64 = 100 * MAX_EXPIRY;
         let mut ledger = ledger();
         let host = Host {
+            skips: false,
             now: Box::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(NOW)),
             connect: Box::new(|_| {}),
             patience: Duration::ZERO,
@@ -2187,6 +2193,7 @@ mod tests {
         let start = |partner_is_local: bool| {
             let time = clock.clone();
             let host = Host {
+                skips: false,
                 now: Box::new(move || *time.lock().unwrap()),
                 connect: Box::new(|_| {}),
                 patience,

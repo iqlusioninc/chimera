@@ -36,6 +36,12 @@ pub trait Application: Send + 'static {
     /// Builds the next block's payload, or returns `None` when there is nothing to do.
     fn propose(&mut self, key: &Key) -> Option<Bytes>;
 
+    /// The payload that a chain can decide without [`Graph::needed`] shared validators, if they are
+    /// needed for others. Never changes.
+    fn abort(&self) -> Option<Bytes> {
+        None
+    }
+
     /// Accepts an item for a future block.
     fn submit(&mut self, item: Bytes) -> Submission;
 
@@ -598,8 +604,15 @@ impl<A: Application> Node<A> {
 
     fn open(&mut self, key: Key) {
         let (me, graph, n) = (self.me, &self.config.graph, self.config.validators.len());
+        let acceptor = || {
+            let acceptor = Acceptor::new(me, graph.clone());
+            match self.app.abort() {
+                Some(payload) => acceptor.aborting(block_digest(&key, &payload)),
+                None => acceptor,
+            }
+        };
         self.instances.entry(key).or_insert_with(|| Instance {
-            acceptor: Acceptor::new(me, graph.clone()),
+            acceptor: acceptor(),
             signed: HashMap::new(),
             waiting: (0..n).map(|_| Area::default()).collect(),
             // Everything this validator signed is in its log already.

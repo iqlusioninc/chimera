@@ -1,7 +1,8 @@
-# Design: merges with fewer shared validators
+# Merges with fewer shared validators
 
-**Status:** a proposal. That chains agree is [proven](../proofs/README.md#voting-rules-hpaxos) for networks of any size. The rest is
-[model-checked](#what-was-checked) on small ones. Nothing of this is built.
+**Status:** the voting rule and the single abort are built, for networks that set `faulty_shared`. The [way out](#a-way-out-without-the-shared-validators)
+and [an `r` for each merge](#choosing-r-for-each-merge) are not. That chains agree is [proven](../proofs/README.md#voting-rules-hpaxos) for networks of any size. The rest is
+[model-checked](#what-was-checked) on small ones. "Today" means networks without `faulty_shared`.
 
 Two chains can only merge today if they share about two thirds of their validators: 67 of 100. Could the shared ones get
 more voting power for a merged block, so that fewer are enough?
@@ -181,6 +182,10 @@ What this does not show:
   chain A decides. What chain A writes is up to its own quorum.
 
 ## Building it
+
+**Built:** steps 1 and 2, with tests like in step 6, except for a partner that stops at the point of no return on purpose. `x` is
+the same for all merges of a network. A leader proposes to skip if the partner does not join in time, or if both joined and the merge is not
+decided within that time. The Lean model of votes has the new rule, and is compared with the Rust code. The model of merges has no skips.
 
 1. **Voting:** `Graph` gets `r`, and the voting rules need to know which values commit. Everything that asks for a quorum then depends on
    the value: first votes, later votes, and decisions. If more than `x` shared validators are caught contradicting themselves, a
