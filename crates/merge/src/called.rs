@@ -155,6 +155,7 @@ fn a_merge_calls_a_contract() {
         lane_height: 1,
         lane_tip: state.lane_tip,
         yielded: false,
+        from_l1: false,
         transfers: vec![],
         calls: vec![],
         ethereum: vec![],

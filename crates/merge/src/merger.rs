@@ -118,6 +118,27 @@ impl History {
         }
     }
 
+    /// What a chain in this state learns from these merged blocks. `None` if they do not close its next joins.
+    pub(crate) fn replay(state: &State, origin: Digest, merges: &[Merge]) -> Option<Self> {
+        let mut history = Self::new(origin);
+        (history.height, history.closed) = (state.lane_height, state.closed());
+        let tip = if state.lane_height == 0 { origin } else { state.lane_tip };
+        history.tips = BTreeMap::from([(state.lane_height, tip)]);
+        for merge in merges {
+            fits(merge, &history.closed).then_some(())?;
+            let resolution = resolve(merge);
+            for (closed, closes) in history.closed.iter_mut().zip(resolution.closes) {
+                *closed += u64::from(closes);
+            }
+            let height = history.height + 1;
+            let tip = lane_tip(height, history.tip(history.height)?, std::slice::from_ref(merge))?;
+            history.height = height;
+            history.tips.insert(height, tip);
+            history.resolutions.insert(height, resolution);
+        }
+        Some(history)
+    }
+
     /// What the merged blocks did, as far as the chain says.
     fn settled(&self) -> impl Iterator<Item = &Resolution> {
         let lane = self.resolutions.iter().filter(|(height, _)| !self.exits.contains_key(height));
@@ -226,6 +247,18 @@ pub struct Host {
     /// Whether the chains share so few validators that there is only one way to abort, which is
     /// [`Merge::Skip`].
     pub skips: bool,
+    /// What the L1 decided about a merge, if both chains are [rollups](crate::rollup).
+    pub l1: Option<Decision>,
+}
+
+/// Returns the merged block with this height, on top of this parent, once the L1 decided about it.
+pub type Decision = Box<dyn Fn(&Key) -> Option<Bytes> + Send>;
+
+impl Host {
+    /// Whether chains tell each other which merged blocks they applied. Rollups ask the L1 instead.
+    fn reports(&self) -> bool {
+        self.skips && self.l1.is_none()
+    }
 }
 
 struct Inner {
@@ -252,8 +285,7 @@ pub struct Merger(Arc<Mutex<Inner>>);
 impl Merger {
     /// Creates an application with no history.
     pub fn new(host: Host, verifiers: [Scheme; 2], genesis: Digest) -> Self {
-        let history = History::new(genesis);
-        let histories = [history.clone(), history];
+        let histories = [History::new(genesis), History::new(genesis)];
         let (claims, progress, connected) = (BTreeMap::new(), [None; 2], false);
         let (reports, asked) = ([None, None], false);
         let inner =
@@ -327,7 +359,7 @@ impl Merger {
         history.exits = history.exits.split_off(&height);
     }
 
-    /// The merged blocks that the partner of `chain` may still need, by height.
+    /// The merged blocks that the partner of `chain`, or the L1, may still need, by height.
     pub(crate) fn owed(&self, chain: Chain) -> Vec<(u64, (Digest, Bytes))> {
         let owed = &self.lock().histories[chain.index()].owed;
         owed.iter().map(|(height, merge)| (*height, merge.clone())).collect()
@@ -348,8 +380,12 @@ impl Merger {
         merge: &Merge,
         fits: bool,
     ) {
-        let history = &mut self.lock().histories[chain.index()];
-        history.owed.insert(height, (below, merge.encode()));
+        let mut inner = self.lock();
+        let reports = inner.host.reports();
+        let history = &mut inner.histories[chain.index()];
+        if reports {
+            history.owed.insert(height, (below, merge.encode()));
+        }
         let mut resolution = resolve(merge);
         if !fits {
             resolution.outcomes.clear();
@@ -360,11 +396,11 @@ impl Merger {
     /// Whether the certificates in it are genuine, and its merged blocks well-formed.
     pub(crate) fn proves(&self, chain: Chain, exit: &Exit) -> bool {
         let verifiers = match exit {
-            Exit::Yield => return true,
+            Exit::Yield | Exit::Settled(_) => return true,
             _ => self.lock().verifiers.clone(),
         };
         let (mark, merges) = match exit {
-            Exit::Yield => return true,
+            Exit::Yield | Exit::Settled(_) => return true, // See `Ledger::state`.
             Exit::Abort(mark) => (mark, &[][..]),
             Exit::Follow { mark, merges } => (mark, &merges[..]),
         };
@@ -373,9 +409,46 @@ impl Merger {
             && merges.iter().all(|merge| allowed(merge, true) && verify_merge(merge, &verifiers))
     }
 
+    /// What the L1 decided about the merge after this height, which builds on `parent`.
+    pub(crate) fn decision(&self, height: u64, parent: Digest) -> Option<Bytes> {
+        let inner = self.lock();
+        // At the start, a chain has not noted what the lane builds on.
+        let parent = if height == 0 { inner.histories[0].origin } else { parent };
+        inner.host.l1.as_ref()?(&Key { height: height + 1, parent })
+    }
+
+    /// Whether the L1 decided something else than the lane about one of the merges up to `tip`, which is at
+    /// this height. A rollup that applied it cannot prove that, nor anything after it.
+    pub(crate) fn strays(&self, chain: Chain, height: u64, tip: Digest) -> bool {
+        let inner = self.lock();
+        let Some(l1) = &inner.host.l1 else { return false };
+        let history = &inner.histories[chain.index()];
+        // Otherwise the last one is from the L1.
+        history.tip(height) == Some(tip)
+            && history.tips.range(..height).any(|(below, parent)| {
+                let key = Key { height: below + 1, parent: *parent };
+                l1(&key).is_some_and(|merge| {
+                    Some(block_digest(&key, &merge)) != history.tip(key.height)
+                })
+            })
+    }
+
     /// How a chain in this state should settle the next merge, if the lane does not. `time` is that of
     /// the next block.
     pub(crate) fn exit(&self, chain: Chain, state: &State, time: u64) -> Option<Exit> {
+        if state.rollup {
+            let (height, tip) = (state.lane_height, state.lane_tip);
+            let merge = self.decision(height, tip)?;
+            // Usually the lane has it, too.
+            let same = self.with_history(chain, |history| {
+                let parent = if height == 0 { history.origin } else { tip };
+                history.tip(height) == Some(parent)
+                    && history.tip(height + 1)
+                        == Some(block_digest(&Key { height: height + 1, parent }, &merge))
+            });
+            return (!same)
+                .then(|| Exit::Settled(Box::new(Merge::decode(merge).expect("valid on the L1"))));
+        }
         let inner = self.lock();
         let history = &inner.histories[chain.index()];
         if state.give_up == 0
@@ -441,11 +514,21 @@ impl Inner {
         let stages = [Asset::A, Asset::B].map(|chain| self.stage(chain));
         let heights = self.histories.iter().map(|history| history.height);
         let top = heights.chain(stages.map(|(height, _)| height)).max();
-        !self.host.skips || stages.iter().all(|(height, yielded)| Some(*height) == top && !yielded)
+        !self.host.reports()
+            || stages.iter().all(|(height, yielded)| Some(*height) == top && !yielded)
     }
 
     /// Forgets merged blocks that the partner has applied.
     fn drop_owed(&mut self) {
+        if let Some(l1) = &self.host.l1 {
+            // Whoever brings merges to the L1 needs the others.
+            for history in &mut self.histories {
+                history
+                    .owed
+                    .retain(|h, (parent, _)| l1(&Key { height: *h, parent: *parent }).is_none());
+            }
+            return;
+        }
         for chain in [Asset::A, Asset::B] {
             let (height, _) = self.stage(chain.other());
             let owed = &mut self.histories[chain as usize].owed;
@@ -480,7 +563,7 @@ impl Inner {
     }
 
     fn accept_report(&mut self, report: Report) -> Submission {
-        if !self.host.skips {
+        if !self.host.reports() {
             return Submission::Invalid;
         }
         let (chain, stage) = (report.mark.chain(), report.mark.stage());
@@ -530,7 +613,7 @@ fn verify_claim(claim: &Claim, verifiers: &[Scheme; 2]) -> bool {
 }
 
 /// Whether a quorum of its chain signed the mark.
-fn verify_mark(mark: &Mark, verifiers: &[Scheme; 2]) -> bool {
+pub(crate) fn verify_mark(mark: &Mark, verifiers: &[Scheme; 2]) -> bool {
     let verifier = &verifiers[mark.chain() as usize];
     mark.header.digest() == mark.finalization.proposal.payload
         && mark.finalization.verify(&mut rand::rng(), verifier, &Sequential)
@@ -542,6 +625,16 @@ fn allowed(merge: &Merge, skips: bool) -> bool {
         Merge::Execute { .. } => true,
         Merge::Abort(_) => !skips,
         Merge::Skip => skips,
+    }
+}
+
+/// Whether the merge runs the joins with this number. Where chains only abort with [`Merge::Skip`], every merged
+/// block closes a join of both, so they all have the same numbers.
+pub(crate) fn numbered(merge: &Merge, height: u64) -> bool {
+    match merge {
+        Merge::Execute { a, b } => a.seq == height && b.seq == height,
+        Merge::Abort(claim) => claim.seq == height,
+        Merge::Skip => true,
     }
 }
 
@@ -643,13 +736,16 @@ pub(crate) fn fits(merge: &Merge, closed: &[u64; 2]) -> bool {
 }
 
 impl Application for Merger {
-    fn verify(&self, _: &Key, payload: &[u8]) -> bool {
+    fn verify(&self, key: &Key, payload: &[u8]) -> bool {
         let inner = self.lock();
         let (verifiers, skips) = (inner.verifiers.clone(), inner.host.skips);
         drop(inner);
         payload.len() <= MAX_PAYLOAD
-            && Merge::decode(Bytes::copy_from_slice(payload))
-                .is_ok_and(|merge| allowed(&merge, skips) && verify_merge(&merge, &verifiers))
+            && Merge::decode(Bytes::copy_from_slice(payload)).is_ok_and(|merge| {
+                allowed(&merge, skips)
+                    && (!skips || numbered(&merge, key.height))
+                    && verify_merge(&merge, &verifiers)
+            })
     }
 
     fn abort(&self) -> Option<Bytes> {
@@ -659,6 +755,9 @@ impl Application for Merger {
     fn propose(&mut self, key: &Key) -> Option<Bytes> {
         let inner = self.lock();
         let history = inner.histories.iter().find(|h| h.tip(h.height) == Some(key.parent))?;
+        if let Some(merge) = inner.host.l1.as_ref().and_then(|l1| l1(key)) {
+            return Some(merge);
+        }
         let now = (inner.host.now)();
         let [a, b] = [Asset::A, Asset::B]
             .map(|chain| inner.claims.get(&(chain, history.closed[chain as usize] + 1)));
@@ -814,8 +913,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn certify(block: &Block, signers: &[Scheme]) -> Finalization<Scheme, Digest> {
-        let round = Round::new(Epoch::zero(), ConsensusView::new(block.height + 1));
-        let proposal = Proposal::new(round, ConsensusView::new(block.height), block.digest());
+        certify_in(block.height + 1, block.digest(), signers)
+    }
+
+    pub(crate) fn certify_in(
+        view: u64,
+        block: Digest,
+        signers: &[Scheme],
+    ) -> Finalization<Scheme, Digest> {
+        let round = Round::new(Epoch::zero(), ConsensusView::new(view));
+        let proposal = Proposal::new(round, ConsensusView::new(view - 1), block);
         let votes: Vec<_> =
             signers.iter().map(|s| Finalize::sign(s, proposal.clone()).unwrap()).collect();
         Finalization::from_finalizes(&signers[0], non_empty![@votes.iter()], &Sequential).unwrap()
@@ -851,6 +958,7 @@ pub(crate) mod tests {
             lane_height: 0,
             lane_tip: Digest::from([0; 32]),
             yielded: false,
+            from_l1: false,
             transfers: vec![],
             calls: vec![],
             ethereum: vec![],
@@ -1085,6 +1193,7 @@ pub(crate) mod tests {
         // Chain A applies that. The one left over gets two more tries, and pays only once.
         let host = Host {
             skips: false,
+            l1: None,
             now: Box::new(|| SystemTime::UNIX_EPOCH),
             connect: Box::new(|_| {}),
             patience: Duration::ZERO,
@@ -1149,6 +1258,7 @@ pub(crate) mod tests {
             now: Box::new(move || {
                 SystemTime::UNIX_EPOCH + Duration::from_secs(time.load(Ordering::Relaxed))
             }),
+            l1: None,
             connect: Box::new(|_| {}),
             patience: Duration::from_secs(10),
             skips,
@@ -1317,6 +1427,7 @@ pub(crate) mod tests {
             lane_height: state.lane_height,
             lane_tip: state.lane_tip,
             yielded: state.yielded,
+            from_l1: false,
             join: None,
             ..block(chain, &request(0))
         };
@@ -1590,6 +1701,7 @@ pub(crate) mod tests {
                                     Exit::Abort(_) => "abort",
                                     Exit::Follow { .. } if before.yielded => "follow after yield",
                                     Exit::Follow { .. } => "follow",
+                                    Exit::Settled(_) => unreachable!("they have no L1"),
                                 })
                                 .or_default() += 1;
                             assert!(merger.proves(chain, exit));

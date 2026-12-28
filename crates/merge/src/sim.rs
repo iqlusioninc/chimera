@@ -2,12 +2,14 @@
 use crate::{
     market::Contracts,
     merger::History,
+    rollup::{L1, Operator, Refusal},
     state::State,
-    tx::{Request, Transfer, UserId},
+    tx::{Merge, Request, Transfer, UserId},
     validator::{CHANNELS, MAX_MESSAGE_SIZE, Setup, Validator},
 };
 use chimera_lane::keys::{Name, PrivateKey, name};
 use chimera_lane::{Chain, Graph};
+use commonware_codec::DecodeExt as _;
 use commonware_cryptography::Signer as _;
 use commonware_p2p::{
     Manager as _,
@@ -106,6 +108,7 @@ impl World {
                 merge_timeout: Duration::from_millis(500),
                 patience: Duration::from_secs(10),
                 give_up: Duration::from_secs(60),
+                l1: None,
                 checkpoint: 16,
             },
             oracle,
@@ -123,6 +126,50 @@ impl World {
     /// Sets how long chain B waits before it gives up its say. Has to happen before any validator starts.
     pub fn set_give_up(&mut self, give_up: Duration) {
         self.setup.give_up = give_up;
+    }
+
+    /// Makes the chains rollups on this L1. Has to happen before any validator starts. See
+    /// [`Setup::deploy`] for the rest.
+    pub fn settle_on(&mut self, l1: &L1, wait: Duration, patience: Duration) -> [Operator; 2] {
+        self.setup.l1 = Some(l1.clone());
+        self.setup.deploy(wait.as_millis() as u64, patience.as_millis() as u64)
+    }
+
+    /// The next L1 block. The operators post, settle and prove what they can, going by these validators, one for
+    /// each rollup. Has to be called first right after these validators started.
+    pub fn l1_block(&self, l1: &L1, operators: &mut [Operator; 2], sources: [usize; 2]) {
+        let time = self.context.current().duration_since(std::time::UNIX_EPOCH);
+        let time = time.expect("after 1970").as_millis() as u64;
+        for (chain, (operator, source)) in
+            Chain::ALL.into_iter().zip(operators.iter_mut().zip(sources))
+        {
+            self.inform(source, operator, chain);
+        }
+        l1.call(|contract| -> Result<(), Refusal> {
+            contract.block(time);
+            for operator in operators.iter_mut() {
+                operator.post(contract)?;
+                operator.prove(contract)?;
+            }
+            // The first one that has a merge brings it. Then there is more to prove.
+            while operators.iter_mut().try_fold(false, |done, o| Ok(done || o.settle(contract)?))? {
+                for operator in operators.iter_mut() {
+                    operator.prove(contract)?;
+                }
+            }
+            Ok(())
+        })
+        .expect("the rollups only finalize what the contract accepts");
+    }
+
+    /// Tells the operator of a rollup what validator `i` saw since the last time.
+    fn inform(&self, i: usize, operator: &mut Operator, chain: Chain) {
+        let validator = self.validators[i].as_ref().expect("running");
+        let base = validator.bases[chain.index()].as_ref().expect("a member");
+        let merges = validator.merger.owed(chain).into_iter().map(|(height, (_, merge))| {
+            (height, Merge::decode(merge).expect("encoded by this validator"))
+        });
+        operator.learn(base.feed(), merges);
     }
 
     async fn channel(&self, i: usize, channel: u64) -> (Sender, Receiver) {

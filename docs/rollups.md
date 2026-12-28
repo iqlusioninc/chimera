@@ -1,6 +1,7 @@
 # Merges between rollups
 
-**Status:** a design. Nothing of it is built. The rules of the L1 contract are [proven in Lean](#what-was-checked) for runs of any length.
+**Status:** a prototype. Two rollups and the L1 contract [run in a simulation](#what-is-built), with a stand-in for the validity proofs. There is no
+real L1 yet. The rules of the contract are [proven in Lean](#what-was-checked) for runs of any length.
 
 Two rollups with their own sequencers settle on the same L1. Can a program run on both, or on neither, without a bridge that
 sends messages back and forth, and can users know the result before the L1 does?
@@ -75,7 +76,9 @@ Each of them is needed. [Without it](#what-was-checked), something breaks.
 The last two are easy to miss, because they are not about the merge itself. Rollups often let users leave with their last
 proven state if the sequencer is gone. That code has to know about merges.
 
-For the third rule, the proof of a batch has to say which outcomes it applied, and the contract compares them with its own. A rollup that waits for the L1
+For the third rule, the proof of a batch has to say which outcomes it applied, and the contract compares them with its own. Each outcome is in a hash chain, so
+that is one comparison, however many there are. It matters for batches without any merge, too: the first outcome has to follow the right start of the chain,
+or else someone who leaves a dead rollup can make it one that no merge fits to. A rollup that waits for the L1
 passes this if it goes by an L1 block that is still on the chain, and never by its own clock.
 
 A rollup that joined can always unlock without its partner: it proves its join, waits for the deadline, and proves one more batch.
@@ -163,8 +166,11 @@ This assumes:
 - **The committees run Chimera's voting rules,** with no more faulty members than those allow. Only the right column needs this.
 - **Tokens only cross between the rollups in merges.** New deposits are not in the model.
 
-It does not say how long anything takes, or that rollups prove in time. The program itself is covered by the [merge theorems](../proofs/README.md#merges-merge). Nothing compares this
-model with the one below, or with real code, since there is none.
+It does not say how long anything takes, or that rollups prove in time. The program itself is covered by the [merge theorems](../proofs/README.md#merges-merge).
+
+CI compares the model with the contract that is [built](#what-is-built): 160 random runs of two rollups, with about 41,000 calls. Some have reorgs, faulty committees that
+confirm two outcomes, missed deadlines, or a rollup that dies. After every call, both have to agree on all outcomes, bridges, payments and
+proven accounts. Nothing compares this model with the one below.
 
 ### Model check
 
@@ -210,17 +216,55 @@ It only covers one token and two merges, at most one reorg, and one time that a 
 three. It leaves out what cannot matter, such as when exactly the L1 pays. We compared it with a search that does not, in 7 short runs, also with
 broken rules. Both could reach the same outcomes. With reorgs, that search is too slow for more than 2 blocks.
 
+## What is built
+
+[`rollup.rs`](../crates/merge/src/rollup.rs) has the contract, and an operator that posts and proves the blocks of a rollup. The validators in `crates/merge` run
+as sequencers of a rollup if their setup names an L1.
+
+```sh
+cargo run --release -p chimera-merge --example settle
+```
+
+Alice sends tokens to Bob on the other rollup, who withdraws them. The committees have four members each and share two. The L1 makes a block every 12 seconds:
+
+| Seconds after the request | Both shared sequencers vote | One of them does not |
+| --- | --- | --- |
+| 0.4 | Alice's tokens are locked. | Alice's tokens are locked. |
+| 0.9 | **Bob has them on rollup B.** | |
+| 1.1 | Bob withdraws them. | |
+| 12.0 | The L1 runs the merge and pays Bob. | The L1 has a proof of the join. |
+| 72.0 | | The deadline passes. |
+| 72.4 | | **Alice can use them again.** |
+
+These are times on a simulated network with 40 ms between any two sequencers. **Proofs take no time here,** and real ones would add to everything from 12.0 on.
+
+- **A proof** is a value that only this module can make, by running the blocks or the merge that it is about. The contract gets commitments, and never sees an account.
+- **A certificate** for an outcome is a finalized block of either rollup that went on from it. So a committee that is faulty beyond its limits can also
+  break what the other one confirmed, but not the bridges. Blocks say whether an outcome came from the lane or from the L1, because the latter shows nothing about the committees.
+- **To withdraw,** a user pays a reserved account, and the L1 pays them once that is proven.
+- **If the L1 decides first,** the next block applies that, and validators do not vote for blocks that contradict it.
+
+What is missing:
+
+- **Undoing blocks after a missed deadline.** If a confirmed merge does not run in time, validators do not vote for more blocks on it, but they cannot give up finalized ones. The
+  rollup stops then, and its users have to leave with what is proven. Only the random runs, which have no network, go back and continue.
+- **Reorgs of the L1** for running validators. Again, only the random runs have them.
+- **Deposits.** All tokens are there from the start.
+- **Rollups with an EVM** were not tried. Withdrawing from contracts, and Ethereum transactions that withdraw, do not exist.
+- **Publishing the data.** The contract has all merges, as if from blobs, but nobody checks that batches are published.
+- Fees for whoever runs a merge, and limits on how much one can move.
+
 ## Building it
 
 1. **A model of the contract in Lean.** Done.
 2. **The contract,** with a stand-in for the proofs, and two small rollups that run the present state machine. Their committees run the present
-   lane. Tests replay random runs against the model.
+   lane. Tests replay random runs against the model. Done, except for what is [missing](#what-is-built).
 3. **`resolve` in a zkVM.** It is a pure function already, but the EVM adapter would run in there, too. This decides how large merges can be.
 4. **A real rollup.** Joins and outcomes can be a predeployed contract for a start, like today's [system contract](contract-calls.md). Locks have to be in
    the state transition.
 5. **The bridge,** and leaving a dead rollup.
 
-Step 2 shows whether this is worth it, and needs no partner. Step 4 does.
+Step 3 shows how long a deadline has to be. Step 4 needs a partner.
 
 ## Open questions
 

@@ -543,6 +543,7 @@ fn blocks_show_what_the_chain_told() {
         lane_height: 0,
         lane_tip: Digest::from([0; 32]),
         yielded: false,
+        from_l1: false,
         transfers: vec![],
         calls: vec![],
         ethereum: vec![],

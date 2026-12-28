@@ -1,4 +1,5 @@
 import Rollup.Main
+import Rollup.Exec
 import Rollup.Examples
 
 -- The build prints the axioms behind each result. Only Lean's standard ones may appear.
@@ -13,6 +14,7 @@ import Rollup.Examples
 #print axioms Rollup.can_run
 #print axioms Rollup.committees_agree
 #print axioms Rollup.merge_is_atomic
+#print axioms Rollup.exec_sound
 #print axioms Rollup.Examples.one
 #print axioms Rollup.Examples.confirmed_early
 #print axioms Rollup.Examples.unchecked_cannot_pay

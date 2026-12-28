@@ -252,6 +252,7 @@ impl Network {
             merge_timeout: Duration::from_millis(self.merge_timeout_ms),
             patience: Duration::from_millis(self.patience_ms),
             give_up: Duration::from_millis(self.give_up_ms),
+            l1: None,
             checkpoint: self.checkpoint_blocks,
         })
     }

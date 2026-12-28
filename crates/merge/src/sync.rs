@@ -313,6 +313,7 @@ mod tests {
             lane_height: 0,
             lane_tip: Digest::from([0; 32]),
             yielded: false,
+            from_l1: false,
             transfers: vec![],
             calls: vec![],
             ethereum: vec![],
@@ -411,6 +412,7 @@ mod tests {
             lane_height: 0,
             lane_tip: Digest::from([0; 32]),
             yielded: false,
+            from_l1: false,
             state: None,
         };
         assert_eq!(tip.header(), good.manifest.headers[1]);

@@ -25,6 +25,8 @@
 //! partner can lie about its own accounts but cannot mint the other chain's asset, or return more
 //! of it than went there.
 //!
+//! Two rollups on the same L1 can use all of this, see [`rollup`].
+//!
 //! [`Validator`](validator::Validator) runs on any Commonware runtime and network. [`sim`] runs
 //! a whole network in one process, and the `chimera-node` crate runs real ones.
 
@@ -35,6 +37,9 @@ pub mod eth;
 pub mod evm;
 pub mod market;
 pub mod merger;
+pub mod rollup;
+#[cfg(test)]
+mod settling;
 pub mod sim;
 pub mod simulate;
 pub mod state;

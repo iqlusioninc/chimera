@@ -1,7 +1,7 @@
 //! Model checks for `docs/rollups.md`: merges between two rollups that settle on the same L1.
 //! Here rollups always wait for the L1. The proofs in `proofs/Rollup` also cover those that go on once a merge is confirmed.
 //!
-//! This is a model of a proposal. Nothing in this crate implements it.
+//! This is a model of a proposal. `src/rollup.rs` is a prototype, which differs in how a batch says what it applied.
 //!
 //! Alice has a token on rollup A. A merge moves it to Bob on rollup B. Anybody can put anything that the
 //! contract accepts into the next L1 block, in any order, or leave it out. The L1 may also drop its last blocks, and
