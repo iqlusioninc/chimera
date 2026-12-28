@@ -256,6 +256,8 @@ mod tests {
             (0..7, 4..11, 0),
             (0..7, 3..10, 1),
             (0..5, 3..7, 0),
+            (0..4, 0..7, 0),
+            (0..7, 3..7, 1),
         ] {
             let n = a.end.max(b.end);
             let g = Graph::with_few_shared(a, b, survives).unwrap();

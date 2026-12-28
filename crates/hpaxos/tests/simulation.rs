@@ -326,6 +326,59 @@ fn few_shared_validators_agree_and_decide() {
     assert!(committed > 15, "only {committed} runs committed");
 }
 
+/// Votes arrive one after the other. The last ones that count have to include enough shared validators,
+/// even though the votes before them did.
+#[test]
+fn few_shared_validators_all_confirm_a_decision() {
+    let graph = Graph::with_few_shared(0..4, 2..6, 0).unwrap();
+    for (value, order, needs) in [
+        (ABORT, [0, 1, 2, 3, 4, 5], 3),
+        (ABORT + 1, [0, 1, 2, 3, 4, 5], 4),
+        (ABORT + 1, [2, 3, 0, 1, 4, 5], 3),
+    ] {
+        let mut dag = Dag::new(graph.clone()).aborting(ABORT);
+        let ballot = Ballot { round: 1, value };
+        dag.insert(Message { id: 0, signer: 0, body: Body::Proposal(ballot), refs: vec![] })
+            .unwrap();
+        let (mut last, mut confirmed) = (vec![0], 0);
+        for layer in 1..=4 {
+            let mut votes = vec![];
+            for signer in order {
+                let id = 10 * layer + signer as D;
+                let vote = Message { id, signer, body: Body::Vote, refs: last.clone() };
+                let info = dag.insert(vote).unwrap();
+                confirmed += usize::from(info.depth[0] >= graph.max_depth(Chain::A));
+                votes.push(id);
+                assert_eq!(dag.decision(Chain::A).is_some(), confirmed >= needs, "{value} {id}");
+            }
+            votes.sort_unstable();
+            last = votes;
+        }
+        assert!(confirmed >= needs);
+    }
+}
+
+/// So do the votes before the last ones.
+#[test]
+fn few_shared_validators_all_support_each_step() {
+    let graph = Graph::with_few_shared(0..4, 2..6, 0).unwrap();
+    let next = |value, voters: usize| {
+        let mut dag = Dag::new(graph.clone()).aborting(ABORT);
+        let ballot = Ballot { round: 1, value };
+        dag.insert(Message { id: 0, signer: 0, body: Body::Proposal(ballot), refs: vec![] })
+            .unwrap();
+        for signer in 0..voters {
+            let id = 1 + signer as D;
+            dag.insert(Message { id, signer, body: Body::Vote, refs: vec![0] }).unwrap();
+        }
+        let refs = (0..=voters as D).collect();
+        dag.insert(Message { id: 9, signer: 0, body: Body::Vote, refs }).is_ok()
+    };
+    // Validators 2 and 3 are shared. A second vote is only valid if it proves something new.
+    assert_eq!([2, 3, 4].map(|voters| next(ABORT, voters)), [false, true, true]);
+    assert_eq!([2, 3, 4].map(|voters| next(ABORT + 1, voters)), [false, false, true]);
+}
+
 /// A chain's usual quorum aborts without its partner, but does nothing else.
 #[test]
 fn few_shared_validators_let_a_chain_abort_alone() {
