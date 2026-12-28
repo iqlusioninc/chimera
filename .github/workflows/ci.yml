@@ -17,6 +17,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets
       - run: cargo doc --locked --workspace --no-deps
+      # What a zkVM needs, without the node.
+      - run: cargo clippy --locked -p chimera-merge --lib --no-default-features --features std
       - run: |
           curl -sSfL -o "$RUNNER_TEMP/solc" https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.9.0+commit.e1c1dafd
           echo "6e88607e4b42b2bf5094d2e4722c2b0f00da68221887f2a65ceaec6e68e1e08c  $RUNNER_TEMP/solc" | sha256sum -c
@@ -37,6 +39,26 @@ jobs:
           npm ci --ignore-scripts --prefix crates/node/tests/wallets
           crates/node/tests/wallets/run.sh target/debug/chimera-node
           crates/node/tests/wallets/run.sh target/debug/chimera-node 22000 both
+  zk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: |
+          mkdir "$RUNNER_TEMP/succinct" "$RUNNER_TEMP/bin" "$RUNNER_TEMP/samples"
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o rust.tar.gz https://github.com/succinctlabs/rust/releases/download/succinct-1.100.1-64bit/rust-toolchain-x86_64-unknown-linux-gnu.tar.gz
+          curl -sSfL -o prove.tar.gz https://github.com/succinctlabs/sp1/releases/download/v6.10.0/cargo_prove_v6.10.0_linux_amd64.tar.gz
+          printf '%s\n' "3177f1ad2f5d8fe2e6191a89f5d2a7e34086454a044e4bc0a522214381057dd6  rust.tar.gz" "10394a834a0ab325b3736a74d0b7087274f2c6a66e2b38f96ecf3e9ecdf9e7b5  prove.tar.gz" | sha256sum -c
+          tar xzf rust.tar.gz -C succinct && tar xzf prove.tar.gz -C bin && rm rust.tar.gz
+          rustup toolchain link succinct "$RUNNER_TEMP/succinct"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: CHIMERA_ZK_DIR="$RUNNER_TEMP/samples" cargo test --locked -p chimera-merge --lib a_zkvm_gets_the_same_result
+      - run: cd zk/merge && cargo prove build --locked
+      - run: |
+          cd zk/prove
+          cargo run --release --locked -- run ../merge/target/elf-compilation/riscv64im-succinct-zkvm-elf/release/chimera-zk-merge "$RUNNER_TEMP/samples" pay-1 pay-8 pay-32 call-1
   proofs:
     runs-on: ubuntu-latest
     steps:

@@ -36,8 +36,7 @@ const HALF_ORDER: [u8; 32] = [
     0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
 ];
 
-/// Addresses and storage that a transaction announces, see EIP-2930.
-pub type AccessList = Vec<(Address, Vec<[u8; 32]>)>;
+pub use crate::evm::AccessList;
 
 /// A signed transaction of type 0 (with a chain id), 1 or 2.
 #[derive(Clone, Debug, PartialEq, Eq)]

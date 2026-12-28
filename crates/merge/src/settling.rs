@@ -553,6 +553,11 @@ impl World {
         let missing = self.contract.settle(&merge, None, &certificate);
         if merge != Merge::Skip {
             assert!(missing.is_err(), "needs a proof");
+            let effect = &**effect.as_ref().expect("runs");
+            let other = self.next_wrong(effect);
+            let refusal = self.contract.settle(&merge, Some(&Proof::of(other)), &certificate);
+            let certified = missing != Err(Refusal::Uncertified);
+            assert_eq!(refusal == Err(Refusal::Malformed), certified, "a proof of another merge");
         }
         let result = match missing {
             Ok(()) => Ok(()),
@@ -583,6 +588,18 @@ impl World {
                 self.record(asset, "U", &input, Some(result.is_ok()));
             }
         }
+    }
+
+    /// What another merge does.
+    fn next_wrong(&mut self, effect: &Effect) -> Effect {
+        let mut other = effect.clone();
+        let i = self.r.random_range(0..2);
+        match self.r.random_range(0..3) {
+            0 => other.joins[i] = Sha256::hash(&[b"another join"]),
+            1 => other.blocks[i].0 += 1,
+            _ => other.blocks[i].1 += 1,
+        }
+        other
     }
 
     fn tick(&mut self) {

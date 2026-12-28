@@ -8,6 +8,7 @@ use crate::{
     },
     eth::{Origin, Past, tests::wallet},
     evm::{Address, Call, Data, MARKET, SYSTEM, address, stored},
+    joint::{Effect, run},
     market::{self, Slot},
     merger::tests::{merge_with, resolve_all},
     state::{Refusal, State},
@@ -1042,4 +1043,59 @@ fn random_code(r: &mut StdRng, addresses: &[Address; 3]) -> Bytes {
     }
     code.push(0);
     code.into()
+}
+
+/// The program for the zkVM comes to the same result as the validators. With `CHIMERA_ZK_DIR`, this leaves
+/// its input there for some merges, to measure how long proofs take.
+#[test]
+fn a_zkvm_gets_the_same_result() {
+    let mut test = Test::new();
+    let me = user(1).id();
+    let pay = |nonce| {
+        let ops = vec![
+            Op::Cross { asset: A, to: B, from: me, payee: me, amount: 2 },
+            Op::Swap { chain: A, account: me, pays: A, amount: 3, at_least: 0 },
+        ];
+        Request { nonce, ..unsigned(ops, None, &[]) }
+    };
+    let sign = |program: Request| program.sign_rest(&[&user(1)], |_| false).unwrap();
+    let list = test.list(vec![test.contract(test.open, false, &[0])], vec![]);
+    let called = test.program(vec![call(me, test.open, 0, add(7))], list);
+    let payments = |count| (0..count).map(|nonce| sign(pay(nonce))).collect::<Vec<_>>();
+    let samples = [
+        ("pay-1", payments(1)),
+        ("pay-8", payments(8)),
+        ("pay-32", payments(32)),
+        ("call-1", vec![called]),
+    ];
+    for (name, mut programs) in samples {
+        programs.sort_by_key(Request::rank);
+        let mut states = test.chains.states.clone();
+        let [a, b] =
+            [A, B].map(|chain| states[chain as usize].join(chain, programs.clone()).unwrap());
+        let (joins, blocks) = ([&a, &b], [(5, 1000), (6, 1001)]);
+        let effect = Effect::new(joins, blocks).unwrap();
+        assert!(run(joins, blocks).outcomes.values().all(|outcome| outcome.ran), "{name}");
+        for asset in 0..2 {
+            let sum = |pick: fn(&(u64, u64)) -> u64| -> u64 {
+                effect.moves.iter().map(|moves| pick(&moves[asset])).sum()
+            };
+            assert_eq!(sum(|x| x.0), sum(|x| x.1));
+        }
+        let input = Effect::input(joins, blocks);
+        assert_eq!(Effect::prove(&input), Some(effect.clone()));
+        assert_eq!(Effect::prove(&input[1..]), None);
+        // A join that locks more than its programs touch is malformed.
+        let mut more = a.clone();
+        more.locked.push((Slot::Native(UserId::wallet([0xff; 20])), 5));
+        more.locked.sort();
+        assert_eq!(Effect::new([&more, &b], blocks), None);
+        assert_eq!(Effect::new([&b, &a], blocks), None);
+        assert_eq!(effect.encode().len(), 160);
+        if let Some(dir) = std::env::var_os("CHIMERA_ZK_DIR") {
+            let path = std::path::Path::new(&dir);
+            std::fs::write(path.join(name), input).unwrap();
+            std::fs::write(path.join(format!("{name}.out")), effect.encode()).unwrap();
+        }
+    }
 }

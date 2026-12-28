@@ -1,7 +1,8 @@
 //! The lane application: decides what goes into merged blocks and what they do.
 use crate::{
-    calls::{Called, Calls, Failure, Site, Words, World},
-    demand, market,
+    calls::{Failure, Words},
+    demand,
+    joint::{self, dropped},
     state::State,
     tx::{
         Asset, Claim, Exit, Item, Join, MAX_ITEMS, Mark, Merge, Report, Request, Scheme, View,
@@ -20,40 +21,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+pub use crate::joint::{Outcome, Resolution};
+
 /// Largest merged block or claim.
-pub const MAX_PAYLOAD: usize = 3 * 1024 * 1024;
+pub const MAX_PAYLOAD: usize = crate::tx::MAX_PAYLOAD;
 /// Largest [`Item`]. A report has a certificate and may contain a merged block.
 pub const MAX_ITEM: usize = MAX_PAYLOAD + 1024 * 1024;
-
-/// What a merged block did with a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Outcome {
-    /// Whether it took effect.
-    pub ran: bool,
-    /// Why it had no effect, if both chains joined it.
-    pub failure: Option<Failure>,
-    /// When it expires. A chain may not have joined it, but has to know how long to remember it.
-    pub expires: u64,
-}
-
-/// The effect of a merged block.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Resolution {
-    /// Whether it closes the open join of chain A and of chain B.
-    pub closes: [bool; 2],
-    /// The requests it settles. Programs that only one chain joined
-    /// are missing, also after an abort, unless that chain gives up on them. They can run later.
-    pub outcomes: BTreeMap<Digest, Outcome>,
-    /// New values of what the joins had locked. Empty after an abort.
-    pub writes: View,
-    /// The same for words of contracts.
-    pub words: Words,
-    /// Calls that took effect, in order.
-    pub calls: Vec<Called>,
-    /// Whether nobody knows from it what the chains had joined. Then each chain settles the programs
-    /// of its own join, and does not use the number of a join that it did not make.
-    pub skips: bool,
-}
 
 /// Executed merges after which a missed program is forgotten, unless it was missed again.
 const KEEP_MISSED: u64 = 8;
@@ -688,72 +661,27 @@ fn verify_merge(merge: &Merge, verifiers: &[Scheme; 2]) -> bool {
 /// Runs a verified merge. Pure, so every validator of both chains gets the same result without
 /// holding the other chain's state.
 pub(crate) fn resolve(merge: &Merge) -> Resolution {
-    let mut outcomes = BTreeMap::new();
-    let dropped = |request: &Request| {
-        (request.id(), Outcome { ran: false, failure: None, expires: request.expires })
+    let nothing = Resolution {
+        closes: [true; 2],
+        outcomes: BTreeMap::new(),
+        writes: View::new(),
+        words: Words::new(),
+        calls: vec![],
+        skips: false,
     };
-    let (mut words, mut calls) = (Words::new(), Vec::new());
-    let (a, b) = match merge {
-        Merge::Execute { a, b } => (a, b),
+    match merge {
+        Merge::Execute { a, b } => {
+            let joins = [a, b].map(|claim| claim.join().expect("verified"));
+            joint::run(joins, [a, b].map(|claim| (claim.block.height, claim.block.time)))
+        }
         Merge::Abort(claim) => {
             let programs = &claim.join().expect("verified").programs;
-            outcomes.extend(programs.iter().filter(|p| p.last).map(|p| dropped(&p.request)));
+            let dropped = programs.iter().filter(|p| p.last).map(|p| dropped(&p.request));
             let closes = [Asset::A, Asset::B].map(|chain| chain == claim.chain());
-            let writes = View::new();
-            return Resolution { closes, outcomes, writes, words, calls, skips: false };
+            Resolution { closes, outcomes: dropped.collect(), ..nothing }
         }
-        Merge::Skip => {
-            let (closes, writes) = ([true; 2], View::new());
-            return Resolution { closes, outcomes, writes, words, calls, skips: true };
-        }
-    };
-    let sites = [a, b].map(|claim| {
-        let (join, block) = (claim.join().expect("verified"), &claim.block);
-        let Join { version, chain_id, .. } = *join;
-        Site { version, chain_id, height: block.height, time: block.time }
-    });
-    let joins = [a, b].map(|claim| claim.join().expect("verified"));
-    let mut codes = BTreeMap::new();
-    let mut writes: View = View::new();
-    for (chain, join) in [Asset::A, Asset::B].into_iter().zip(joins) {
-        writes.extend(join.locked.iter().map(|(slot, value)| ((chain, slot.clone()), *value)));
-        for contract in &join.contracts {
-            codes.insert((chain, contract.address), contract.code.clone());
-            let loaded = contract.words.iter();
-            words.extend(loaded.map(|(place, word)| ((chain, contract.address, *place), *word)));
-        }
+        Merge::Skip => Resolution { skips: true, ..nothing },
     }
-    let mut world = World { chains: sites, words, codes };
-    let [ours, theirs] =
-        joins.map(|j| j.programs.iter().map(|p| (p.request.id(), p)).collect::<BTreeMap<_, _>>());
-    // Both joins have the same order, so it does not matter which one this follows.
-    for program in &joins[0].programs {
-        let id = program.request.id();
-        if theirs.contains_key(&id) {
-            // It only sees what it listed itself, whatever other programs there are.
-            let request = &program.request;
-            let own = request.footprint().into_iter();
-            let own = own.map(|key| (key.clone(), writes[&key])).collect();
-            let mut run = Calls::new(&world, request);
-            let result = market::execute(&request.ops, &request.fills, own, Some(&mut run));
-            let Calls { words, done, .. } = run;
-            let failure = result.as_ref().err().copied();
-            let ran = failure.is_none();
-            outcomes.insert(id, Outcome { ran, failure, expires: request.expires });
-            if let Ok((own, _)) = result {
-                writes.extend(own);
-                world.words.extend(words);
-                calls.extend(done);
-            }
-        }
-    }
-    for (id, program) in ours.iter().chain(&theirs) {
-        if program.last && !outcomes.contains_key(id) {
-            outcomes.extend([dropped(&program.request)]);
-        }
-    }
-    let words = world.words;
-    Resolution { closes: [true; 2], outcomes, writes, words, calls, skips: false }
 }
 
 /// Whether the merge closes the next join of every chain that it closes one of, if so many are closed.

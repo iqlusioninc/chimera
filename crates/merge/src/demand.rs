@@ -2,10 +2,7 @@
 //!
 //! Blocks have no room for more joins or larger ones when many programs wait, so the best bids go first
 //! and the others wait. The minimum rises then, and falls again when there is room.
-use crate::{
-    base::JOIN_BODY,
-    tx::{Request, record},
-};
+use crate::tx::{JOIN_BODY, Request, record};
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, Read, Write};
 

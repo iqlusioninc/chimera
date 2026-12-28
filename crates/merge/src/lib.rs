@@ -30,28 +30,44 @@
 //! [`Validator`](validator::Validator) runs on any Commonware runtime and network. [`sim`] runs
 //! a whole network in one process, and the `chimera-node` crate runs real ones.
 
+// Without this feature, there is only what a zkVM needs to run a merge, see [`joint`].
+#![cfg_attr(not(feature = "node"), allow(dead_code, rustdoc::broken_intra_doc_links))]
+
+#[cfg(feature = "node")]
 pub mod base;
+#[cfg(feature = "node")]
+mod block;
 pub mod calls;
+#[cfg(feature = "node")]
 pub mod demand;
+#[cfg(feature = "node")]
 pub mod eth;
 pub mod evm;
+pub mod joint;
 pub mod market;
+#[cfg(feature = "node")]
 pub mod merger;
+#[cfg(feature = "node")]
 pub mod rollup;
-#[cfg(test)]
+#[cfg(all(test, feature = "node"))]
 mod settling;
+#[cfg(feature = "node")]
 pub mod sim;
+#[cfg(feature = "node")]
 pub mod simulate;
+#[cfg(feature = "node")]
 pub mod state;
+#[cfg(feature = "node")]
 pub mod sync;
-#[cfg(test)]
+#[cfg(all(test, feature = "node"))]
 mod trace;
 pub mod tx;
+#[cfg(feature = "node")]
 pub mod validator;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "node"))]
 mod across;
-#[cfg(test)]
+#[cfg(all(test, feature = "node"))]
 mod asked;
-#[cfg(test)]
+#[cfg(all(test, feature = "node"))]
 mod called;
