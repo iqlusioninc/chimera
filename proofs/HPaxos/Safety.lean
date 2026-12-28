@@ -77,9 +77,9 @@ theorem wf : WellFounded (fun a b : Ballot => a < b) := by
 
 end Ballot
 
-/-- Some quorum of `c` consists of validators with property `P`. -/
-def Quorate (G : Graph) (c : Chain) (P : Nat → Prop) : Prop :=
-  ∃ s : Validators, G.isQuorum c s = true ∧ ∀ i, s i = true → P i
+/-- Some quorum of `c` for value `v` consists of validators with property `P`. -/
+def Quorate (G : Graph) (c : Chain) (v : Nat) (P : Nat → Prop) : Prop :=
+  ∃ s : Validators, G.isQuorum c v s = true ∧ ∀ i, s i = true → P i
 
 /-- A set `W` of messages, what each one proves, and the rules relating them. `past x m` means
 that `m` references `x`, directly or not. -/
@@ -107,9 +107,9 @@ structure History (G : Graph) where
       G.connected c d' (caught m) = true ∧ bal z ≤ bal z' ∧ (bal z').value = (bal m).value
   depth_vote : ∀ {c m}, W m → 1 ≤ depth c m → vote m
   depth_one : ∀ {c m}, W m → 1 ≤ depth c m →
-    Quorate G c fun i => ∃ x, past x m ∧ signer x = i ∧ bal x = bal m ∧ fresh c x
+    Quorate G c (bal m).value fun i => ∃ x, past x m ∧ signer x = i ∧ bal x = bal m ∧ fresh c x
   depth_two : ∀ {c m}, W m → 2 ≤ depth c m →
-    Quorate G c fun i => ∃ x, past x m ∧ signer x = i ∧ bal x = bal m ∧ 1 ≤ depth c x
+    Quorate G c (bal m).value fun i => ∃ x, past x m ∧ signer x = i ∧ bal x = bal m ∧ 1 ≤ depth c x
 
 namespace History
 variable {G : Graph} (H : History G)
@@ -124,7 +124,7 @@ def Honest (F : Validators) : Prop :=
 
 /-- A quorum of `c` reached the deciding depth in ballot `b`. -/
 def Decides (c : Chain) (b : Ballot) : Prop :=
-  Quorate G c fun i => ∃ x, H.W x ∧ H.signer x = i ∧ H.bal x = b ∧ G.maxDepth c ≤ H.depth c x
+  Quorate G c b.value fun i => ∃ x, H.W x ∧ H.signer x = i ∧ H.bal x = b ∧ G.maxDepth c ≤ H.depth c x
 
 variable {H}
 
@@ -156,7 +156,7 @@ theorem attested_value_sticks (hG : G.Valid) {X : Chain} {S : Nat → Prop} {C :
       C (H.signer x) = false → H.Ordered x y)
     (hcaught : ∀ {w}, S w → ∀ i, H.caught w i = true → C i = true)
     (hconn : G.connected X X.other C = true)
-    (hq : Quorate G X fun i => ∃ x, S x ∧ H.signer x = i ∧ H.bal x = b ∧ 1 ≤ H.depth X x) :
+    (hq : Quorate G X b.value fun i => ∃ x, S x ∧ H.signer x = i ∧ H.bal x = b ∧ 1 ≤ H.depth X x) :
     ∀ z d, S z → 1 ≤ H.depth d z → b ≤ H.bal z → (H.bal z).value = b.value := by
   have hconn' : ∀ d, G.connected X d C = true := fun d => by
     by_cases h : d = X
@@ -171,9 +171,12 @@ theorem attested_value_sticks (hG : G.Valid) {X : Chain} {S : Nat → Prop} {C :
     intro z d hk hz hd hb
     rcases Ballot.le_def.mp hb with hlt | rfl
     case inr => rfl
+    -- Quorums of both chains for the same value need not meet.
+    by_cases hne : k.value = b.value
+    case pos => exact hne
     obtain ⟨s, hs, hsP⟩ := hq
     obtain ⟨t, ht, htP⟩ := H.depth_one (hSW hz) hd
-    obtain ⟨i, hi, hi', hiC⟩ := G.connected_intersect hG hs ht (hconn' d)
+    obtain ⟨i, hi, hi', hiC⟩ := G.connected_intersect hG (by rw [hk]; exact Ne.symm hne) hs ht (hconn' d)
     obtain ⟨x, hx, hxi, hxb, hxd⟩ := hsP i hi
     obtain ⟨w, hwz, hwi, hwb, hwf⟩ := htP i hi'
     have hw := hS hz hwz
@@ -242,6 +245,7 @@ theorem decided_value_sticks (hG : G.Valid) {F : Validators} (hF : H.Honest F) {
         have : d = X.other := by cases d <;> cases X <;> simp_all [Chain.other]
         subst this
         obtain ⟨r, hr, hrP⟩ := H.depth_two hx (by omega : 2 ≤ H.depth X x)
+        rw [hxb] at hr
         refine attested_value_sticks hG (S := fun u => H.past u y) (C := H.caught y)
           (H.closed hy) (fun a b => H.trans hy a b) ?_ ?_ hzc ?_ z _ hz hzd hle'
         · intro u v hu hv vu vv huv hc

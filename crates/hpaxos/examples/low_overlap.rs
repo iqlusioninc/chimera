@@ -33,8 +33,11 @@ const MOST: usize = 12;
 enum Value {
     Commit,
     Abort,
+    /// If an abort names what it releases, there is more than one.
+    OtherAbort,
 }
-use Value::{Abort, Commit};
+use Value::{Abort, Commit, OtherAbort};
+const VALUES: [Value; 3] = [Commit, Abort, OtherAbort];
 
 /// How many votes decide.
 #[derive(Clone, Copy)]
@@ -87,8 +90,8 @@ struct State {
     ballots: usize,
 }
 
-/// What votes decided: whether A committed, whether it aborted, and the same for B.
-type Decided = [[bool; 2]; 2];
+/// Which values the votes decided, for A and for B.
+type Decided = [[bool; 3]; 2];
 
 /// What the two chains wrote into their own blocks.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -117,7 +120,7 @@ impl Net {
         match self.rule {
             Rule::Commits(more) => {
                 own + shared >= self.members(chain) - self.faults(chain)
-                    && (value == Abort || shared >= more)
+                    && (value != Commit || shared >= more)
             }
             Rule::Boost(times) => {
                 let total = self.size[chain] + times * self.size[SHARED];
@@ -300,7 +303,7 @@ impl Run {
     fn close(&self, blocks: Blocks, decided: Decided) -> Vec<Blocks> {
         let mut out = Vec::new();
         for chain in [A, B].into_iter().filter(|c| blocks.closed[*c].is_none()) {
-            for value in [Commit, Abort] {
+            for value in VALUES {
                 // What the partner wrote always counts. After B gave up its say, nothing else does.
                 let follows = blocks.closed[1 - chain] == Some(value);
                 let told = decided[chain][value as usize] && !(chain == B && blocks.yielded);
@@ -335,13 +338,16 @@ impl Run {
     fn blocks(&self, decided: Decided) -> Result<bool, String> {
         let start = Blocks { closed: [None; 2], yielded: false };
         let all = self.reach(start, decided);
-        let differ = |b: &Blocks| {
-            b.closed == [Some(Commit), Some(Abort)] || b.closed == [Some(Abort), Some(Commit)]
-        };
-        if all.iter().any(differ) {
-            return Err("one chain commits, the other aborts".into());
+        let differ =
+            |b: &&Blocks| b.closed.iter().all(Option::is_some) && b.closed[A] != b.closed[B];
+        if let Some(blocks) = all.iter().find(differ) {
+            return Err(if blocks.closed.contains(&Some(Commit)) {
+                "one chain commits, the other aborts".into()
+            } else {
+                "the chains abort differently".into()
+            });
         }
-        let silent = [[false; 2]; 2];
+        let silent = [[false; 3]; 2];
         let done = |b: &Blocks| b.closed.iter().all(Option::is_some);
         Ok(all.iter().all(|b| self.reach(*b, silent).iter().any(done)))
     }
@@ -349,7 +355,7 @@ impl Run {
     fn broken(&self, decided: Decided) -> Option<String> {
         let chains = if self.captured { 1 } else { 2 };
         (0..chains)
-            .find(|c| decided[*c] == [true; 2])
+            .find(|c| decided[*c].iter().filter(|d| **d).count() > 1)
             .map(|c| format!("chain {} contradicts itself", ["A", "B"][c]))
     }
 
@@ -370,8 +376,7 @@ impl Run {
             }
             if !self.net.enough(A, value, own.len(), there) {
                 if value == Commit { alone.stuck_late += 1 } else { alone.stuck_early += 1 }
-            } else if !self.captured
-                && self.decided(s, B, if value == Commit { Abort } else { Commit })
+            } else if !self.captured && VALUES.iter().any(|v| *v != value && self.decided(s, B, *v))
             {
                 alone.wrong += 1;
             }
@@ -386,7 +391,7 @@ impl Run {
         let mut outcomes = BTreeSet::new();
         while let Some(s) = todo.pop() {
             found.states += 1;
-            let decided = [A, B].map(|chain| [Commit, Abort].map(|v| self.decided(&s, chain, v)));
+            let decided = [A, B].map(|chain| VALUES.map(|v| self.decided(&s, chain, v)));
             if outcomes.insert(decided) {
                 found.commits |= decided[A][0];
                 found.aborts |= decided[A][1];
@@ -432,6 +437,8 @@ struct Case {
     exit: Exit,
     captured: bool,
     early: bool,
+    /// How many different aborts there are.
+    aborts: usize,
     expect: Expect,
 }
 
@@ -447,8 +454,9 @@ impl Case {
     fn run(&self) -> (Findings, Expect) {
         let n = self.net.ballots;
         let mut all = Findings { together: true, ..Default::default() };
-        for bits in 0..1u32 << n {
-            let values = (0..n).map(|b| if bits >> b & 1 == 1 { Commit } else { Abort }).collect();
+        let kinds = 1 + self.aborts;
+        for which in 0..kinds.pow(n as u32) {
+            let values = (0..n).map(|b| VALUES[which / kinds.pow(b as u32) % kinds]).collect();
             let Self { net, exit, captured, early, .. } = *self;
             let found = Run { net, values, exit, captured, early }.check();
             all.states += found.states;
@@ -481,6 +489,7 @@ fn cases() -> Vec<Case> {
         exit: Exit::Yield,
         captured: false,
         early: false,
+        aborts: 1,
         expect,
     };
     let captured =
@@ -501,6 +510,14 @@ fn cases() -> Vec<Case> {
         case("4 of 7 shared, one too few", net([3, 3, 4], [1, 1, 1], more(3), 2), Breaks),
         case("3 of 4 shared, one lies", net([1, 1, 3], [0, 0, 1], more(3), 3), Waits),
         case("same, with today's rule", net([1, 1, 3], [0, 0, 1], more(0), 2), Breaks),
+        Case {
+            aborts: 2,
+            ..case("half shared, two aborts", net([2, 2, 2], [0, 0, 0], more(2), 3), Breaks)
+        },
+        Case {
+            aborts: 2,
+            ..case("today, two aborts", net([1, 1, 3], [1, 1, 0], more(0), 3), Free)
+        },
         // Ways out.
         Case {
             exit: Exit::Never,

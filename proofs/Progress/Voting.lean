@@ -273,7 +273,7 @@ theorem must_vote (hme : ∃ c, G.mem c me = true) (p : Proper G me a) (u : Upto
     (l : Led X m b old a.node.dag) (v : Votes X me b old a) (hq : ∃ q ∈ a.node.dag, q.msg = m)
     (hpoll : a.poll G me b.round = none) :
     ∃ e ∈ a.node.dag, Own me e ∧ e.info.ballot = b ∧ ∀ c k, 1 ≤ k →
-      k ≤ depthIn G G.maxDepth c (a.node.dag.filter (·.info.ballot == b)) →
+      k ≤ depthIn G G.maxDepth c b.value (a.node.dag.filter (·.info.ballot == b)) →
       k ≤ e.info.depth.get c := by
   obtain ⟨q, hq, hqm⟩ := hq
   have hqb := ballot_of_proposal p.sound.built hq (hqm ▸ l.body)
@@ -318,11 +318,12 @@ theorem must_vote (hme : ∃ c, G.mem c me = true) (p : Proper G me a) (u : Upto
 end
 
 /-- Enough validators at every level give a vote that depth. -/
-theorem depth_of_quorums {d : DagState} {H : Validators} (hH : G.isQuorum X H = true) {b : Ballot}
+theorem depth_of_quorums {d : DagState} {H : Validators} {b : Ballot}
+    (hH : G.isQuorum X b.value H = true)
     {k : Nat} (hk : 1 ≤ k) (hD : k ≤ G.maxDepth X)
     (h : ∀ j, 1 ≤ j → j ≤ k → ∀ i, H i = true →
       ∃ e ∈ d, e.msg.signer = i ∧ e.info.ballot = b ∧ counts X j e = true) :
-    k ≤ depthIn G G.maxDepth X (d.filter (·.info.ballot == b)) := by
+    k ≤ depthIn G G.maxDepth X b.value (d.filter (·.info.ballot == b)) := by
   refine (depthIn_iff hk).mpr ⟨hD, fun j h1 h2 => ?_⟩
   refine ⟨signersOf ((d.filter (·.info.ballot == b)).filter (counts X j)), ?_, fun i => ?_⟩
   · refine quorum_mono (fun i hi => ?_) hH

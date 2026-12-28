@@ -343,7 +343,7 @@ noncomputable def history (h : Built G D d) (h' : Built G D d') (hc : Consistent
     rw [hs.depth] at hd
     obtain ⟨-, -, hj⟩ := ((hI.spec e he).depth c 1 (Nat.le_refl 1)).mp hd
     obtain ⟨s, hs', hsi⟩ := hj 1 (Nat.le_refl 1) (Nat.le_refl 1)
-    refine ⟨s, hs', fun i hi => ?_⟩
+    refine ⟨s, by rw [hs.ballot]; exact hs', fun i hi => ?_⟩
     obtain ⟨x, ⟨hx, hxh, hxe⟩, sx, bx, cx⟩ := (hsi i).mp hi
     have ex := (hall x hx).2
     refine ⟨x.msg.id, ⟨(hs.history _).mpr hxh, hxe⟩, (congrArg Msg.signer ex.msg).trans sx, ?_, ?_⟩
@@ -355,7 +355,7 @@ noncomputable def history (h : Built G D d) (h' : Built G D d') (hc : Consistent
     rw [hs.depth] at hd
     obtain ⟨-, -, hj⟩ := ((hI.spec e he).depth c 2 (by omega)).mp hd
     obtain ⟨s, hs', hsi⟩ := hj 2 (by omega) (Nat.le_refl 2)
-    refine ⟨s, hs', fun i hi => ?_⟩
+    refine ⟨s, by rw [hs.ballot]; exact hs', fun i hi => ?_⟩
     obtain ⟨x, ⟨hx, hxh, hxe⟩, sx, bx, cx⟩ := (hsi i).mp hi
     have ex := (hall x hx).2
     refine ⟨x.msg.id, ⟨(hs.history _).mpr hxh, hxe⟩, (congrArg Msg.signer ex.msg).trans sx, ?_, ?_⟩
@@ -368,7 +368,7 @@ end Join
 
 /-- A quorum of `c` in `d` reached depth `D c` in ballot `b`. -/
 def Decision (G : Graph) (D : Chain → Nat) (c : Chain) (d : DagState) (b : Ballot) : Prop :=
-  ∃ s : Validators, G.isQuorum c s = true ∧ ∀ i, s i = true →
+  ∃ s : Validators, G.isQuorum c b.value s = true ∧ ∀ i, s i = true →
     ∃ x ∈ d, x.msg.signer = i ∧ x.info.ballot = b ∧ D c ≤ x.info.depth.get c
 
 theorem run_spec (G : Graph) (D : Chain → Nat) (ms : List Msg) :

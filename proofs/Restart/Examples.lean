@@ -61,11 +61,9 @@ theorem digest_ideal : IdealDigest digest := by
 
 /-! ## Losing the log -/
 
-def G : Graph where
-  N := 5
-  mem
-    | .A => fun i => decide (i ≤ 3)
-    | .B => fun i => decide (1 ≤ i ∧ i ≤ 4)
+def G : Graph := .plain 5 fun
+  | .A => fun i => decide (i ≤ 3)
+  | .B => fun i => decide (1 ≤ i ∧ i ≤ 4)
 
 def proposal (id value : Nat) : Msg := ⟨id, 0, some ⟨value, value⟩, []⟩
 

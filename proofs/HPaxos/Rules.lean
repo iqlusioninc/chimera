@@ -235,13 +235,13 @@ structure Spec (G : Graph) (D : Chain → Nat) (P : Entry → Prop) (e : Entry) 
       (∀ z', P z' → Binds G c e.info.caught z' → z'.info.ballot ≤ z.info.ballot) ∧
       z.info.ballot.value = e.info.ballot.value)
   depth : ∀ c k, 1 ≤ k → (k ≤ e.info.depth.get c ↔ e.isVote = true ∧ k ≤ D c ∧
-    ∀ j, 1 ≤ j → j ≤ k → ∃ s : Validators, G.isQuorum c s = true ∧ ∀ i, s i = true ↔
-      ∃ x, P x ∧ x.msg.signer = i ∧ x.info.ballot = e.info.ballot ∧ counts c j x = true)
+    ∀ j, 1 ≤ j → j ≤ k → ∃ s : Validators, G.isQuorum c e.info.ballot.value s = true ∧
+      ∀ i, s i = true ↔ ∃ x, P x ∧ x.msg.signer = i ∧ x.info.ballot = e.info.ballot ∧ counts c j x = true)
 
 theorem depthIn_iff {G : Graph} {D : Chain → Nat} {c : Chain} {past : List Entry} {b : Ballot}
     {k : Nat} (hk : 1 ≤ k) :
-    k ≤ depthIn G D c (past.filter (·.info.ballot == b)) ↔ k ≤ D c ∧
-      ∀ j, 1 ≤ j → j ≤ k → ∃ s : Validators, G.isQuorum c s = true ∧ ∀ i, s i = true ↔
+    k ≤ depthIn G D c b.value (past.filter (·.info.ballot == b)) ↔ k ≤ D c ∧
+      ∀ j, 1 ≤ j → j ≤ k → ∃ s : Validators, G.isQuorum c b.value s = true ∧ ∀ i, s i = true ↔
         ∃ x, x ∈ past ∧ x.msg.signer = i ∧ x.info.ballot = b ∧ counts c j x = true := by
   rw [depthIn, takeWhile_range _ _ _ hk]
   have h : ∀ j i, signersOf ((past.filter (·.info.ballot == b)).filter (counts c j)) i = true ↔
