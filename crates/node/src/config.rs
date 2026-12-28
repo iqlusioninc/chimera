@@ -254,6 +254,7 @@ impl Network {
             give_up: Duration::from_millis(self.give_up_ms),
             l1: None,
             checkpoint: self.checkpoint_blocks,
+            max_open: u64::MAX,
         })
     }
 }

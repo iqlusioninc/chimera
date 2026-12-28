@@ -58,6 +58,10 @@ pub struct Setup {
     /// Base chain blocks from one state commitment to the next. Must be positive. Validators that
     /// miss more than twice as many skip them with a state sync.
     pub checkpoint: u64,
+    /// How many blocks a rollup makes at most on top of a merge that the L1 has not decided. Then it waits
+    /// for the L1. It joins no more merges after half of that. Validators have to keep all these blocks, and
+    /// a missed deadline undoes them. Should be much more than it makes until the deadline.
+    pub max_open: u64,
 }
 
 impl Setup {
@@ -123,6 +127,9 @@ impl Setup {
             hasher.update(&(state.len() as u64).to_be_bytes()).update(&state);
         }
         hasher.update(&self.checkpoint.to_be_bytes());
+        if self.l1.is_some() {
+            hasher.update(&self.max_open.to_be_bytes());
+        }
         if self.graph.needed() > 0 {
             hasher.update(&(self.graph.needed() as u64).to_be_bytes());
         }
@@ -238,6 +245,7 @@ impl Validator {
                 genesis: start[chain.index()].clone(),
                 block_time: setup.block_time,
                 checkpoint: setup.checkpoint,
+                max_open: setup.max_open,
                 partition: format!("{name}-{label}-blocks"),
                 section: setup.section(),
                 page_cache: page_cache.clone(),
@@ -326,9 +334,11 @@ mod tests {
             give_up: Duration::ZERO,
             l1: None,
             checkpoint: 1,
+            max_open: 1,
         };
-        let changes: [fn(&mut Setup); 12] = [
+        let changes: [fn(&mut Setup); 13] = [
             |s| s.l1 = Some(Default::default()),
+            |s| (s.l1, s.max_open) = (Some(Default::default()), 2),
             |s| s.accounts[0].clear(),
             |s| s.accounts.swap(0, 1),
             |s| s.contracts[0].cash = 1,
@@ -341,10 +351,12 @@ mod tests {
             |s| s.graph = Graph::with_few_shared(0..7, 1..8, 0).unwrap(),
             |s| s.graph = Graph::with_few_shared(0..7, 1..8, 3).unwrap(),
         ];
+        let mut digests = std::collections::HashSet::new();
         for change in changes {
             let mut other = setup.clone();
             change(&mut other);
             assert_ne!(other.digest(), setup.digest());
+            assert!(digests.insert(other.digest()));
         }
     }
 }

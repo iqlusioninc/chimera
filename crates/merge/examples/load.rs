@@ -395,6 +395,7 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
             give_up: Duration::from_secs(60),
             l1: None,
             checkpoint: 256,
+            max_open: u64::MAX,
         };
         let traffic = TrafficLog::default();
         let quota = Quota::per_second(NZU32!(10_000));
