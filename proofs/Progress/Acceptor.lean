@@ -180,10 +180,10 @@ theorem insertTip_sorted {x : Nat} {l : List Nat} (h : l.Pairwise (· < ·)) :
         · omega
         · exact h'.1 z hz
 
-theorem quorum_mono {c : Chain} {s t : Validators} (h : ∀ i, s i = true → t i = true)
-    (hs : G.isQuorum c s = true) : G.isQuorum c t = true := by
-  simp only [Graph.isQuorum, decide_eq_true_eq] at *
-  exact Nat.le_trans hs (G.common_mono h)
+theorem quorum_mono {c : Chain} {v : Nat} {s t : Validators} (h : ∀ i, s i = true → t i = true)
+    (hs : G.isQuorum c v s = true) : G.isQuorum c v t = true := by
+  simp only [Graph.isQuorum, Bool.and_eq_true, decide_eq_true_eq] at *
+  exact ⟨Nat.le_trans hs.1 (G.common_mono h), Nat.le_trans hs.2 (G.common_mono h)⟩
 
 theorem Proper.add {a a' : Acceptor} {m : Msg} (p : Proper G me a)
     (h : a.add G me m = some a') : Proper G me a' := by
@@ -232,9 +232,9 @@ theorem Proper.add {a a' : Acceptor} {m : Msg} (p : Proper G me a)
       rw [hd] at hsP
       by_cases hin : info.ballot = b ∧ G.maxDepth c ≤ info.depth.get c
       · rw [hdag]
-        have : G.isQuorum c (signersOf ((a.node.dag ++ [(⟨m, info⟩ : Entry)]).filter fun e =>
+        have : G.isQuorum c info.ballot.value (signersOf ((a.node.dag ++ [(⟨m, info⟩ : Entry)]).filter fun e =>
             e.info.ballot == info.ballot && decide (G.maxDepth c ≤ e.info.depth.get c))) = true := by
-          refine quorum_mono (fun i hi => ?_) hs
+          refine quorum_mono (fun i hi => ?_) (hin.1 ▸ hs)
           obtain ⟨x, hx, h1, h2, h3⟩ := hsP i hi
           exact signersOf_iff.mpr ⟨x, List.mem_filter.mpr ⟨hx, by simp [h2, h3, hin.1]⟩, h1⟩
         have hlt : ¬ info.depth.get c < G.maxDepth c := by omega
@@ -309,16 +309,16 @@ theorem pastOf_tips {a : Acceptor} (p : Proper G me a) : pastOf a.node.dag a.tip
 /-- A vote that references everything counts everything. -/
 theorem evaluate_tips {a : Acceptor} (p : Proper G me a) (hme : ∃ c, G.mem c me = true)
     {b : Ballot} (hb : maxBallot (ballots a.node.dag) = some b) {c : Chain}
-    (hd : 1 ≤ depthIn G G.maxDepth c (a.node.dag.filter (·.info.ballot == b))) (id : Nat) :
+    (hd : 1 ≤ depthIn G G.maxDepth c b.value (a.node.dag.filter (·.info.ballot == b))) (id : Nat) :
     ∃ info, evaluate G G.maxDepth a.node.dag ⟨id, me, none, a.tips⟩ = some info ∧
       info.ballot = b ∧
       ∀ c, info.depth.get c =
-        depthIn G G.maxDepth c (a.node.dag.filter (·.info.ballot == b)) := by
+        depthIn G G.maxDepth c b.value (a.node.dag.filter (·.info.ballot == b)) := by
   have hs : (G.mem .A me || G.mem .B me) = true := by
     obtain ⟨c, hc⟩ := hme; cases c <;> simp [hc]
   have hk : (a.tips.all fun r => a.node.dag.any (·.msg.id == r)) = true := by
     simp only [List.all_eq_true, List.any_eq_true, beq_iff_eq]; exact p.known
-  have hz : (Both.of (fun c => depthIn G G.maxDepth c (a.node.dag.filter (·.info.ballot == b)))
+  have hz : (Both.of (fun c => depthIn G G.maxDepth c b.value (a.node.dag.filter (·.info.ballot == b)))
       == ⟨0, 0⟩) = false := by
     simp only [beq_eq_false_iff_ne, ne_eq, Both.of, Both.mk.injEq]
     rintro ⟨h1, h2⟩; cases c <;> omega

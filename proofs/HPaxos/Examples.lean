@@ -9,13 +9,11 @@ evaluates the transcribed algorithm on these messages.
 
 namespace HPaxos.Examples
 
-def G : Graph where
-  N := 5
-  mem
-    | .A => fun i => decide (i ≤ 3)
-    | .B => fun i => decide (1 ≤ i ∧ i ≤ 4)
+def G : Graph := .plain 5 fun
+  | .A => fun i => decide (i ≤ 3)
+  | .B => fun i => decide (1 ≤ i ∧ i ≤ 4)
 
-theorem valid : G.Valid := ⟨by intro c; cases c <;> decide, by decide⟩
+theorem valid : G.Valid := Graph.plain_valid (by intro c; cases c <;> decide) (by decide)
 
 theorem depth_is_two : G.maxDepth .A = 2 ∧ G.maxDepth .B = 2 := by decide
 
@@ -74,5 +72,74 @@ theorem depth_one_forks :
 
 /-- With the real depth, the first of those decisions does not happen. -/
 theorem depth_two_waits : (run G G.maxDepth common).decided.get .A = none := by decide +kernel
+
+/-! ## Fewer shared validators
+
+Four validators per chain, two of them shared: `a = 0, 1`, `s = 2, 3`, `b = 4, 5`. -/
+
+def half : Chain → Validators
+  | .A => fun i => decide (i ≤ 3)
+  | .B => fun i => decide (2 ≤ i ∧ i ≤ 5)
+
+/-- Value 0 aborts, and anything else needs both shared validators. -/
+def L : Graph := .lowOverlap 6 half 0 2
+
+theorem low_valid : L.Valid :=
+  Graph.lowOverlap_valid (by intro c; cases c <;> decide) (by intro c; cases c <;> decide) (by decide)
+
+/-- Chains with this few shared validators cannot use today's rule. -/
+theorem low_not_plain : ¬ (Graph.plain 6 half).Valid := fun h => by
+  have := h.overlap 0 1 (by decide)
+  revert this; decide
+
+/-- Everybody votes for a value of ballot 0, three times. -/
+def together (value : Nat) : List Msg :=
+  ⟨1, 0, some ⟨0, value⟩, []⟩ ::
+    ((List.range 6).map fun i => ⟨2 + i, i, none, [1]⟩) ++
+    ((List.range 6).map fun i => ⟨8 + i, i, none, [2, 3, 4, 5, 6, 7]⟩) ++
+    ((List.range 6).map fun i => ⟨14 + i, i, none, [8, 9, 10, 11, 12, 13]⟩)
+
+/-- Both chains can commit. -/
+theorem low_commits : (run L L.maxDepth (together 7)).decided = ⟨some ⟨0, 7⟩, some ⟨0, 7⟩⟩ := by
+  decide +kernel
+
+/-- Validators 0, 1 and 2 vote alone. Only one of them is shared. -/
+def alone (value : Nat) : List Msg :=
+  [⟨1, 0, some ⟨1, value⟩, []⟩, ⟨2, 0, none, [1]⟩, ⟨3, 1, none, [1]⟩, ⟨4, 2, none, [1]⟩,
+   ⟨5, 0, none, [2, 3, 4]⟩, ⟨6, 1, none, [2, 3, 4]⟩, ⟨7, 2, none, [2, 3, 4]⟩,
+   ⟨8, 0, none, [5, 6, 7]⟩, ⟨9, 1, none, [5, 6, 7]⟩, ⟨10, 2, none, [5, 6, 7]⟩]
+
+/-- Chain A's usual quorum can abort, but not commit. With today's rule it could do both. -/
+theorem low_aborts_alone :
+    (run L L.maxDepth (alone 0)).decided.get .A = some ⟨1, 0⟩ ∧
+    (run L L.maxDepth (alone 7)).decided.get .A = none ∧
+    (run (.plain 6 half) (Graph.plain 6 half).maxDepth (alone 7)).decided.get .A = some ⟨1, 7⟩ := by
+  decide +kernel
+
+/-- The same rule, but values 8 and 9 both abort, like the aborts of two different joins. -/
+def twoAborts : Graph := { L with need := fun v => if v = 8 || v = 9 then 0 else 2 }
+
+/-- Validators 0, 1 and 2 make chain A abort with value 8. -/
+def firstAbort : List Msg := alone 8
+
+/-- The other three know nothing of it, and attest value 9 in chain B. That is newer, so it releases
+0 and 1. Vote 10 has not arrived. -/
+def secondAbort : List Msg :=
+  firstAbort.filter (·.id != 10) ++
+  [⟨11, 4, some ⟨2, 9⟩, []⟩, ⟨12, 3, none, [11]⟩, ⟨13, 4, none, [11]⟩, ⟨14, 5, none, [11]⟩,
+   ⟨15, 4, none, [12, 13, 14]⟩, ⟨16, 3, some ⟨3, 9⟩, [15]⟩,
+   ⟨17, 0, none, [8, 16]⟩, ⟨18, 1, none, [9, 16]⟩, ⟨19, 3, none, [16]⟩,
+   ⟨20, 0, none, [17, 18, 19]⟩, ⟨21, 1, none, [17, 18, 19]⟩, ⟨22, 3, none, [17, 18, 19]⟩,
+   ⟨23, 0, none, [20, 21, 22]⟩, ⟨24, 1, none, [20, 21, 22]⟩, ⟨25, 3, none, [20, 21, 22]⟩]
+
+/-- **All aborts have to be one value.** Otherwise chain A can decide two of them, without any faulty
+validator. -/
+theorem two_aborts_fork :
+    CollisionFree firstAbort secondAbort ∧
+    Honest (fun _ => false) (run twoAborts twoAborts.maxDepth firstAbort).dag
+      (run twoAborts twoAborts.maxDepth secondAbort).dag ∧
+    (run twoAborts twoAborts.maxDepth firstAbort).decided.get .A = some ⟨1, 8⟩ ∧
+    (run twoAborts twoAborts.maxDepth secondAbort).decided.get .A = some ⟨3, 9⟩ := by
+  decide +kernel
 
 end HPaxos.Examples

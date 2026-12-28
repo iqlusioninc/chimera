@@ -6,9 +6,9 @@ namespace Progress.Examples
 open HPaxos Restart
 
 /-- Two chains with the same four validators. -/
-def G : Graph := ⟨4, fun _ i => decide (i < 4)⟩
+def G : Graph := .plain 4 fun _ i => decide (i < 4)
 
-theorem valid : G.Valid := ⟨by intro c; cases c <;> decide, by decide⟩
+theorem valid : G.Valid := Graph.plain_valid (by intro c; cases c <;> decide) (by decide)
 
 /-! ## The assumptions can hold
 
@@ -106,10 +106,10 @@ theorem dag_cases {i t : Nat} {e : Entry} (h : e ∈ (R.state i t).node.dag) :
 
 /-- The assumptions of `Stable.decides` hold in a concrete run with a dead validator. -/
 theorem stable : Stable G .A H T R 0 where
-  quorum := by decide
+  quorum v := by show G.isQuorum .A 0 H = true; decide
   members i hi := by
     simp only [H, decide_eq_true_eq] at hi
-    simp only [G, decide_eq_true_eq]; omega
+    simp only [G, Graph.plain, decide_eq_true_eq]; omega
   logs i _ := ⟨[], ⟨1, 0⟩, rfl⟩
   rounds i _ e he := by have := (dag_cases he).1; omega
   acts i hi t _ := by

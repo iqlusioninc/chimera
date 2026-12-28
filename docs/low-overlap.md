@@ -1,7 +1,7 @@
 # Design: merges with fewer shared validators
 
-**Status:** a proposal. The rules are [model-checked](#what-was-checked) on small networks, but not proven, and nothing of this is
-built.
+**Status:** a proposal. That chains agree is [proven](../proofs/README.md#voting-rules-hpaxos) for networks of any size. The rest is
+[model-checked](#what-was-checked) on small ones. Nothing of this is built.
 
 Two chains can only merge today if they share about two thirds of their validators: 67 of 100. Could the shared ones get
 more voting power for a merged block, so that fewer are enough?
@@ -54,6 +54,16 @@ With 100 validators in each chain, so `f = 33`:
 - **Below 34 shared validators this does not work.** A chain could then abort without asking any of them.
 - **It also helps chains that share more.** With 80 shared validators, merges survive 23 faulty ones and not 13.
 
+### An abort may not say what it aborts
+
+Two quorums for the **same** value need not share anybody. So there has to be a single value for all aborts. Today there are two, since an
+abort names the join that it releases, of chain A or of chain B. With few shared validators, the chains could then abort differently.
+Worse, chain A could decide both aborts, [without any faulty validator](../proofs/HPaxos/Examples.lean): its validators follow the newest
+quorum of either chain, and a quorum of B for the other abort need not know what A decided.
+
+So here a merged block just says "abort", and that skips the next join of both chains. A chain that already joined releases its locks, and
+one that did not may not use that join number any more.
+
 ## What it costs
 
 Today a chain can always abort by itself. With fewer shared validators that is impossible, for any rule:
@@ -103,16 +113,19 @@ of no return, or chain B gave up its say.
 
 ## Choosing `r` for each merge
 
-Each join says how many faulty shared validators its programs have to survive, `x`. Both joins are in the merged block, so everyone computes
-the same `r = max(f of A, f of B) + x + 1`, with the larger `x` of the two. If `r` is more than the chains share, no merge starts, and the
-program can use messages, such as IBC.
+`r = max(f of A, f of B) + x + 1`, where `x` is how many faulty shared validators a merge has to survive. If that is more than the chains
+share, no merge starts, and programs can use messages, such as IBC.
 
-- **More at stake, more signatures.** `x` can grow with the value that the joins lock.
+**Everyone has to know `x` before they vote on a merged block.** The voting rules use it to tell when to stop listening to the partner. So it
+cannot come from the joins in that block, since validators may see different ones. Instead, each merged block that commits sets `x` for the next
+one, from what its joins ask for.
+
+- **More at stake, more signatures.** A program names the `x` it needs, and chains only join it when the next merged block has at least that.
 - **More signatures, more aborts.** If shared validators are often away, merges with a high `r` abort. Nothing is lost then
   except time and the fee.
 - **More overlap is the real fix.** A high `r` does not make anybody more honest. Fees of merges could go to validators who work for both chains,
   and rise when a merge needs more of them than there are. This needs validator sets that change, which this project does not have.
-- **`r`, `x` and both validator sets stay fixed** from the join until the merge is closed.
+- **`r`, `x` and both validator sets stay fixed** from the first vote on a merged block until it is decided.
 
 ## Whom to trust
 
@@ -142,6 +155,7 @@ cargo run --release -p chimera-hpaxos --example low_overlap
 | 2 + 2 + 2 | `r = 1`, or `r = 2` and a faulty shared validator | **One commits, the other aborts** |
 | 3 + 4 + 3, one of each kind faulty | `r = 4` | Chains agree, may have to wait |
 | 3 + 4 + 3, one of each kind faulty | `r = 3` | **One commits, the other aborts** |
+| 2 + 2 + 2 | `r = 2`, but an abort says what it aborts | **The chains abort differently** |
 | 1 + 3 + 1, a shared one faulty | `r = 3` | Chains agree, may have to wait. With today's rule they do not agree. |
 | 2 + 2 + 2, B captured, a shared one faulty | `r = 2` | A does not contradict itself, may have to wait |
 | 5 + 5 + 5, B captured, 3 shared ones faulty | `r = 5` | A does not contradict itself, may have to wait |
@@ -158,7 +172,8 @@ For the way out, with 2 + 2 + 2 validators and `r = 2`:
 
 What this does not show:
 
-- **Only small networks with 2 or 3 ballots.** The numbers for 100 validators come from the formula. A proof has to cover all sizes.
+- **Only small networks with 2 or 3 ballots.** For agreement, the proof covers all others. What a chain can do alone, and the way out, are
+  only checked here.
 - **It leaves out orders of events that cannot matter.** To test that, we compared it with a search that leaves out nothing, in 46 runs
   with 2 or 3 ballots. The chains could decide the same in both. That search is too slow for the larger networks.
 - **It is about what can happen, not about when.** It does not model time, leaders, or what validators send each other.
@@ -171,18 +186,19 @@ What this does not show:
    the value: first votes, later votes, and decisions. If more than `x` shared validators are caught contradicting themselves, a
    validator ignores votes for the partner from then on, as today. That has to include those it cast itself: the model breaks
    otherwise.
-2. **Proofs:** the Lean proof of agreement uses that any two quorums of different chains share an honest validator. That now has to hold only for
-   quorums with different values. `Graph.cross_quorums_intersect` and what uses it change, and `Progress` gets the new case in which a
-   chain waits.
-3. **Joins** name `x`, and the merged block carries `r`.
-4. **The way out:** a new entry in the blocks of the base chains to give up the say, one to abort after it, and following the partner's
+2. **Aborts** become a single value that names no join, and skips the next join of both chains.
+3. **Merged blocks** that commit set `x` for the next one.
+4. **Proofs:** agreement is proven for these rules already. `Progress` assumes that a chain's honest validators can decide any value. It
+   needs the new case in which they can only abort, or wait. The way out is not proven either.
+5. **The way out:** a new entry in the blocks of the base chains to give up the say, one to abort after it, and following the partner's
    block.
-5. **Tests** like for the present rules: runs of the Rust code compared with the model, and a captured partner that stops at the point of no return.
+6. **Tests** like for the present rules: runs of the Rust code compared with the model, and a captured partner that stops at the point of no return.
 
 ## Open questions
 
 1. **What should happen if chain A waits and chain B never comes back?** Proposed: nothing by itself. People can then decide to release what is
    locked, and know that chain B may have committed.
-2. **Should programs choose `x` themselves?** Proposed: they can ask for more than the chain's minimum, and never for less.
+2. **Should programs choose `x` themselves?** Proposed: they can ask for more than the chains' minimum, and never for less. If they ask for too much,
+   others have to wait for the shared validators more often, so it should cost something.
 3. **Use it for chains with much overlap, too?** Proposed: no by default. They can always abort alone today, which is worth more
    than surviving more faulty validators.

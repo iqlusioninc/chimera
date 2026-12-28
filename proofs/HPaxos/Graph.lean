@@ -20,10 +20,14 @@ def Chain.other : Chain → Chain
 
 abbrev Validators := Nat → Bool
 
-/-- Which validators belong to which chain. -/
+/-- Which validators belong to which chain, and what decides. `Graph.plain` is the rule in Rust. -/
 structure Graph where
   N : Nat
   mem : Chain → Validators
+  /-- A quorum for this value also needs so many shared validators. -/
+  need : Nat → Nat
+  /-- Faulty shared validators that may not separate the chains. -/
+  crossFaults : Nat
 
 namespace Graph
 variable (G : Graph)
@@ -39,16 +43,19 @@ def size (c : Chain) : Nat := G.cnt (G.mem c)
 def faults (c : Chain) : Nat := (G.size c - 1) / 3
 def quorum (c : Chain) : Nat := G.size c - G.faults c
 def shared : Validators := fun i => G.mem .A i && G.mem .B i
-def crossFaults : Nat := G.cnt G.shared - (G.faults .A + G.faults .B + 1)
 
-/-- The conditions under which `Graph::new` succeeds. -/
+/-- Shared validators that a quorum of `c` for this value can miss. -/
+def missed (c : Chain) (value : Nat) : Nat := min (G.faults c) (G.cnt G.shared - G.need value)
+
+/-- Quorums of the two chains **for different values** share more than `crossFaults` validators. -/
 structure Valid : Prop where
   nonempty : ∀ c, 0 < G.size c
-  overlap : G.faults .A + G.faults .B + 1 ≤ G.cnt G.shared
+  overlap : ∀ v w, v ≠ w → G.missed .A v + G.missed .B w + G.crossFaults + 1 ≤ G.cnt G.shared
 
-/-- `Graph::is_quorum`. -/
-def isQuorum (c : Chain) (signers : Validators) : Bool :=
+/-- `Graph::is_quorum`, for a value. -/
+def isQuorum (c : Chain) (value : Nat) (signers : Validators) : Bool :=
   decide (G.quorum c ≤ G.common (G.mem c) signers)
+    && decide (G.need value ≤ G.common G.shared signers)
 
 def within (c : Chain) (caught : Validators) : Bool :=
   decide (G.common (G.mem c) caught ≤ G.faults c)
@@ -100,10 +107,12 @@ theorem three_faults (h : G.Valid) (c : Chain) : 3 * G.faults c < G.size c := by
   simp only [faults]; omega
 
 /-- Two quorums of one chain share more validators than the chain tolerates as faulty. -/
-theorem quorums_intersect (h : G.Valid) {c : Chain} {s t C : Validators}
-    (hs : G.isQuorum c s) (ht : G.isQuorum c t) (hC : G.within c C) :
+theorem quorums_intersect (h : G.Valid) {c : Chain} {v w : Nat} {s t C : Validators}
+    (hs : G.isQuorum c v s) (ht : G.isQuorum c w t) (hC : G.within c C) :
     ∃ i, s i = true ∧ t i = true ∧ C i = false := by
-  simp only [isQuorum, within, decide_eq_true_eq] at hs ht hC
+  simp only [isQuorum, within, Bool.and_eq_true, decide_eq_true_eq] at hs ht hC
+  replace hs := hs.1
+  replace ht := ht.1
   have h3 := G.three_faults h c
   have key := countP_add_le (List.range G.N) (fun i => G.mem c i && s i) (fun i => G.mem c i && t i)
     (fun i => G.mem c i && (s i && t i)) (G.mem c)
@@ -114,16 +123,19 @@ theorem quorums_intersect (h : G.Valid) {c : Chain} {s t C : Validators}
   simp only [Bool.and_eq_true] at hp
   exact ⟨i, hp.2.1, hp.2.2, by simpa [hp.1] using hq⟩
 
-/-- A quorum of each chain share more shared validators than the cross fault limit. -/
-theorem cross_quorums_intersect (h : G.Valid) {s t C : Validators}
-    (hs : G.isQuorum .A s) (ht : G.isQuorum .B t)
+/-- A quorum of each chain, for different values, share more shared validators than the cross fault
+limit. -/
+theorem cross_quorums_intersect (h : G.Valid) {v w : Nat} (hvw : v ≠ w) {s t C : Validators}
+    (hs : G.isQuorum .A v s) (ht : G.isQuorum .B w t)
     (hC : G.common G.shared C ≤ G.crossFaults) :
     ∃ i, s i = true ∧ t i = true ∧ C i = false := by
-  simp only [isQuorum, decide_eq_true_eq] at hs ht
+  simp only [isQuorum, Bool.and_eq_true, decide_eq_true_eq] at hs ht
+  obtain ⟨hs, hv⟩ := hs
+  obtain ⟨ht, hw⟩ := ht
   have h3a := G.three_faults h .A
   have h3b := G.three_faults h .B
-  have ho := h.overlap
-  -- Shared validators in `s`: at most `f_a` are missing.
+  have ho := h.overlap v w hvw
+  -- Shared validators in `s`: at most `f_a` are missing, and at least `need v` are there.
   have ka := countP_add_le (List.range G.N) (fun i => G.mem .A i && s i) G.shared
     (fun i => G.shared i && s i) (G.mem .A)
     (fun i => by simp only [shared]; cases G.mem .A i <;> cases G.mem .B i <;> cases s i <;> simp)
@@ -134,25 +146,26 @@ theorem cross_quorums_intersect (h : G.Valid) {s t C : Validators}
     (fun i => G.shared i && (s i && t i)) G.shared
     (fun i => by cases G.shared i <;> cases s i <;> cases t i <;> simp)
   have hlt : G.cnt (fun i => G.shared i && C i) < G.cnt (fun i => G.shared i && (s i && t i)) := by
-    simp only [common, quorum, size, cnt, crossFaults] at *; omega
+    simp only [common, quorum, size, cnt, missed] at *; omega
   obtain ⟨i, hp, hq⟩ := G.exists_of_cnt_lt hlt
   simp only [Bool.and_eq_true] at hp
   exact ⟨i, hp.2.1, hp.2.2, by simpa [hp.1] using hq⟩
 
-theorem connected_intersect (h : G.Valid) {x y : Chain} {s t C : Validators}
-    (hs : G.isQuorum x s) (ht : G.isQuorum y t) (hC : G.connected x y C) :
+theorem connected_intersect (h : G.Valid) {x y : Chain} {v w : Nat} (hvw : v ≠ w)
+    {s t C : Validators} (hs : G.isQuorum x v s) (ht : G.isQuorum y w t) (hC : G.connected x y C) :
     ∃ i, s i = true ∧ t i = true ∧ C i = false := by
   simp only [connected, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hC
   obtain ⟨⟨hx, _⟩, hxy | hc⟩ := hC
   · subst hxy; exact G.quorums_intersect h hs ht hx
   · cases x <;> cases y
     · exact G.quorums_intersect h hs ht hx
-    · exact G.cross_quorums_intersect h hs ht hc
-    · obtain ⟨i, a, b, c⟩ := G.cross_quorums_intersect h ht hs hc
+    · exact G.cross_quorums_intersect h hvw hs ht hc
+    · obtain ⟨i, a, b, c⟩ := G.cross_quorums_intersect h hvw.symm ht hs hc
       exact ⟨i, b, a, c⟩
     · exact G.quorums_intersect h hs ht hx
 
-theorem quorum_nonempty (h : G.Valid) {c : Chain} {s : Validators} (hs : G.isQuorum c s) :
+theorem quorum_nonempty (h : G.Valid) {c : Chain} {v : Nat} {s : Validators}
+    (hs : G.isQuorum c v s) :
     ∃ i, s i = true := by
   have h3 := G.three_faults h c
   obtain ⟨i, hi, _⟩ := G.quorums_intersect h hs hs (C := fun _ => false)
@@ -288,6 +301,43 @@ theorem separable_of_maxDepth_two {c : Chain} (h2 : G.maxDepth c = 2) :
       hne, false_or] at hconn
     simp only [common, size, cnt] at *
     omega
+
+/-! ## Rules -/
+
+/-- `Graph::new`: any quorum decides any value. -/
+def plain (N : Nat) (mem : Chain → Validators) : Graph :=
+  let G : Graph := ⟨N, mem, fun _ => 0, 0⟩
+  { G with crossFaults := G.cnt G.shared - (G.faults .A + G.faults .B + 1) }
+
+/-- `Graph::new` succeeds under these conditions. -/
+theorem plain_valid {N : Nat} {mem : Chain → Validators}
+    (nonempty : ∀ c, 0 < (plain N mem).size c)
+    (overlap : (plain N mem).faults .A + (plain N mem).faults .B + 1
+      ≤ (plain N mem).cnt (plain N mem).shared) : (plain N mem).Valid := by
+  refine ⟨nonempty, fun v w _ => ?_⟩
+  have h : (plain N mem).crossFaults = (plain N mem).cnt (plain N mem).shared
+    - ((plain N mem).faults .A + (plain N mem).faults .B + 1) := rfl
+  simp only [missed]; omega
+
+/-- `docs/low-overlap.md`: every value except `abort` also needs `r` shared validators. -/
+def lowOverlap (N : Nat) (mem : Chain → Validators) (abort r : Nat) : Graph :=
+  let G : Graph := ⟨N, mem, fun v => if v = abort then 0 else r, 0⟩
+  { G with crossFaults := r - max (G.faults .A) (G.faults .B) - 1 }
+
+/-- This is enough, however few validators the chains share. There is **one** value for aborts. -/
+theorem lowOverlap_valid {N : Nat} {mem : Chain → Validators} {abort r : Nat}
+    (nonempty : ∀ c, 0 < (lowOverlap N mem abort r).size c)
+    (more : ∀ c, (lowOverlap N mem abort r).faults c < r)
+    (enough : r ≤ (lowOverlap N mem abort r).cnt (lowOverlap N mem abort r).shared) :
+    (lowOverlap N mem abort r).Valid := by
+  refine ⟨nonempty, fun v w hvw => ?_⟩
+  have h : (lowOverlap N mem abort r).crossFaults = r
+    - max ((lowOverlap N mem abort r).faults .A) ((lowOverlap N mem abort r).faults .B) - 1 := rfl
+  have hn : ∀ u, (lowOverlap N mem abort r).need u = if u = abort then 0 else r := fun _ => rfl
+  have ha := more .A
+  have hb := more .B
+  simp only [missed, hn]
+  split <;> split <;> omega
 
 end Graph
 end HPaxos

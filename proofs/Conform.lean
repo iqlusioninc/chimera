@@ -55,9 +55,9 @@ def stepVoting (s : Voting) (tag : String) : Parse (Voting × List Nat) := do
     let n ← next
     let a := (← next, ← next)
     let b := (← next, ← next)
-    let graph : HPaxos.Graph := ⟨n, fun
+    let graph : HPaxos.Graph := .plain n (fun
       | .A => fun i => decide (a.1 ≤ i ∧ i < a.2)
-      | .B => fun i => decide (b.1 ≤ i ∧ i < b.2)⟩
+      | .B => fun i => decide (b.1 ≤ i ∧ i < b.2))
     -- Computed once, because it is needed for every message.
     let real := (graph.maxDepth .A, graph.maxDepth .B)
     let real := if (← next) == 1 then (1, 1) else real
@@ -91,9 +91,9 @@ def stepVoter (s : Voter) (tag : String) : Parse (Voter × List Nat) := do
     let n ← next
     let a := (← next, ← next)
     let b := (← next, ← next)
-    return (⟨⟨n, fun
+    return (⟨.plain n (fun
       | .A => fun i => decide (a.1 ≤ i ∧ i < a.2)
-      | .B => fun i => decide (b.1 ≤ i ∧ i < b.2)⟩, ← next, 0, .new⟩, [])
+      | .B => fun i => decide (b.1 ≤ i ∧ i < b.2)), ← next, 0, .new⟩, [])
   else
     let m ← message
     let known := s.acceptor.node.dag.any (·.msg.id == m.id)
@@ -259,9 +259,9 @@ def main (args : List String) : IO UInt32 := do
   let [voting, acceptors, merges] := args
     | throw <| IO.userError "usage: conform VOTING_TRACE ACCEPTOR_TRACE MERGE_TRACE"
   let a ← IO.asTask (prio := .dedicated)
-    (replay voting ⟨⟨0, fun _ _ => false⟩, fun _ => 1, .empty⟩ stepVoting)
+    (replay voting ⟨.plain 0 fun _ _ => false, fun _ => 1, .empty⟩ stepVoting)
   let c ← IO.asTask (prio := .dedicated)
-    (replay acceptors ⟨⟨0, fun _ _ => false⟩, 0, 0, .new⟩ stepVoter)
+    (replay acceptors ⟨.plain 0 fun _ _ => false, 0, 0, .new⟩ stepVoter)
   let b ← replay merges ⟨0, fun _ => .new (fun _ => 0) 0 0 0, fun _ => .empty⟩ stepMerge
   let a ← IO.ofExcept a.get
   let c ← IO.ofExcept c.get

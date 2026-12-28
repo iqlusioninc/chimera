@@ -191,7 +191,7 @@ theorem Stable.decides : ∃ t i, start ≤ t ∧ H i = true ∧ (R.state i t).n
   -- Once the proposal has arrived, everyone has voted.
   have voted : ∀ i, H i = true → ∀ t, q + 1 + T.delay ≤ t → t < lo + T.length r →
       ∃ e ∈ (R.state i t).node.dag, Own i e ∧ e.info.ballot = b ∧ ∀ c k, 1 ≤ k →
-        k ≤ depthIn G G.maxDepth c ((R.state i t).node.dag.filter (·.info.ballot == b)) →
+        k ≤ depthIn G G.maxDepth c b.value ((R.state i t).node.dag.filter (·.info.ballot == b)) →
         k ≤ e.info.depth.get c := by
     intro i hi' t h1 h2
     have hrd := inRound i hi' t (by omega) h2
@@ -235,7 +235,7 @@ theorem Stable.decides : ∃ t i, start ≤ t ∧ H i = true ∧ (R.state i t).n
       have hle : q + 1 + T.delay + (k + 1) * T.delay < lo + T.length r := by omega
       obtain ⟨e, he, ho, hb, hd⟩ := voted i hi' (q + 1 + T.delay + (k + 1) * T.delay) (by omega) hle
       refine ⟨e, he, ho, hb, hd X (k + 1) (by omega) ?_⟩
-      refine depth_of_quorums S.quorum (by omega) hkM fun j hj1 hj2 x hx => ?_
+      refine depth_of_quorums (S.quorum _) (by omega) hkM fun j hj1 hj2 x hx => ?_
       by_cases ej : j = 1
       · subst ej
         obtain ⟨y, hy, h1, h2, h3⟩ := supports i hi' x hx
@@ -252,7 +252,7 @@ theorem Stable.decides : ∃ t i, start ≤ t ∧ H i = true ∧ (R.state i t).n
     (fun e e' s h => (s.depth X) ▸ h) (by omega) (rounds _ (by omega) (by omega))
     (climb _ hMp (Nat.le_refl _))
   refine (S.proper hG hl (t := q + 1 + T.delay + G.maxDepth X * T.delay + T.delay)
-    (by omega)).decided X b ⟨H, S.quorum, fun i hi' => ?_⟩
+    (by omega)).decided X b ⟨H, S.quorum _, fun i hi' => ?_⟩
     (hopen (q + 1 + T.delay + G.maxDepth X * T.delay + T.delay) (by omega) _ hl)
   obtain ⟨e, he, h1, h2, h3⟩ := final _ hl i hi'
   exact ⟨e, he, h1, h2, h3⟩

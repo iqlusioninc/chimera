@@ -98,9 +98,9 @@ def counts (c : Chain) (d : Nat) (x : Entry) : Bool :=
 def signersOf (l : List Entry) : Validators := fun i => l.any (·.msg.signer == i)
 
 /-- `Dag::depth`. `D` is the number of rounds needed, which is `max_depth` in Rust. -/
-def depthIn (G : Graph) (D : Chain → Nat) (c : Chain) (current : List Entry) : Nat :=
+def depthIn (G : Graph) (D : Chain → Nat) (c : Chain) (value : Nat) (current : List Entry) : Nat :=
   ((((List.range (D c)).map (· + 1)).takeWhile fun d =>
-    G.isQuorum c (signersOf (current.filter (counts c d)))).getLast?).getD 0
+    G.isQuorum c value (signersOf (current.filter (counts c d)))).getLast?).getD 0
 
 /-- `Dag::evaluate`. Every reason to reject a message is `none`. -/
 def evaluate (G : Graph) (D : Chain → Nat) (d : DagState) (m : Msg) : Option Info :=
@@ -123,7 +123,7 @@ def evaluate (G : Graph) (D : Chain → Nat) (d : DagState) (m : Msg) : Option I
         let current := past.filter (·.info.ballot == ballot)
         let first := current.length == 1
         let fresh := Both.of fun c => first && isFresh G c ballot caught past
-        let depth := Both.of fun c => depthIn G D c current
+        let depth := Both.of fun c => depthIn G D c ballot.value current
         if !first && depth == ⟨0, 0⟩ then none
         else some ⟨history, ballot, caught, fresh, depth⟩
 
@@ -139,7 +139,7 @@ def Node.empty : Node := ⟨[], ⟨none, none⟩⟩
 def decideFor (G : Graph) (D : Chain → Nat) (dag : DagState) (new : Info) (c : Chain)
     (old : Option Ballot) : Option Ballot :=
   if old.isSome || decide (new.depth.get c < D c) then old
-  else if G.isQuorum c (signersOf (dag.filter fun e =>
+  else if G.isQuorum c new.ballot.value (signersOf (dag.filter fun e =>
       e.info.ballot == new.ballot && decide (D c ≤ e.info.depth.get c))) then some new.ballot
   else none
 

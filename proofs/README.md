@@ -29,13 +29,24 @@ validators.
 | `self_agreement` | If at most `f` of a chain's validators are faulty, two decisions for that chain have the same value. The partner's validators can all be faulty. |
 | `cross_agreement` | If each chain has at most `f` faulty validators, and at most `cross_faults` shared validators are faulty, a decision for A and a decision for B have the same value. |
 | `Graph.quorums_intersect`, `Graph.cross_quorums_intersect` | Two quorums share a validator outside any fault set within those limits. |
+| `Graph.plain_valid` | The rule in Rust satisfies `Graph.Valid`, if `Graph::new` accepts the chains. |
+| `Graph.lowOverlap_valid` | So does the rule of the [design for fewer shared validators](../docs/low-overlap.md). So both agreement theorems hold for it. |
 | `Graph.connected_of_maxDepth_one`, `Graph.separable_of_maxDepth_two` | `max_depth` is 2 exactly when faults a chain tolerates can separate it from its partner. |
 | `Examples.depth_one_forks` | If chains always decided at depth 1, one faulty validator in chain A, plus a captured partner, could make A decide two values. |
 | `Examples.good_decides` | Both chains decide in a run without faults, so the agreement theorems are not vacuous. |
+| `Examples.low_commits`, `Examples.low_aborts_alone` | With half of the validators shared, chains can commit under that design. A chain's usual quorum can abort alone, but not commit. |
+| `Examples.two_aborts_fork` | If that design had two different values for aborts, one chain could decide both without any faulty validator. |
+
+`Graph` is more general than the Rust code: a quorum may need more shared validators, depending on the value (`need`). The Rust code
+needs none, which is `Graph.plain`. `compare.sh` only tests that case, because the design is not built. For it, `Graph.lowOverlap` says:
+
+- every value except one, for aborts, needs `r` shared validators,
+- `r` is more than the faults that either chain tolerates, and at most the number of shared validators,
+- and `cross_faults` is `r - max(fA, fB) - 1`.
 
 Both agreement theorems assume:
 
-- `Graph.Valid`: the checks in `Graph::new` passed.
+- `Graph.Valid`: quorums of the two chains for different values share more than `cross_faults` validators.
 - `CollisionFree`: equal ids mean equal messages, across both nodes.
 - `Honest F`: of any two votes signed by the same validator outside `F`, one references the other,
   directly or not. Nothing is assumed about faulty validators, or about who sends which proposal.
@@ -84,7 +95,7 @@ Take a chain within its fault limit. Its partner can be faulty as a whole.
 
 `Stable` lists the assumptions, from some moment on:
 
-- **Validators.** The honest ones are a quorum, act without delay, and do not crash any more.
+- **Validators.** The honest ones are a quorum for any value, act without delay, and do not crash any more.
 - **Network.** There is a bound on the time an honest message takes to arrive **with its whole
   history**. Validators need not know it. The Rust code refuses some messages of faulty validators
   to keep histories small (see Flooding in the top-level README). That it never refuses an honest
@@ -137,7 +148,7 @@ voting. That step, and the base chain's own consensus (Simplex), are assumed her
 
 | Lean | Rust |
 | --- | --- |
-| `Graph.faults`, `quorum`, `crossFaults`, `Valid` | `Graph::new` |
+| `Graph.plain`, `faults`, `quorum`, `plain_valid` | `Graph::new` |
 | `Graph.common`, `isQuorum`, `connected` | `Bits::common`, `Graph::is_quorum`, `Graph::connected` |
 | `Graph.maxDepth` | `Graph::compute_max_depth` |
 | `Msg`, `Info`, `Ballot` | `Message`, `Info`, `Ballot` |

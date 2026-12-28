@@ -61,8 +61,8 @@ def Run.Proposes (R : Run) (G : Graph) (T : Timing) (X : Chain) (r t : Nat) : Pr
 /-- What honest validators of `X`, and the network between them, do from `start` on. -/
 structure Stable (G : Graph) (X : Chain) (H : Validators) (T : Timing) (R : Run) (start : Nat) :
     Prop where
-  /-- The honest validators of `X` are enough for a quorum. -/
-  quorum : G.isQuorum X H = true
+  /-- The honest validators of `X` are enough for a quorum, for any value. -/
+  quorum : ∀ v, G.isQuorum X v H = true
   members : ∀ i, H i = true → G.mem X i = true ∧ i < G.N
   /-- Validators may start with any log, for example after a crash. -/
   logs : ∀ i, H i = true → ∃ log k, R.state i start = accOf G i log k
