@@ -11,10 +11,11 @@
 //! be applied whatever happens. In between, users send ordinary transactions to any contract. A
 //! transaction that would change a locked slot does not get into a block, whichever contract does it.
 use crate::{
+    calls::{Called, Loaded, Place},
     eth::AccessList,
     market::Slot,
     state::Refusal,
-    tx::{Asset, Request, UserId, record},
+    tx::{Asset, Op, Request, UserId, record},
 };
 use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, Write};
@@ -51,7 +52,7 @@ pub const BLOCK_GAS: u64 = 10_000_000;
 /// Most bytes that a transaction can carry. Enough to create the largest contracts.
 pub(crate) const MAX_DATA: usize = 64 * 1024;
 /// The rules never change, or validators would disagree about old blocks.
-const RULES: SpecId = SpecId::PRAGUE;
+pub(crate) const RULES: SpecId = SpecId::PRAGUE;
 
 /// Runtime code of `contracts/Market.sol`, from `contracts/build.sh`.
 const CODE: &str = include_str!("../contracts/Market.hex");
@@ -170,6 +171,16 @@ record!(
     }
 );
 
+impl From<&revm::primitives::Log> for Log {
+    fn from(log: &revm::primitives::Log) -> Self {
+        Self {
+            address: log.address.into_array(),
+            topics: log.topics().iter().map(|topic| topic.0).collect(),
+            data: log.data.data.0.clone(),
+        }
+    }
+}
+
 impl Account {
     const EMPTY: Self = Self { balance: 0, nonce: 0, code: Bytes::new(), storage: BTreeMap::new() };
 }
@@ -204,8 +215,10 @@ record!(
         receipts: BTreeMap<Digest, Receipt> = (RangeCfg::from(..), ((), ())),
         /// Who agreed to which programs, until they hear of the result.
         asked: BTreeMap<(Digest, Address), Asked> = (RangeCfg::from(..), (((), ()), ())),
-        /// The transactions of this block.
+        /// The transactions of this block. The calls of merges come first.
         results: Vec<Done> = (RangeCfg::from(..), ()),
+        /// The calls of merges that this block applies.
+        merged: Vec<Op> = (RangeCfg::from(..), ()),
     }
 );
 
@@ -217,11 +230,49 @@ pub fn address(user: &UserId) -> Address {
 /// The numbers of the contract that are only there to agree with others.
 const SUPPLY: u8 = 9;
 
+fn word(bytes: &[u8]) -> [u8; 32] {
+    U256::from_be_slice(bytes).to_be_bytes()
+}
+
+/// Where Solidity has `map[key]`, if `map` is there.
+fn entry(map: [u8; 32], key: &[u8]) -> [u8; 32] {
+    keccak256([word(key), map].concat()).0
+}
+
 /// Where the contract has `held[kind][user]`.
 fn place(kind: u8, user: Address) -> [u8; 32] {
-    let word = |bytes: &[u8]| U256::from_be_slice(bytes).to_be_bytes::<32>();
-    let outer = keccak256([word(&[kind]), [0; 32]].concat());
-    keccak256([word(&user), outer.0].concat()).0
+    entry(entry(word(&[0]), &[kind]), &user)
+}
+
+/// Where [`MARKET`] has the allowance of this spender.
+pub(crate) fn allowance(owner: Address, spender: Address) -> [u8; 32] {
+    entry(entry(word(&[1]), &owner), &spender)
+}
+
+/// The numbers by which contracts know a slot of this chain, or `None` for the fees, which merges never lock.
+fn kind(home: Asset, slot: &Slot) -> Option<(u8, Address)> {
+    Some(match slot {
+        Slot::Fees => return None,
+        Slot::Native(user) => (0, address(user)),
+        Slot::Bridged(user) => (1, address(user)),
+        Slot::Reserve(asset) => (if *asset == home { 2 } else { 3 }, [0; 20]),
+        Slot::Cash => (4, [0; 20]),
+        Slot::Collateral(user) => (5, address(user)),
+        Slot::Debt(user) => (6, address(user)),
+        Slot::Price => (7, [0; 20]),
+        Slot::Abroad => (8, [0; 20]),
+    })
+}
+
+/// Where [`MARKET`] has the slot on this chain, or `None` for ether of an account.
+pub(crate) fn stored(home: Asset, slot: &Slot) -> Option<[u8; 32]> {
+    let (kind, user) = kind(home, slot)?;
+    (kind > 0).then(|| place(kind, user))
+}
+
+/// What contracts see of every block, besides its height and time.
+pub(crate) fn block() -> BlockEnv {
+    BlockEnv { gas_limit: BLOCK_GAS, basefee: 0, ..BlockEnv::default() }
 }
 
 fn whole(number: U256) -> u64 {
@@ -251,41 +302,83 @@ impl Evm {
             receipts: BTreeMap::new(),
             asked: BTreeMap::new(),
             results: Vec::new(),
+            merged: Vec::new(),
         }
     }
 
     /// Where the contract has the slot, or `None` for ether of an account.
     fn stored(&self, slot: &Slot) -> Option<[u8; 32]> {
-        let (kind, user) = self.kind(slot)?;
-        (kind > 0).then(|| place(kind, user))
+        stored(self.home, slot)
     }
 
-    /// The numbers by which contracts know the slot, or `None` for the fees, which merges never lock.
-    fn kind(&self, slot: &Slot) -> Option<(u8, Address)> {
-        Some(match slot {
-            Slot::Fees => return None,
-            Slot::Native(user) => (0, address(user)),
-            Slot::Bridged(user) => (1, address(user)),
-            Slot::Reserve(asset) => (if *asset == self.home { 2 } else { 3 }, [0; 20]),
-            Slot::Cash => (4, [0; 20]),
-            Slot::Collateral(user) => (5, address(user)),
-            Slot::Debt(user) => (6, address(user)),
-            Slot::Price => (7, [0; 20]),
-            Slot::Abroad => (8, [0; 20]),
-        })
-    }
-
-    /// Lets contracts see that these slots are locked, or not any more.
-    pub(crate) fn show_locks(&mut self, locks: &BTreeSet<Slot>, locked: bool) {
-        let places: Vec<_> = locks.iter().filter_map(|slot| self.kind(slot)).collect();
+    /// Lets contracts see that these slots and words are locked, or not any more.
+    pub(crate) fn show_locks(
+        &mut self,
+        locks: &BTreeSet<Slot>,
+        words: &BTreeSet<Place>,
+        locked: bool,
+    ) {
+        let slots = locks.iter().filter_map(|slot| kind(self.home, slot));
+        let slots = slots.map(|(kind, user)| place(kind, user));
+        let words = words.iter().map(|(contract, w)| entry(entry(word(&[4]), contract), w));
         let storage = &mut self.accounts.get_mut(&SYSTEM).expect("never removed").storage;
-        for (kind, user) in places {
+        for place in slots.chain(words) {
             if locked {
-                storage.insert(place(kind, user), U256::ONE.to_be_bytes());
+                storage.insert(place, word(&[1]));
             } else {
-                storage.remove(&place(kind, user));
+                storage.remove(&place);
             }
         }
+    }
+
+    /// Whether the contract lets merges lock its storage and ether, by `open` of the system contract.
+    pub fn is_open(&self, contract: &Address) -> bool {
+        *contract == MARKET || self.storage(&SYSTEM, &entry(word(&[3]), contract)) != [0; 32]
+    }
+
+    /// Whether everything on the program's list is here as it says, and may be locked.
+    pub(crate) fn lists(&self, request: &Request) -> bool {
+        let called = request.calls().any(|(_, call)| call.chain == self.home);
+        let listed: BTreeSet<_> = request.list.on(self.home).map(|c| c.address).collect();
+        // The partner would take a contract for a user, whom calls can pay without running any code.
+        let hidden = |slot: &Slot| match slot {
+            Slot::Native(user) => {
+                let address = address(user);
+                self.code(&address).is_some() && !listed.contains(&address)
+            }
+            _ => false,
+        };
+        request.list.on(self.home).all(|contract| {
+            self.code(&contract.address).is_some_and(|code| contract.matches(code))
+                && (!contract.locks() || self.is_open(&contract.address))
+        }) && !(called && request.slots(self.home).any(|slot| hidden(&slot)))
+    }
+
+    /// The contracts with these words, for a join.
+    pub(crate) fn load(&self, wanted: BTreeMap<Address, BTreeSet<[u8; 32]>>) -> Vec<Loaded> {
+        let load = |(address, places): (Address, BTreeSet<[u8; 32]>)| Loaded {
+            address,
+            code: self.code(&address).cloned().unwrap_or_default(),
+            words: places.into_iter().map(|p| (p, self.storage(&address, &p))).collect(),
+        };
+        wanted.into_iter().map(load).collect()
+    }
+
+    /// Writes a word that a merge had locked.
+    pub(crate) fn set_word(&mut self, (address, place): Place, word: [u8; 32]) {
+        let Some(account) = self.accounts.get_mut(&address) else { return };
+        if word == [0; 32] {
+            account.storage.remove(&place);
+        } else {
+            account.storage.insert(place, word);
+        }
+    }
+
+    /// Notes a call of a merge, for the block that applies it.
+    pub(crate) fn note_call(&mut self, called: &Called) {
+        let nonce = self.nonce(&called.done.from);
+        self.merged.push(called.op.clone());
+        self.results.push(Done { nonce, ..called.done.clone() });
     }
 
     /// Whether the user agreed to this program by the system contract.
@@ -302,6 +395,22 @@ impl Evm {
         let place = keccak256([word(&user), outer.0].concat()).0;
         let storage = &mut self.accounts.get_mut(&SYSTEM).unwrap().storage;
         storage.insert(place, U256::from(gas + 1).to_be_bytes());
+    }
+
+    /// As if this user had agreed to the program.
+    #[cfg(test)]
+    pub(crate) fn pretend_agreed(&mut self, program: &Request, user: Address) {
+        self.pretend_asked(&program.id(), user, 0);
+        let asked = Asked { gas: 0, expires: program.expires, ran: None };
+        self.asked.insert((program.id(), user), asked);
+    }
+
+    /// As if someone had created this contract, which is open, with this much ether.
+    #[cfg(test)]
+    pub(crate) fn pretend_contract(&mut self, address: Address, code: Bytes, balance: u64) {
+        let account = Account { balance, nonce: 1, code, storage: BTreeMap::new() };
+        self.accounts.insert(address, account);
+        self.set_word((SYSTEM, entry(word(&[3]), &address)), word(&[1]));
     }
 
     /// Notes how a program ended.
@@ -469,10 +578,16 @@ impl Evm {
         self.accounts.get(address).map(|account| &account.code).filter(|code| !code.is_empty())
     }
 
+    /// Forgets what the last block did.
+    pub(crate) fn clear(&mut self) {
+        self.results.clear();
+        self.merged.clear();
+    }
+
     /// Starts the next block. Forgets receipts of programs that are not `recent`.
     pub(crate) fn begin(&mut self, recent: impl Fn(&Digest) -> bool) {
         self.gas = 0;
-        self.results.clear();
+        self.results.truncate(self.merged.len());
         self.receipts.retain(|id, _| recent(id));
     }
 
@@ -506,7 +621,7 @@ impl Evm {
         id: Digest,
         call: &Call,
         price: u64,
-        locks: &BTreeSet<Slot>,
+        (locks, words): (&BTreeSet<Slot>, &BTreeSet<Place>),
         (height, time): (u64, u64),
     ) -> Result<(), Refusal> {
         if !self.fits([call.from].iter()) || !self.affords(call, price) {
@@ -516,7 +631,7 @@ impl Evm {
             return Err(Refusal::Full);
         }
         let ran = self.simulate(call, height, time, price).ok_or(Refusal::Failed)?;
-        if self.breaks(&ran.changes, locks) {
+        if self.breaks(&ran.changes, locks) || breaks_word(&ran.changes, words) {
             return Err(Refusal::Locked);
         }
         self.apply(id, call, price, ran, time);
@@ -576,9 +691,7 @@ impl Evm {
             number: U256::from(height),
             timestamp: U256::from(time / 1000),
             beneficiary: FEES.into(),
-            gas_limit: BLOCK_GAS,
-            basefee: 0,
-            ..BlockEnv::default()
+            ..block()
         };
         let access = call.access.iter().map(|(address, places)| AccessListItem {
             address: (*address).into(),
@@ -606,12 +719,7 @@ impl Evm {
         });
         let done = context.build_mainnet().transact(tx).ok()?;
         let gas = done.result.tx_gas_used();
-        let logs = done.result.logs().iter().map(|log| Log {
-            address: log.address.into_array(),
-            topics: log.topics().iter().map(|topic| topic.0).collect(),
-            data: log.data.data.0.clone(),
-        });
-        let logs = logs.collect(); // None if it failed.
+        let logs = done.result.logs().iter().map(Log::from).collect(); // None if it failed.
         let (ran, output, created) = match done.result {
             ExecutionResult::Success { output, .. } => {
                 (true, output.data().0.clone(), output.address().map(|a| a.into_array()))
@@ -639,6 +747,15 @@ impl Evm {
             (None, _) => ether(FEES),
         })
     }
+}
+
+/// Whether the changes affect a word that is locked.
+fn breaks_word(changes: &EvmState, words: &BTreeSet<Place>) -> bool {
+    words.iter().any(|(contract, place)| {
+        let contract = changes.get(&RevmAddress::from(*contract));
+        let word = contract.and_then(|c| c.storage.get(&U256::from_be_bytes(*place)));
+        word.is_some_and(|word| word.is_changed())
+    })
 }
 
 /// Reads the system contract's event for a new request: the program's id, who agreed, how much gas they want
@@ -1121,6 +1238,7 @@ mod tests {
                 fee: None,
                 expires,
                 asked: vec![],
+                list: Default::default(),
                 signatures: vec![],
             };
             assert_eq!(state.ready(Asset::B, &request), evm.is_none());

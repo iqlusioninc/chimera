@@ -3,6 +3,7 @@
 //!
 //! Everything is a [`Slot`] with one number in it. A merge locks slots, whatever they stand for.
 use crate::{
+    calls::{Calls, Failure, Why},
     evm::{Evm, Rules},
     state::State,
     tx::{Asset, Op, TRANSIT, UserId, View},
@@ -157,6 +158,9 @@ pub struct Contracts {
     /// What a payer owes on top for every user whose key the chain has not seen, because it keeps the
     /// key forever. That is the payer of a payment, or everyone who signs a program.
     pub key_fee: u64,
+    /// What a merge pays for each unit of gas that its calls ask for, whichever chain they are on, because both
+    /// chains run all of them.
+    pub merge_gas_price: u64,
     /// Keeps everything in an EVM with these rules, see [`evm`](crate::evm).
     pub evm: Option<Rules>,
 }
@@ -201,6 +205,7 @@ pub fn genesis(
         state.min_bid = own.min_bid;
         state.min_fee = own.min_fee;
         state.key_fee = own.key_fee;
+        state.merge_gas_price = own.merge_gas_price;
         states.push(state);
     }
     states.try_into().ok()
@@ -339,9 +344,19 @@ impl Run {
                 self.take(*chain, Slot::Fees, *amount)?;
                 self.put(*chain, Slot::Native(*treasurer), *amount)
             }
-            // Only works by itself, see `State::call`.
-            Op::Evm { .. } => None,
+            // The first only works by itself, see `State::call`. The other needs more than numbers.
+            Op::Evm { .. } | Op::Call { .. } => None,
         }
+    }
+
+    /// Returns what was borrowed, and checks that nothing is left on its way.
+    fn finish(mut self) -> Option<View> {
+        for (chain, account, amount) in std::mem::take(&mut self.owed) {
+            self.take(chain, Slot::Bridged(account), amount)?;
+            self.put(chain, Slot::Cash, amount)?;
+        }
+        let same = self.passing.iter().all(|(key, number)| self.view.get(key) == Some(number));
+        same.then_some(self.view)
     }
 
     fn healthy(&self, chain: Asset, user: &UserId, percent: u64) -> Option<bool> {
@@ -351,18 +366,25 @@ impl Run {
     }
 }
 
-/// Runs a program over the slots it touches. Returns their new values, or `None` if a step fails
-/// or a flash loan cannot be returned at the end, or something is left with [`TRANSIT`] or missing there.
-pub fn execute(ops: &[Op], view: View) -> Option<View> {
+/// Runs a program over the slots it touches, and returns their new values. It fails if a step does, if a flash
+/// loan cannot be returned at the end, or if something is left with [`TRANSIT`] or missing there. Without
+/// `calls`, no step can call a contract.
+pub(crate) fn execute(
+    ops: &[Op],
+    view: View,
+    mut calls: Option<&mut Calls<'_>>,
+) -> Result<View, Failure> {
     let transit = view.iter().filter(|((_, slot), _)| slot.user() == Some(&TRANSIT));
     let passing = transit.map(|(key, number)| (key.clone(), *number)).collect();
     let mut run = Run { view, owed: Vec::new(), passing };
-    ops.iter().try_for_each(|op| run.step(op))?;
-    for (chain, account, amount) in std::mem::take(&mut run.owed) {
-        run.take(chain, Slot::Bridged(account), amount)?;
-        run.put(chain, Slot::Cash, amount)?;
+    for (step, op) in ops.iter().enumerate() {
+        let done = match (op, &mut calls) {
+            (Op::Call { .. }, Some(calls)) => calls.call(op, step, &mut run.view),
+            _ => run.step(op).ok_or(Why::Refused),
+        };
+        done.map_err(|why| Failure { step, why })?;
     }
-    run.passing.iter().all(|(key, number)| run.view.get(key) == Some(number)).then_some(run.view)
+    run.finish().ok_or(Failure { step: ops.len(), why: Why::Refused })
 }
 
 #[cfg(test)]
@@ -408,13 +430,14 @@ mod tests {
             fee: None,
             expires: MAX_EXPIRY,
             asked: Vec::new(),
+            list: Default::default(),
             signatures: Vec::new(),
         };
         let view = request.footprint().into_iter().map(|key| {
             let value = states[key.0 as usize].get(&key.1);
             (key, value)
         });
-        let Some(view) = execute(ops, view.collect()) else { return false };
+        let Ok(view) = execute(ops, view.collect(), None) else { return false };
         for ((chain, slot), value) in view {
             states[chain as usize].set([(slot, value)]);
         }
@@ -573,6 +596,7 @@ mod tests {
                 min_bid: 0,
                 min_fee: 0,
                 key_fee: 0,
+                merge_gas_price: 0,
                 evm: (evm > 0).then_some(FREE),
             });
             let accounts =

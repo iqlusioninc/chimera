@@ -1,5 +1,6 @@
 //! Accounts of a base chain and how blocks change them.
 use crate::{
+    calls::{self, Budget, Place},
     demand::Demand,
     eth::Transaction,
     evm::Evm,
@@ -34,6 +35,8 @@ pub struct State {
     pub evm: Option<Evm>,
     /// What the open join has locked.
     pub locks: BTreeSet<Slot>,
+    /// Words of contracts that it has locked.
+    pub words: BTreeSet<Place>,
     /// Merged blocks up to this lane height have been applied.
     pub lane_height: u64,
     /// Number of blocks applied.
@@ -67,6 +70,8 @@ pub struct State {
     pub(crate) min_fee: u64,
     /// What it costs to add a user's key to `keys`. Never changes.
     pub(crate) key_fee: u64,
+    /// What merges pay both chains for each unit of gas. Never changes.
+    pub(crate) merge_gas_price: u64,
 }
 
 /// Why a program cannot run now.
@@ -92,6 +97,7 @@ impl Default for State {
             balances: BTreeMap::new(),
             evm: None,
             locks: BTreeSet::new(),
+            words: BTreeSet::new(),
             lane_height: 0,
             height: 0,
             time: 0,
@@ -108,6 +114,7 @@ impl Default for State {
             demand: Demand::NONE,
             min_fee: 0,
             key_fee: 0,
+            merge_gas_price: 0,
         }
     }
 }
@@ -117,6 +124,7 @@ impl Write for State {
         self.balances.write(buf);
         self.evm.write(buf);
         self.locks.write(buf);
+        self.words.write(buf);
         self.lane_height.write(buf);
         self.height.write(buf);
         self.time.write(buf);
@@ -133,6 +141,7 @@ impl Write for State {
         self.demand.write(buf);
         self.min_fee.write(buf);
         self.key_fee.write(buf);
+        self.merge_gas_price.write(buf);
     }
 }
 
@@ -141,6 +150,7 @@ impl EncodeSize for State {
         self.balances.encode_size()
             + self.evm.encode_size()
             + self.locks.encode_size()
+            + self.words.encode_size()
             + self.lane_height.encode_size()
             + self.height.encode_size()
             + self.time.encode_size()
@@ -157,6 +167,7 @@ impl EncodeSize for State {
             + self.demand.encode_size()
             + self.min_fee.encode_size()
             + self.key_fee.encode_size()
+            + self.merge_gas_price.encode_size()
     }
 }
 
@@ -168,6 +179,7 @@ impl Read for State {
             balances: BTreeMap::read_cfg(buf, &(any, ((), ())))?,
             evm: Option::read(buf)?,
             locks: BTreeSet::read_cfg(buf, &(any, ()))?,
+            words: BTreeSet::read_cfg(buf, &(any, ((), ())))?,
             lane_height: u64::read(buf)?,
             height: u64::read(buf)?,
             time: u64::read(buf)?,
@@ -184,6 +196,7 @@ impl Read for State {
             demand: Demand::read_cfg(buf, &())?,
             min_fee: u64::read(buf)?,
             key_fee: u64::read(buf)?,
+            merge_gas_price: u64::read(buf)?,
         })
     }
 }
@@ -331,10 +344,11 @@ impl State {
         true
     }
 
-    /// What a program pays the chain: its bid for every slot, and for keys that are new. `None` if that
-    /// is more than any balance.
+    /// What a program pays the chain: its bid for everything that it uses there, the gas of all its calls, and for
+    /// keys that are new. `None` if that is more than any balance.
     pub fn price(&self, asset: Asset, request: &Request) -> Option<u64> {
-        request.cost(asset)?.checked_add(self.key_fees(&request.signers())?)
+        let gas = request.gas().checked_mul(self.merge_gas_price)?;
+        request.cost(asset)?.checked_add(gas)?.checked_add(self.key_fees(&request.signers())?)
     }
 
     /// Least bid that a new join should have for each slot. It rises while joins are full, and then falls
@@ -434,7 +448,7 @@ impl State {
         let mut view: View =
             footprint.into_iter().map(|key| (key.clone(), self.get(&key.1))).collect();
         view.extend(paid.into_iter().map(|(slot, value)| ((asset, slot), value)));
-        request.execute(view).ok_or(Refusal::Failed)
+        request.execute(view).map_err(|_| Refusal::Failed)
     }
 
     /// Runs a program that only concerns this chain, or changes nothing if it fails.
@@ -447,7 +461,7 @@ impl State {
         self.set(view.into_iter().map(|((_, slot), value)| (slot, value)));
         if let (Some(call), Some(evm)) = (request.evm(), &mut self.evm) {
             let (id, price, when) = (request.id(), evm.rules.gas_price, (self.height, self.time));
-            if evm.run(id, &call, price, &self.locks, when).is_err() {
+            if evm.run(id, &call, price, (&self.locks, &self.words), when).is_err() {
                 self.set(before);
                 return false;
             }
@@ -472,7 +486,8 @@ impl State {
             Ordering::Greater => return Err(Refusal::Early),
             Ordering::Equal => {}
         }
-        evm.run(tx.hash, &tx.call(from), price, &self.locks, (self.height, self.time))?;
+        let locks = (&self.locks, &self.words);
+        evm.run(tx.hash, &tx.call(from), price, locks, (self.height, self.time))?;
         self.claim([UserId::wallet(from)].into_iter());
         Ok(())
     }
@@ -501,8 +516,17 @@ impl State {
         let id = request.id();
         !self.done(&id)
             && self.timely(request)
+            && self.lists(asset, request)
             && (self.tries.contains_key(&id)
                 || self.known_apart(asset, request) && self.pay(asset, request, least).is_some())
+    }
+
+    /// Whether the chain has everything on this chain's part of the program's list, and may lock it.
+    fn lists(&self, asset: Asset, request: &Request) -> bool {
+        match &self.evm {
+            Some(evm) => evm.lists(request),
+            None => request.calls().all(|(_, call)| call.chain != asset),
+        }
     }
 
     /// Charges a program for the next join. If the other chain left it out before, it has paid.
@@ -512,6 +536,7 @@ impl State {
             || !self.timely(request)
             || !self.known_apart(asset, request)
             || !self.accepts(asset, request)
+            || !self.lists(asset, request)
         {
             return None;
         }
@@ -534,12 +559,20 @@ impl State {
         self.joined += 1;
         self.demand.joined(programs.iter().map(|program| &program.request));
         self.locks = programs.iter().flat_map(|p| p.request.slots(asset)).collect();
+        let wanted = calls::wanted(programs.iter().map(|p| &p.request), asset);
+        let words =
+            wanted.iter().flat_map(|(address, places)| places.iter().map(|p| (*address, *p)));
+        self.words = words.collect();
+        let (mut contracts, mut chain_id) = (Vec::new(), 0);
         if let Some(evm) = &mut self.evm {
-            evm.show_locks(&self.locks, true);
+            (contracts, chain_id) = (evm.load(wanted), evm.rules.chain_id);
+            evm.show_locks(&self.locks, &self.words, true);
         }
+        let version = calls::VERSION;
         let locked = self.locks.iter().map(|slot| (slot.clone(), self.get(slot))).collect();
         let (asks, period) = (self.current_bid(), self.demand.period);
-        Join { seq: self.joined, programs, locked, asks, period }
+        let seq = self.joined;
+        Join { seq, programs, locked, contracts, version, chain_id, asks, period }
     }
 
     /// Commits to running these programs in the next merged block, best bid first. If this returns
@@ -548,6 +581,7 @@ impl State {
         if !self.idle(asset)
             || requests.is_empty()
             || !requests.is_sorted_by(|a, b| a.rank() < b.rank())
+            || !Budget::all_fit(requests.iter())
         {
             return None;
         }
@@ -563,6 +597,9 @@ impl State {
         }
         let Some(tip) = history.tip(to) else { return false };
         self.lane_tip = tip;
+        if let Some(evm) = &mut self.evm {
+            evm.clear();
+        }
         for (_, resolution) in history.resolutions.range(self.lane_height + 1..to + 1) {
             for (id, outcome) in &resolution.outcomes {
                 self.tries.remove(id);
@@ -576,8 +613,16 @@ impl State {
             }
             if resolution.closes[asset as usize] {
                 let locks = std::mem::take(&mut self.locks);
+                let words = std::mem::take(&mut self.words);
                 if let Some(evm) = &mut self.evm {
-                    evm.show_locks(&locks, false);
+                    evm.show_locks(&locks, &words, false);
+                    for (address, place) in words {
+                        if let Some(word) = resolution.words.get(&(asset, address, place)) {
+                            evm.set_word((address, place), *word);
+                        }
+                    }
+                    let calls = resolution.calls.iter().filter(|called| called.chain == asset);
+                    calls.for_each(|called| evm.note_call(called));
                 }
                 let locks = locks.into_iter();
                 let value = |slot: &Slot| resolution.writes.get(&(asset, slot.clone())).copied();

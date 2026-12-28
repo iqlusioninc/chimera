@@ -177,8 +177,8 @@ chimera-node merge --dir net --payer dave "evm B market 10 100000 bf72d917<minim
 ```
 
 Both chains have to compute the same result of a merged block, and neither has the other's state or code. So
-a merged program never calls a contract. It uses the steps that `merge --help` lists, on numbers that both chains
-lock and exchange. An adapter ([`evm.rs`](crates/merge/src/evm.rs)) says where an EVM has each of them:
+most steps of a merged program work on numbers that both chains lock and exchange, and not on contracts. (There is
+also a step that [calls contracts](#calls-to-contracts-in-merges).) An adapter ([`evm.rs`](crates/merge/src/evm.rs)) says where an EVM has each of them:
 
 | What programs use | Where it is in the EVM |
 | --- | --- |
@@ -262,6 +262,36 @@ chimera-node program --dir net --payer dave \
 chimera-node sign --dir net 0x…
 ```
 
+### Calls to contracts in merges
+
+A merged program can also call any contract that opted in, next to its other steps. If the call fails, so does everything
+else, on both chains:
+
+```sh
+chimera-node merge --dir net --payer dave --uses "B 0x<contract> ether 0 0x2a" \
+  "cross A 10 to B dave dave" "call B 0x<contract> 5 100000 <input> dave"
+```
+
+- **The program lists what its calls use** (`--uses`): each contract whose code runs, whether calls use its ether, and the words of
+  its storage. If something is missing, the result says what, such as `word 0x… of 0x… is not listed`, and
+  nothing happens. The program still pays.
+- **The chain that has the contract sends its code and those words along** when it joins, and locks the words. Then all validators
+  of both chains run the call, in the same EVM. A chain that has no EVM does so, too.
+- **A contract opts in** with `Chimera.SYSTEM.open()`, for example when it is created, and out with `close()`. Otherwise
+  anyone could lock its storage. Code that only runs through `delegatecall` need not. The built-in
+  market is always open, but programs list its numbers by name, such as `"B bridged dave"`.
+- **Users agree** to every call in their name, and if a call can change their ether.
+- **Calls cannot** create or destroy contracts or see old blocks. After each call, both chains check that no ether appeared or
+  disappeared, and that nothing changed that is not listed.
+- **It costs** the bid for each listed word and each started KB of code, and `merge_gas_price` of `network.json` for all gas
+  that the program asks for. Both chains charge that, because both run it.
+- **A merged block has room for** 2 million gas, 256 KB of code per chain, and 4096 words and numbers per chain. The
+  slowest code we found takes 130 ms for that much gas on one server: `cargo run --release -p chimera-merge --example gas`.
+- **Events** appear in the block that applies the merge. `isWordLocked` tells contracts which words an open merge has locked.
+
+The caller is always a user or contract of the same chain. The [design](docs/contract-calls.md) says how contracts will call
+across chains and use results in later steps.
+
 ## Guarantees
 
 For chains of `nA` and `nB` validators, each tolerates `f = (n - 1) / 3` faults of its own.
@@ -333,6 +363,9 @@ Any base consensus works if it produces finality certificates that the partner c
 - **Merges by contracts and wallets:** agreeing for others, on the wrong chain or to other terms, forged results,
   programs that are refused, expire or never get an answer, callbacks that burn all their gas, and the example contract
   on a real network.
+- **Calls in merges:** 400 random sets of contracts that must do the same as in an ordinary transaction, and fail if any
+  one thing is missing on the list, contracts that did not opt in, forged code and words, every instruction that
+  could see or change something unlisted, joins with too much gas, code or words, and calls on a real network.
 - **Processes:** the demos above, including a withdrawal of the fees, with real sockets, disks and `SIGKILL`.
 
 Removing the freshness rule, the cross-chain check, a quorum member or either log sync each makes a
@@ -507,11 +540,11 @@ after 0.3 s instead of 1.8 s.
   own, but pays for them.
 - A program that bids less than the partner's `min_bid` can pay the first chain for nothing. So can one that
   bids just enough, if both chains join at once while a minimum changes.
-- Merged programs cannot call contracts of an EVM, only what the adapter knows. Another pool or token needs
-  its own entries there, and rules that both chains run. If the adapter misreads the contract, that chain
-  can lose what the contract has.
-- Contracts can ask for merges, but a merged program still cannot call contracts. It has the same steps as others.
-  There is a [design](docs/contract-calls.md) for that.
+- If the adapter for an EVM misreads the contract with the pool and the market, that chain can lose what the contract has.
+- Merged programs can only call contracts that opted in, which existing ones cannot without a wrapper. Someone has to
+  find out what a call uses, one missing thing at a time, and each try costs a fee. Callers need an account on the
+  contract's chain, and later steps cannot use what a call returns. The [next stage](docs/contract-calls.md) is about that.
+- Both chains need the same version of the EVM. If their joins name different ones, all programs with calls fail.
 - A chain that charges for joins needs a payer who has something there. Contracts and wallets of the partner have
   to find one. Nobody can take back that they agreed before the program expires.
 - If a program needs contracts or wallets of both chains, one chain can start it before those of the other agreed.

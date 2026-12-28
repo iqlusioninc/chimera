@@ -77,6 +77,8 @@ pub struct ChainStatus {
     /// Whether each settled merge request took effect, by request id. Can lack those before the
     /// last state sync.
     pub merges: BTreeMap<String, bool>,
+    /// Why those that both chains joined had no effect.
+    pub failures: BTreeMap<String, String>,
 }
 
 /// A swap pool and a lending market.
@@ -158,6 +160,9 @@ fn status(validator: &Validator) -> Status {
         let history = validator.merger.history(chain);
         // Report only merges whose effect is already in the accounts.
         let applied = history.resolutions.range(..=state.lane_height);
+        let outcomes: Vec<_> = applied.flat_map(|(_, r)| &r.outcomes).collect();
+        let failures =
+            outcomes.iter().filter_map(|(id, o)| Some((hex(id), o.failure?.to_string())));
         let status = ChainStatus {
             height: state.height,
             time: state.time,
@@ -167,9 +172,8 @@ fn status(validator: &Validator) -> Status {
             synced_height: base.synced(),
             accounts: users.into_iter().map(|k| (hex(&k.encode()), account(k))).collect(),
             market,
-            merges: applied
-                .flat_map(|(_, r)| r.outcomes.iter().map(|(id, outcome)| (hex(id), outcome.ran)))
-                .collect(),
+            failures: failures.collect(),
+            merges: outcomes.iter().map(|(id, outcome)| (hex(id), outcome.ran)).collect(),
         };
         chains.insert(["A", "B"][chain.index()].to_string(), status);
     }
@@ -252,6 +256,7 @@ async fn view(
         fee: None,
         expires: 0,
         asked: vec![],
+        list: Default::default(),
         signatures: vec![],
     }
     .evm();
@@ -263,6 +268,17 @@ async fn view(
     // It can take as long as a whole block.
     let result = tokio::task::block_in_place(run);
     result.map(Json).ok_or(StatusCode::BAD_REQUEST)
+}
+
+/// The code of a contract in hex, empty if there is none.
+async fn code(
+    State(validator): State<Arc<Validator>>,
+    UrlPath((chain, address)): UrlPath<(String, String)>,
+) -> Result<String, StatusCode> {
+    let address = parse(&address).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let state = evm(&validator, &chain)?;
+    let code = state.evm.as_ref().and_then(|evm| evm.code(&address));
+    Ok(code.map(|code| hex(code)).unwrap_or_default())
 }
 
 /// Whether a request ran or failed, in a finalized block of any of this validator's
@@ -367,6 +383,7 @@ pub fn run(dir: &Path, index: usize, listen: Option<SocketAddr>) -> Result<()> {
             .route("/merge", post(merge))
             .route("/done/{request}", get(done))
             .route("/evm/{chain}/receipt/{program}", get(receipt))
+            .route("/evm/{chain}/code/{address}", get(code))
             .route("/evm/{chain}/view", post(view))
             .route("/rpc/{chain}", post(rpc::serve).options(rpc::preflight))
             .layer(DefaultBodyLimit::max(2 * 1024 * 1024))

@@ -6,13 +6,15 @@ use crate::{
 use anyhow::{Context as _, Result, bail, ensure};
 use chimera_lane::keys::PrivateKey;
 use chimera_merge::{
+    calls::{Contract, List},
     evm::{Address, Data, MARKET, address},
-    market::{ALL, PRICE_SCALE},
+    market::{ALL, PRICE_SCALE, Slot},
     state::KEEP_SPENT,
     tx::{Asset, Fee, MAX_EXPIRY, Op, Request, TRANSIT, Transfer, User as _, UserId},
 };
 use commonware_codec::Encode;
 use commonware_formatting::{from_hex, hex};
+use revm::primitives::keccak256;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -66,12 +68,21 @@ pub struct FeeArgs {
     /// Seconds after which no chain starts the program any more, at most 23 hours.
     #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=MAX_EXPIRES_IN))]
     pub expires_in: u64,
+    /// What "call" steps use besides the caller's own ether. Repeat it for each contract, and for each number that the
+    /// chains know by name:
+    ///
+    /// "B 0x... ether 0 0x2a" is a contract with its ether and two words of its storage. Contracts that lend only
+    /// their code need neither. "B market allowance alice 0x..." is the built-in market, with an allowance of its
+    /// token. The others are "B native alice", "B bridged alice", "B reserve A", "B cash", "B price", "B abroad",
+    /// "B collateral alice" and "B debt alice". If something is missing, the result says what.
+    #[arg(long)]
+    pub uses: Vec<String>,
 }
 
 impl FeeArgs {
     /// Pays the least that is possible.
     pub fn least(payer: &str) -> Self {
-        Self { payer: payer.into(), bid_a: None, bid_b: None, expires_in: 600 }
+        Self { payer: payer.into(), bid_a: None, bid_b: None, expires_in: 600, uses: vec![] }
     }
 }
 
@@ -269,8 +280,79 @@ impl Client {
                 gas: gas.parse()?,
                 data: Data(from_hex(data).context("the input is not hex")?.into()),
             },
+            ["call", chain, to, value, gas, data, user] => Op::Call {
+                chain: asset(chain)?,
+                from: self.public(user)?,
+                to: self.address(to)?,
+                value: value.parse()?,
+                gas: gas.parse()?,
+                data: Data(from_hex(data).context("the input is not hex")?.into()),
+            },
             _ => bail!("cannot parse step {text:?}"),
         })
+    }
+
+    /// Adds what this says to the list of a program, see [`FeeArgs::uses`].
+    fn add_use(&self, list: &mut List, text: &str) -> Result<()> {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let asset = |word: &str| word.parse::<AssetArg>().map(|a| a.0).map_err(anyhow::Error::msg);
+        let [chain, rest @ ..] = &words[..] else { bail!("nothing to use") };
+        let chain = asset(chain)?;
+        let slot = match rest {
+            ["native", user] => Slot::Native(self.public(user)?),
+            ["bridged", user] => Slot::Bridged(self.public(user)?),
+            ["collateral", user] => Slot::Collateral(self.public(user)?),
+            ["debt", user] => Slot::Debt(self.public(user)?),
+            ["reserve", of] => Slot::Reserve(asset(of)?),
+            ["cash"] => Slot::Cash,
+            ["price"] => Slot::Price,
+            ["abroad"] => Slot::Abroad,
+            [contract, rest @ ..] => {
+                let address = self.address(contract)?;
+                let code = self.code(chain, &address)?;
+                ensure!(
+                    !code.is_empty(),
+                    "there is no contract {contract} on chain {}",
+                    name(chain)
+                );
+                let (hash, size) = (keccak256(&code).0, code.len() as u32);
+                let (words, allowances) = (vec![], vec![]);
+                let mut contract =
+                    Contract { chain, address, hash, size, ether: false, words, allowances };
+                let mut rest = rest.iter();
+                while let Some(word) = rest.next() {
+                    match *word {
+                        "ether" => contract.ether = true,
+                        "allowance" => {
+                            let mut next =
+                                || self.address(rest.next().context("whose allowance?")?);
+                            contract.allowances.push((next()?, next()?));
+                        }
+                        word => contract.words.push(place(word)?),
+                    }
+                }
+                contract.words.sort();
+                contract.words.dedup();
+                contract.allowances.sort();
+                contract.allowances.dedup();
+                list.contracts.push(contract);
+                return Ok(());
+            }
+            [] => bail!("cannot parse {text:?}"),
+        };
+        list.slots.push((chain, slot));
+        Ok(())
+    }
+
+    /// A contract's code.
+    fn code(&self, chain: Asset, address: &Address) -> Result<Vec<u8>> {
+        let path = format!("/evm/{}/code/{}", name(chain), hex(address));
+        let code = self.members(chain).find_map(|member| {
+            let mut reply = self.agent.get(format!("http://{}{path}", member.api)).call().ok()?;
+            reply.body_mut().read_to_string().ok()
+        });
+        let code = code.with_context(|| format!("chain {} has no EVM, or is down", name(chain)))?;
+        from_hex(&code).context("a validator sent no code")
     }
 
     /// The address in an EVM of a user, of the "market" contract, or in hex.
@@ -321,7 +403,13 @@ impl Client {
         let expires = (now as u64).saturating_add(fee.expires_in.saturating_mul(1000));
         let payer = self.public(&fee.payer)?;
         let (nonce, asked, signatures) = (rand::random(), Vec::new(), Vec::new());
-        let mut request = Request { ops: steps, nonce, fee: None, expires, asked, signatures };
+        let mut list = List::default();
+        fee.uses.iter().try_for_each(|text| self.add_use(&mut list, text))?;
+        list.contracts.sort_by_key(|contract| (contract.chain, contract.address));
+        list.slots.sort();
+        list.slots.dedup();
+        let mut request =
+            Request { ops: steps, nonce, fee: None, expires, asked, list, signatures };
         let chains = chains(&request);
         let bid = |chain| {
             // Only merges pay more when many wait.
@@ -364,7 +452,7 @@ impl Client {
         }
         ensure!(
             request.merges(),
-            "only a single chain's program can set a price, withdraw fees or use an EVM"
+            "a merge cannot set a price, withdraw fees or use \"evm\", and the calls or their list may be too large"
         );
         // Either chain may be down. The merge then waits for it. But only the chain where someone agrees knows
         // if they did, and it does not keep the program until then.
@@ -418,12 +506,13 @@ impl Client {
         let missed = |view: &ChainStatus| {
             request.expired(view.time) && !view.joining && !view.merges.contains_key(&id)
         };
-        let (mut results, mut expired) = (Vec::new(), false);
+        let (mut results, mut expired, mut failure) = (Vec::new(), false, None);
         wait(limit, || {
             let views = [self.views(Asset::A), self.views(Asset::B)];
             expired = views.iter().any(|v| !v.is_empty() && v.iter().all(missed));
             let views = views.concat();
             results = views.iter().map(|v| v.merges.get(&id).copied()).collect();
+            failure = views.iter().find_map(|v| v.failures.get(&id).cloned());
             expired || !results.is_empty() && results.iter().all(Option::is_some)
         })
         .with_context(|| {
@@ -437,7 +526,10 @@ impl Client {
         }
         let executed = results.iter().filter(|r| **r == Some(true)).count();
         match executed {
-            0 => Ok("The merge had no effect: a step failed, or one chain refused it.".into()),
+            0 => Ok(match failure {
+                Some(failure) => format!("The merge had no effect: {failure}."),
+                None => "The merge had no effect: one chain refused it.".into(),
+            }),
             n if n == results.len() => Ok("The merge took effect on both chains.".into()),
             _ => bail!("validators disagree about merge {id}: {results:?}"),
         }
@@ -490,6 +582,18 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// A word of storage: a number, or up to 32 bytes in hex.
+fn place(text: &str) -> Result<[u8; 32]> {
+    let digits = match text.strip_prefix("0x") {
+        Some(digits) => format!("{digits:0>64}"),
+        None => {
+            format!("{:064x}", text.parse::<u64>().with_context(|| format!("no word {text:?}"))?)
+        }
+    };
+    let bytes = from_hex(&digits).with_context(|| format!("no word {text:?}"))?;
+    bytes.try_into().ok().context("a word has 32 bytes")
 }
 
 /// Polls until `done`, or fails after `limit`.

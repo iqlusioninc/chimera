@@ -3,10 +3,10 @@
 set -eu
 cd "$(dirname "$0")"
 trap 'rm -f new' EXIT
-# The example is for tests, which have to create it.
-for name in Market System Buyer; do
+# Tests have to create the last two.
+for name in Market System Buyer Probe; do
     kind=--bin-runtime
-    [ $name != Buyer ] || kind=--bin
+    case $name in Buyer | Probe) kind=--bin ;; esac
     "${SOLC:-solc}" --optimize --evm-version prague --metadata-hash none --no-cbor-metadata \
         $kind $name.sol 2>/dev/null \
         | awk -v name="$name.sol:$name " 'index($0, name) { found = 1 } found && /^[0-9a-f]+$/ { print; exit }' > new

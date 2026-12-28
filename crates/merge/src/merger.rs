@@ -1,6 +1,7 @@
 //! The lane application: decides what goes into merged blocks and what they do.
 use crate::{
-    demand,
+    calls::{Called, Calls, Failure, Site, Words, World},
+    demand, market,
     tx::{Asset, Claim, Join, Merge, Request, Scheme, View},
 };
 use bytes::Bytes;
@@ -23,6 +24,8 @@ pub const MAX_PAYLOAD: usize = 3 * 1024 * 1024;
 pub struct Outcome {
     /// Whether it took effect.
     pub ran: bool,
+    /// Why it had no effect, if both chains joined it.
+    pub failure: Option<Failure>,
     /// When it expires. A chain may not have joined it, but has to know how long to remember it.
     pub expires: u64,
 }
@@ -37,6 +40,10 @@ pub struct Resolution {
     pub outcomes: BTreeMap<Digest, Outcome>,
     /// New values of what the joins had locked. Empty after an abort.
     pub writes: View,
+    /// The same for words of contracts.
+    pub words: Words,
+    /// Calls that took effect, in order.
+    pub calls: Vec<Called>,
 }
 
 /// Executed merges after which a missed program is forgotten, unless it was missed again.
@@ -94,6 +101,11 @@ impl History {
     /// Whether a request took effect, or `None` if it is not settled or that was long ago.
     pub fn outcome(&self, request: &Digest) -> Option<bool> {
         self.resolutions.values().find_map(|r| r.outcomes.get(request).map(|o| o.ran))
+    }
+
+    /// Why a request had no effect, if both chains joined it.
+    pub fn failure(&self, request: &Digest) -> Option<Failure> {
+        self.resolutions.values().find_map(|r| r.outcomes.get(request)?.failure)
     }
 
     /// Programs that only one chain had joined.
@@ -327,39 +339,65 @@ fn verify_merge(merge: &Merge, verifiers: &[Scheme; 2]) -> bool {
 /// holding the other chain's state.
 fn resolve(merge: &Merge) -> Resolution {
     let mut outcomes = BTreeMap::new();
-    let outcome = |request: &Request, ran| Outcome { ran, expires: request.expires };
+    let dropped = |request: &Request| {
+        (request.id(), Outcome { ran: false, failure: None, expires: request.expires })
+    };
+    let (mut words, mut calls) = (Words::new(), Vec::new());
     let (a, b) = match merge {
         Merge::Execute { a, b } => (a, b),
         Merge::Abort(claim) => {
             let programs = &claim.join().expect("verified").programs;
-            let dropped = programs.iter().filter(|p| p.last);
-            outcomes.extend(dropped.map(|p| (p.request.id(), outcome(&p.request, false))));
+            outcomes.extend(programs.iter().filter(|p| p.last).map(|p| dropped(&p.request)));
             let closes = [Asset::A, Asset::B].map(|chain| chain == claim.chain());
-            return Resolution { closes, outcomes, writes: View::new() };
+            return Resolution { closes, outcomes, writes: View::new(), words, calls };
         }
     };
+    let sites = [a, b].map(|claim| {
+        let (join, block) = (claim.join().expect("verified"), &claim.block);
+        let Join { version, chain_id, .. } = *join;
+        Site { version, chain_id, height: block.height, time: block.time }
+    });
     let joins = [a, b].map(|claim| claim.join().expect("verified"));
+    let mut codes = BTreeMap::new();
     let mut writes: View = View::new();
     for (chain, join) in [Asset::A, Asset::B].into_iter().zip(joins) {
         writes.extend(join.locked.iter().map(|(slot, value)| ((chain, slot.clone()), *value)));
+        for contract in &join.contracts {
+            codes.insert((chain, contract.address), contract.code.clone());
+            let loaded = contract.words.iter();
+            words.extend(loaded.map(|(place, word)| ((chain, contract.address, *place), *word)));
+        }
     }
+    let mut world = World { chains: sites, words, codes };
     let [ours, theirs] =
         joins.map(|j| j.programs.iter().map(|p| (p.request.id(), p)).collect::<BTreeMap<_, _>>());
     // Both joins have the same order, so it does not matter which one this follows.
     for program in &joins[0].programs {
         let id = program.request.id();
         if theirs.contains_key(&id) {
-            let result = program.request.execute(writes.clone());
-            outcomes.insert(id, outcome(&program.request, result.is_some()));
-            writes = result.unwrap_or(writes);
+            // It only sees what it listed itself, whatever other programs there are.
+            let request = &program.request;
+            let own = request.footprint().into_iter();
+            let own = own.map(|key| (key.clone(), writes[&key])).collect();
+            let mut run = Calls::new(&world, request);
+            let result = market::execute(&request.ops, own, Some(&mut run));
+            let Calls { words, done, .. } = run;
+            let failure = result.as_ref().err().copied();
+            let ran = failure.is_none();
+            outcomes.insert(id, Outcome { ran, failure, expires: request.expires });
+            if let Ok(own) = result {
+                writes.extend(own);
+                world.words.extend(words);
+                calls.extend(done);
+            }
         }
     }
     for (id, program) in ours.iter().chain(&theirs) {
         if program.last && !outcomes.contains_key(id) {
-            outcomes.insert(*id, outcome(&program.request, false));
+            outcomes.extend([dropped(&program.request)]);
         }
     }
-    Resolution { closes: [true; 2], outcomes, writes }
+    Resolution { closes: [true; 2], outcomes, writes, words: world.words, calls }
 }
 
 impl History {
@@ -470,6 +508,7 @@ pub(crate) mod tests {
     };
     use commonware_cryptography::{Hasher as _, Sha256, Signer as _};
     use commonware_utils::{TryCollect as _, non_empty, ordered::BiMap};
+    use std::sync::LazyLock;
 
     /// Four validators per chain, so a quorum is three.
     pub(crate) fn schemes(chain: Asset) -> Vec<Scheme> {
@@ -525,31 +564,71 @@ pub(crate) mod tests {
         }
     }
 
-    /// Both chains join these programs, as far as they accept them, and the merge is decided.
+    /// Both chains join the program, as far as they accept it, and the merge is decided.
     pub(crate) fn merge(states: &mut [State; 2], history: &mut History, program: &Request) -> bool {
+        let programs = std::slice::from_ref(program);
+        let Some(mut merge) = joined(states, programs, |_| {}) else { return false };
+        let certify = |claim: &mut Claim| {
+            claim.finalization = certify(&claim.block, &schemes(claim.chain())[..3]);
+        };
+        match &mut merge {
+            Merge::Execute { a, b } => [a, b].into_iter().for_each(certify),
+            Merge::Abort(claim) => certify(claim),
+        }
+        assert!(verify_merge(&merge, &[Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0))));
+        decide(history, &merge);
+        true
+    }
+
+    /// Like [`merge`], with changed joins and without signatures.
+    pub(crate) fn merge_with(
+        states: &mut [State; 2],
+        history: &mut History,
+        program: &Request,
+        change: impl Fn(&mut Join),
+    ) {
+        decide(history, &joined(states, std::slice::from_ref(program), change).unwrap());
+    }
+
+    /// What a merge of these programs does.
+    pub(crate) fn resolve_all(states: &[State; 2], programs: &[Request]) -> Resolution {
+        resolve(&joined(&mut states.clone(), programs, |_| {}).unwrap())
+    }
+
+    /// A merge of the joins that the chains make now, without valid certificates.
+    fn joined(
+        states: &mut [State; 2],
+        programs: &[Request],
+        change: impl Fn(&mut Join),
+    ) -> Option<Merge> {
+        static ANY: LazyLock<Block> = LazyLock::new(|| block(Asset::A, &request(0)));
+        static FORGED: LazyLock<Finalization<Scheme, Digest>> =
+            LazyLock::new(|| certify(&ANY, &schemes(Asset::A)[..3]));
         let claims = [Asset::A, Asset::B].map(|chain| {
             let mut state = states[chain as usize].clone();
-            let join = state.join(chain, vec![program.clone()])?;
+            let mut join = state.join(chain, programs.to_vec())?;
             states[chain as usize] = state;
-            let seq = join.seq;
-            let block = Block { join: Some(join), ..block(chain, &request(0)) };
-            let finalization = certify(&block, &schemes(chain)[..3]);
+            change(&mut join);
+            assert!(join.verify(chain));
+            let (seq, finalization) = (join.seq, FORGED.clone());
+            let block = Block { chain, join: Some(join), ..ANY.clone() };
             Some(Claim { seq, block, headers: vec![], finalization })
         });
-        let merge = match claims {
-            [Some(a), Some(b)] => Merge::Execute { a, b },
-            [Some(claim), None] | [None, Some(claim)] => Merge::Abort(claim),
-            [None, None] => return false,
-        };
-        assert!(verify_merge(&merge, &[Asset::A, Asset::B].map(|c| schemes(c).swap_remove(0))));
-        let resolution = resolve(&merge);
+        match claims {
+            [Some(a), Some(b)] => Some(Merge::Execute { a, b }),
+            [Some(claim), None] | [None, Some(claim)] => Some(Merge::Abort(claim)),
+            [None, None] => None,
+        }
+    }
+
+    fn decide(history: &mut History, merge: &Merge) {
+        let resolution = resolve(merge);
         history.height += 1;
         history.tips.insert(history.height, Sha256::hash(&[&history.height.to_be_bytes()]));
         for (closed, closes) in history.closed.iter_mut().zip(resolution.closes) {
             *closed += u64::from(closes);
         }
         history.resolutions.insert(history.height, resolution);
-        true
     }
 
     pub(crate) fn history() -> History {

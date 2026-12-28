@@ -6,6 +6,10 @@ interface ISystem {
     function request(bytes calldata program, uint256 gas) external payable returns (bytes32 id);
     function waits(bytes32 id, address user) external view returns (bool);
     function isLocked(uint256 kind, address user) external view returns (bool);
+    function open() external;
+    function close() external;
+    function isOpen(address contract_) external view returns (bool);
+    function isWordLocked(address contract_, bytes32 word) external view returns (bool);
 }
 
 /// Writes programs for merged blocks, as `tx.rs` encodes them. Join steps with `bytes.concat`.
@@ -63,6 +67,56 @@ library Chimera {
         return abi.encodePacked(uint8(3), chain, account, pays, amount, least);
     }
 
+    /// Calls a contract as this user, with this much of the chain's own asset. `uses` has to list the contract.
+    function call(uint8 chain, bytes32 from, address to, uint64 value, uint64 gas, bytes memory data)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encodePacked(uint8(11), chain, from, to, value, gas, length(data.length), data);
+    }
+
+    /// A contract that calls use: its code, some words of its storage in ascending order, and maybe its ether.
+    function uses(uint8 chain, address contract_, bytes32 codehash, uint32 size, bool ether_, bytes32[] memory words)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        bytes memory head = abi.encodePacked(chain, contract_, codehash, size, ether_);
+        return abi.encodePacked(head, length(words.length), words, uint8(0));
+    }
+
+    /// The ether of a user that calls change, who has to agree.
+    function etherOf(uint8 chain, bytes32 account) internal pure returns (bytes memory) {
+        return abi.encodePacked(chain, uint8(0), account);
+    }
+
+    /// What all calls of a program use: contracts from `uses` by chain and address, and then users from `etherOf` by
+    /// chain and id, each with their number.
+    function list(uint256 contracts, bytes memory each, uint256 users, bytes memory accounts)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encodePacked(length(contracts), each, length(users), accounts);
+    }
+
+    /// Adds a list to a program that has none.
+    function using_(bytes memory program_, bytes memory list_) internal pure returns (bytes memory) {
+        assembly ("memory-safe") {
+            mstore(program_, sub(mload(program_), 2)) // The empty list.
+        }
+        return bytes.concat(program_, list_);
+    }
+
+    /// How programs encode a length.
+    function length(uint256 number) private pure returns (bytes memory encoded) {
+        for (; number >= 128; number >>= 7) {
+            encoded = abi.encodePacked(encoded, uint8(number) | 128);
+        }
+        return abi.encodePacked(encoded, uint8(number));
+    }
+
     /// The whole program, with the number of its steps. `expires` is in milliseconds since 1970. For each number
     /// that the program uses on a chain, the payer pays the bid there. `asked` are those who agree by
     /// `SYSTEM.request`, in ascending order. All others have to sign, except for owners of nothing but loans.
@@ -78,6 +132,7 @@ library Chimera {
     ) internal pure returns (bytes memory) {
         require(count > 0 && count <= 64 && asked.length < 128, "too long");
         bytes memory head = abi.encodePacked(count, steps, nonce, uint8(1), payer, bidA, bidB);
-        return abi.encodePacked(head, expires, uint8(asked.length), asked);
+        // The last two are an empty list, see `using_`.
+        return abi.encodePacked(head, expires, uint8(asked.length), asked, uint16(0));
     }
 }
