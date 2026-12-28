@@ -1,5 +1,6 @@
 //! Merge requests, base chain blocks, and what goes into a merged block.
 use crate::{
+    calls::{self, Budget, Failure, List, Loaded},
     eth::Transaction,
     evm::{Address, Call, Data},
     market::{self, Slot},
@@ -26,8 +27,8 @@ pub const MAX_VALIDATORS: usize = 128;
 /// Most entries of each kind in a block, and most blocks in a claim.
 pub const MAX_ITEMS: usize = 256;
 const MAX_OPS: usize = 64;
-/// Most slots that one join can lock.
-const MAX_SLOTS: usize = 4096;
+/// Most slots and words of storage that one join can lock.
+pub(crate) const MAX_SLOTS: usize = 4096;
 /// How often a chain joins a program that the other chain left out, before it gives up. The program
 /// pays only once.
 pub const MAX_TRIES: u8 = 3;
@@ -470,6 +471,22 @@ ops! {
         /// Input, or the code that creates the contract.
         data: Data,
     }
+    /// Calls a contract on a chain that has an EVM. Only possible in a merged block, for programs that list what
+    /// their calls use, see [`crate::calls`].
+    Call = 11u8 {
+        /// The chain.
+        chain: Asset,
+        /// Who calls it, and has to agree.
+        from: UserId,
+        /// The contract.
+        to: Address,
+        /// Amount of the chain's own asset to send along.
+        value: u64,
+        /// Most gas that it can use.
+        gas: u64,
+        /// Input.
+        data: Data,
+    }
 }
 
 impl Op {
@@ -526,8 +543,23 @@ impl Op {
                 of(chain, vec![Slot::Native(*treasurer), Slot::Fees])
             }
             // And whatever it finds. That is checked after it ran.
-            Self::Evm { chain, from, .. } => of(chain, vec![Slot::Native(*from)]),
+            Self::Evm { chain, from, .. } | Self::Call { chain, from, .. } => {
+                of(chain, vec![Slot::Native(*from)])
+            }
         }
+    }
+}
+
+impl Op {
+    /// What an EVM runs for this step.
+    pub(crate) fn transaction(&self) -> Option<Call> {
+        let (from, to, value, gas, data) = match self {
+            Self::Evm { from, to, value, gas, data, .. } => (from, *to, value, gas, data),
+            Self::Call { from, to, value, gas, data, .. } => (from, Some(*to), value, gas, data),
+            _ => return None,
+        };
+        let (data, access) = (data.0.clone(), Vec::new());
+        Some(Call { from: *from, to, value: *value, gas: *gas, data, access })
     }
 }
 
@@ -571,10 +603,12 @@ record!(
         expires: u64 = (),
         /// Those who agree on chain instead of signing, in the order of their ids. Only the chains where their
         /// accounts are know if they did, see [`State::accepts`](crate::state::State::accepts).
-        asked: Vec<UserId> = (RangeCfg::from(..=2 * MAX_OPS + 1), ()),
+        asked: Vec<UserId> = (RangeCfg::from(..=MAX_ITEMS), ()),
+        /// What its calls use.
+        list: List = (),
         /// Keys and signatures of the payer and every user whose balance the program touches, in the
         /// order of their ids, except for those who were `asked`.
-        signatures: Vec<Witness> = (RangeCfg::from(..=2 * MAX_OPS + 1), ()),
+        signatures: Vec<Witness> = (RangeCfg::from(..=MAX_ITEMS), ()),
     }
 );
 
@@ -598,6 +632,12 @@ record!(
         programs: Vec<Program> = (RangeCfg::from(1..=MAX_ITEMS), ()),
         /// What the programs touch on this chain and its values at the lock, in order.
         locked: Vec<(Slot, u64)> = (RangeCfg::from(1..=MAX_SLOTS), ((), ())),
+        /// The contracts that the programs list on this chain, in order.
+        contracts: Vec<Loaded> = (RangeCfg::from(..=MAX_SLOTS), ()),
+        /// Which rules the chain has for calls. Changes when all its validators upgrade.
+        version: u8 = (),
+        /// What tells contracts here which chain they are on. 0 without an EVM.
+        chain_id: u64 = (),
         /// The minimum bid of the chain then. It accepts this much until its next join.
         asks: u64 = (),
         /// The period of [`demand`](crate::demand) then.
@@ -799,8 +839,8 @@ impl Request {
         keys: &[&PrivateKey],
         known: impl Fn(&UserId) -> bool,
     ) -> Self {
-        let (asked, signatures) = (Vec::new(), Vec::new());
-        let request = Self { ops, nonce, fee, expires, asked, signatures };
+        let (asked, list, signatures) = (Vec::new(), List::default(), Vec::new());
+        let request = Self { ops, nonce, fee, expires, asked, list, signatures };
         request.sign_rest(keys, known).expect("a key per user")
     }
 
@@ -823,7 +863,9 @@ impl Request {
     /// The program without signatures, as contracts and wallets pass it to the system contract.
     pub fn program(&self) -> Vec<u8> {
         let fee = self.fee.clone();
-        (self.ops.clone(), self.nonce, fee, self.expires, self.asked.clone()).encode().into()
+        (self.ops.clone(), self.nonce, fee, self.expires, (self.asked.clone(), self.list.clone()))
+            .encode()
+            .into()
     }
 
     /// Reads what [`Self::program`] wrote.
@@ -856,6 +898,7 @@ impl Request {
     /// The slots the program can touch, in order. Nothing else is locked.
     pub fn footprint(&self) -> Vec<(Asset, Slot)> {
         let mut slots: Vec<_> = self.ops.iter().flat_map(Op::touches).collect();
+        slots.extend(self.list.slots());
         slots.sort();
         slots.dedup();
         slots
@@ -866,20 +909,39 @@ impl Request {
         self.footprint().into_iter().filter(move |(c, _)| *c == chain).map(|(_, slot)| slot)
     }
 
-    /// What it offers a chain for each slot.
+    /// The steps that call contracts, and their places in the program.
+    pub(crate) fn calls(&self) -> impl Iterator<Item = (usize, calls::Call<'_>)> {
+        self.ops.iter().enumerate().filter_map(|(i, op)| Some((i, calls::Call::new(op)?)))
+    }
+
+    /// Most gas that its calls can use on both chains.
+    pub fn gas(&self) -> u64 {
+        self.calls().fold(0, |sum, (_, call)| sum.saturating_add(call.gas))
+    }
+
+    /// How many things it uses on a chain and has to pay for: slots, words of storage, and started KB of code.
+    pub fn units(&self, chain: Asset) -> u64 {
+        let list = self.list.on(chain);
+        let listed = list.map(|c| c.places().count() as u64 + u64::from(c.size.div_ceil(1024)));
+        self.slots(chain).count() as u64 + listed.sum::<u64>()
+    }
+
+    /// What it offers a chain for each slot, word, and KB of code.
     pub fn bid(&self, chain: Asset) -> u64 {
         self.fee.as_ref().map_or(0, |fee| [fee.bid_a, fee.bid_b][chain as usize])
     }
 
-    /// What it pays a chain, whether it succeeds or not. `None` if that is more than any balance.
+    /// What it pays a chain for that, whether it succeeds or not. `None` if that is more than any balance.
     pub fn cost(&self, chain: Asset) -> Option<u64> {
-        self.bid(chain).checked_mul(self.slots(chain).count() as u64)
+        self.bid(chain).checked_mul(self.units(chain))
     }
 
     /// Bytes that it takes up in a join, at most. Each slot adds its value there. The same on both chains,
     /// unlike the number of slots.
     pub fn room(&self) -> usize {
-        self.encode_size() + 48 * self.footprint().len()
+        let contracts = self.list.contracts.iter();
+        let listed: usize = contracts.map(|c| 32 + c.size as usize + 64 * c.places().count()).sum();
+        self.encode_size() + 48 * self.footprint().len() + listed
     }
 
     /// Its place among others, best first. Both chains use the same order: the bid on chain A, then
@@ -891,20 +953,24 @@ impl Request {
     /// Everyone who has to agree: those whose balances the program touches, the payer, and the
     /// oracle or treasurer if it acts as one. In the order of their ids.
     pub fn owners(&self) -> Vec<UserId> {
-        let footprint = self.footprint();
-        let users = footprint.iter().filter_map(|(_, slot)| slot.owner());
-        let mut owners: Vec<_> = users
-            .chain(self.officials().map(|(_, user)| user))
-            .chain(self.ops.iter().filter_map(|op| match op {
-                Op::Evm { from, .. } => Some(from),
-                _ => None,
-            }))
-            .chain(self.fee.iter().map(|fee| &fee.payer))
-            .cloned()
-            .collect();
+        let officials = self.officials().map(|(_, user)| *user);
+        let payer = self.fee.iter().map(|fee| fee.payer);
+        let mut owners: Vec<_> =
+            self.owned().map(|(_, user)| user).chain(officials).chain(payer).collect();
         owners.sort();
         owners.dedup();
         owners
+    }
+
+    /// Whose accounts the program uses, and on which chain. Contracts whose ether is on its list are not among
+    /// them: they agree to that once for all programs. Can have repetitions.
+    fn owned(&self) -> impl Iterator<Item = (Asset, UserId)> {
+        let slots = self.ops.iter().flat_map(Op::touches).chain(self.list.slots.iter().cloned());
+        let users = slots.filter_map(|(chain, slot)| Some((chain, *slot.owner()?)));
+        users.chain(self.ops.iter().filter_map(|op| match op {
+            Op::Evm { chain, from, .. } | Op::Call { chain, from, .. } => Some((*chain, *from)),
+            _ => None,
+        }))
     }
 
     /// The owners who have to sign it, because they do not agree on chain.
@@ -916,7 +982,7 @@ impl Request {
 
     /// Whether this user has accounts on the chain that the program touches.
     pub(crate) fn uses(&self, chain: Asset, user: &UserId) -> bool {
-        self.slots(chain).any(|slot| slot.owner() == Some(user))
+        self.owned().any(|owned| owned == (chain, *user))
     }
 
     /// Whether the witnesses are those of the owners, and `valid` accepts each of them. Does not say if those
@@ -938,19 +1004,13 @@ impl Request {
         self.local().is_none()
             && self.officials().next().is_none()
             && !self.ops.iter().any(|op| matches!(op, Op::Evm { .. }))
+            && List::fits(self)
     }
 
     /// The transaction for an EVM, if that is all the program does.
     pub fn evm(&self) -> Option<Call> {
         match self.ops.as_slice() {
-            [Op::Evm { from, to, value, gas, data, .. }] => Some(Call {
-                from: *from,
-                to: *to,
-                value: *value,
-                gas: *gas,
-                data: data.0.clone(),
-                access: Vec::new(),
-            }),
+            [op @ Op::Evm { .. }] => op.transaction(),
             _ => None,
         }
     }
@@ -998,9 +1058,9 @@ impl Request {
             })
     }
 
-    /// Runs the program. Returns the new values, or `None` if any step fails.
-    pub fn execute(&self, view: View) -> Option<View> {
-        market::execute(&self.ops, view)
+    /// Runs the program without calls. Returns the new values, or why it fails.
+    pub fn execute(&self, view: View) -> Result<View, Failure> {
+        market::execute(&self.ops, view, None)
     }
 }
 
@@ -1013,6 +1073,8 @@ impl Join {
         !self.programs.is_empty()
             && self.programs.is_sorted_by(|a, b| a.request.rank() < b.request.rank())
             && slots.iter().eq(self.locked.iter().map(|(slot, _)| slot))
+            && Budget::all_fit(self.programs.iter().map(|p| &p.request))
+            && calls::brings(&self.contracts, self.programs.iter().map(|p| &p.request), chain)
             && self.programs.iter().all(|p| p.request.verify_included())
     }
 }

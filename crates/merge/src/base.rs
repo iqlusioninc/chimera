@@ -4,6 +4,7 @@
 //! makes them durable before voting for them, executes them, and turns finalized joins into
 //! claims for the lane.
 use crate::{
+    calls::Budget,
     eth::{Past, Pool, Transaction},
     evm::{BLOCK_GAS, Evm},
     merger::{MAX_PAYLOAD, Merger},
@@ -677,11 +678,12 @@ impl Ledger {
             }));
             // Keep room for them.
             let (mut reserved, mut count) = (0, 0);
+            let mut budget = Budget::default();
             for request in if theirs.is_empty() { &ours } else { &theirs } {
                 if !idle || count == MAX_ITEMS || reserved == JOIN_BODY {
                     break;
                 }
-                if state.ready(asset, request) {
+                if state.ready(asset, request) && budget.add(request) {
                     reserved = JOIN_BODY.min(reserved + request.room());
                     count += 1;
                 }
@@ -766,7 +768,7 @@ impl Ledger {
                     }
                 }
             }
-            let mut programs = Vec::new();
+            let (mut programs, mut budget) = (Vec::new(), Budget::default());
             if idle {
                 // The programs run and pay in the order of their bids, whatever order they are picked
                 // in. So pick them first, and then start over.
@@ -775,7 +777,9 @@ impl Ledger {
                     for request in candidates {
                         if programs.len() < MAX_ITEMS
                             && state.ready(asset, request)
+                            && budget.has_room(request)
                             && fits(request.room(), MAX_BODY)
+                            && budget.add(request)
                         {
                             programs.extend(state.admit(asset, request));
                         }
@@ -1998,13 +2002,16 @@ mod tests {
         let fee = Some(Fee { payer: sponsor.id(), bid_a: 1, bid_b: 0 });
         let expires = ledger.merger.now() + 1000;
         let (ops, asked, signatures) = (vec![cross], vec![from], vec![]);
-        let program = Request { ops, nonce: 0, fee, expires, asked, signatures };
+        let program =
+            Request { ops, nonce: 0, fee, expires, asked, list: Default::default(), signatures };
         let program = program.sign_rest(&[&sponsor], |_| false).unwrap();
         assert!(ledger.add_request(program.clone()), "it may be right");
         assert!(next(&mut ledger).join.is_none(), "but the sponsor would pay for it");
         let locked = program.slots(Asset::B).map(|slot| (slot, 1)).collect();
         let programs = vec![Program { request: program.clone(), last: false }];
-        let join = Join { seq: 1, programs, locked, asks: 0, period: 0 };
+        let (contracts, version) = (vec![], crate::calls::VERSION);
+        let join =
+            Join { seq: 1, programs, locked, contracts, version, chain_id: 0, asks: 0, period: 0 };
         let block = Block { join: Some(join), ..claim(Asset::B, &request(0)).block };
         let finalization = certify(&block, &schemes(Asset::B)[..3]);
         let claim = Claim { seq: 1, block, headers: vec![], finalization };
@@ -2020,7 +2027,15 @@ mod tests {
         let cross = Op::Cross { asset: Asset::A, to: Asset::B, from, payee, amount: 1 };
         let expires = ledger.merger.now() + 1000;
         let (ops, asked, signatures) = (vec![cross], vec![from], vec![]);
-        let good = Request { ops, nonce: 0, fee: None, expires, asked, signatures };
+        let good = Request {
+            ops,
+            nonce: 0,
+            fee: None,
+            expires,
+            asked,
+            list: Default::default(),
+            signatures,
+        };
         // Somebody still has to sign this one.
         let unsigned = Request { asked: vec![], nonce: 7, ..good.clone() };
         for (nonce, program) in [&good, &unsigned].into_iter().enumerate() {
@@ -2253,6 +2268,20 @@ mod tests {
         let many = next(&mut ledger);
         assert!(many.transfers.len() * 5 > alone.transfers.len(), "a quarter is left");
         assert!(!joined(&many).is_empty());
+    }
+
+    /// Otherwise the join could not be decoded, or the partner would refuse it.
+    #[test]
+    fn leaders_pick_no_more_calls_than_a_join_can_have() {
+        let (state, programs) = crate::called::heavy();
+        for (programs, fit) in programs.into_iter().zip([2, 4]) {
+            let mut ledger = Ledger::new(Chain::B, state.clone(), ledger().merger, CHECKPOINT);
+            ledger.requests.extend(programs.into_iter().map(|program| (program.id(), program)));
+            let block = next(&mut ledger);
+            assert_eq!(joined(&block).len(), fit);
+            assert_eq!(Block::decode_cfg(block.encode(), &()).unwrap(), block);
+            assert!(block.join.unwrap().verify(Asset::B));
+        }
     }
 
     /// Both chains fill every block, know different programs, and join at the same time. Payments

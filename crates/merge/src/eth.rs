@@ -365,7 +365,8 @@ pub enum Origin {
     Program(Call),
     /// A wallet signed it.
     Wallet(Transaction),
-    /// The chain itself, to tell someone who agreed to a program how that ended.
+    /// The chain itself, for a call of a merged program that took effect, or to tell someone who agreed to a
+    /// program how that ended.
     Chain(Call),
 }
 
@@ -403,7 +404,10 @@ impl Past {
         let Some(evm) = &state.evm else { return };
         let programs = block.calls.iter().filter_map(|c| Some((c.id(), Origin::Program(c.evm()?))));
         let wallets = block.ethereum.iter().map(|tx| (tx.hash, Origin::Wallet(tx.clone())));
-        let mut origins: HashMap<_, _> = programs.chain(wallets).collect();
+        let calls = evm.merged.iter().zip(&evm.results);
+        let calls =
+            calls.filter_map(|(op, done)| Some((done.id, Origin::Chain(op.transaction()?))));
+        let mut origins: HashMap<_, _> = programs.chain(wallets).chain(calls).collect();
         let done = evm.results.iter();
         let transactions = done.filter_map(|done| {
             let origin = origins.remove(&done.id).or_else(|| told(done).map(Origin::Chain))?;

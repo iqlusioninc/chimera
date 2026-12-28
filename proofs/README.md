@@ -159,7 +159,7 @@ join it proves, a digest to what it identifies, and a signature list to who vali
 
 - The Rust code itself. The models were transcribed by hand, and `compare.sh` only tests that they
   match. Whoever changes these rules in Rust has to change them here too.
-- Contracts, assets on the other chain, and programs that run on one chain, such as
+- Contracts and calls to them, assets on the other chain, and programs that run on one chain, such as
   withdrawals of fees. Programs in the model only
   pay a chain's own asset and check balances. So `supply_conserved` says nothing about `Cross`, `Swap` or
   loans. The tests in `crates/merge/src/market.rs` check that random programs conserve both assets.

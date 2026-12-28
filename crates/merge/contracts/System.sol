@@ -9,8 +9,8 @@ interface IMergeUser {
 }
 
 /// Lets contracts and wallets agree to programs for merged blocks. The adapter in `evm.rs` reads `Requested`
-/// events, writes `locked`, and calls `settle`. So the first two variables, that event and `settle` have to
-/// stay as they are.
+/// events, reads `opened`, writes `locked` and `lockedWords`, and calls `settle`. So the variables, that event
+/// and `settle` have to stay as they are.
 contract System {
     /// Who calls `settle`. Nobody has a key for it.
     address private constant RELAY = address(bytes20("chimera-merge-relay-"));
@@ -26,6 +26,10 @@ contract System {
     uint256 private gasPrice;
     /// Gas for `onSettled` and one more, for each program that is not settled.
     mapping(bytes32 id => mapping(address user => uint256)) private asked;
+    /// Contracts that let merged programs call them.
+    mapping(address contract_ => uint256) private opened;
+    /// Words of contracts that an open merge has locked.
+    mapping(address contract_ => mapping(bytes32 word => uint256)) private lockedWords;
 
     event Requested(bytes32 indexed id, address indexed user, uint256 gas, bytes program);
     event Settled(bytes32 indexed id, address indexed user, bool ran, bool told);
@@ -64,6 +68,27 @@ contract System {
     /// for what is on the partner chain. The user is zero for all others.
     function isLocked(uint256 kind, address user) external view returns (bool) {
         return locked[kind][user] > 0;
+    }
+
+    /// Lets merged programs use the caller's storage and ether, for as long as it wants. While a merge has some of it
+    /// locked, transactions that would change that wait. Contracts whose code others only borrow need not do this.
+    function open() external {
+        opened[msg.sender] = 1;
+    }
+
+    /// Takes that back. An open merge still ends first.
+    function close() external {
+        delete opened[msg.sender];
+    }
+
+    /// Whether merged programs can use its storage and ether.
+    function isOpen(address contract_) external view returns (bool) {
+        return opened[contract_] > 0;
+    }
+
+    /// Whether an open merge has locked a word of a contract's storage.
+    function isWordLocked(address contract_, bytes32 word) external view returns (bool) {
+        return lockedWords[contract_][word] > 0;
     }
 
     function settle(bytes32 id, address user, bool ran) external {

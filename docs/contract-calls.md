@@ -1,6 +1,7 @@
 # Design: contract calls in merged blocks
 
-**Status: proposal.** Nothing here is built yet.
+**Status:** stage 1 is built, see the [README](../README.md#calls-to-contracts-in-merges) for how to use it. Stages 2 to 4 are
+not. [What changed](#what-changed-while-building-it) lists where stage 1 differs from the first version of this document.
 
 Today a merged program has a fixed set of steps, such as payments and swaps in the built-in pool. This design lets it
 call any contract that opts in, on either chain, and use the results on the other one. Either all of it takes
@@ -106,13 +107,21 @@ Both chains run every call, so both charge when they join, whatever the result:
 
 | Limit | Value | Why |
 | --- | --- | --- |
-| Gas in a join | 5 million | See below |
+| Gas in a join | 2 million | See below |
 | Locked numbers and words in a join | 4096 | The limit today. About 256 KB if words are grouped by contract |
 | Code in a join | 256 KB, each contract once | Ten contracts of the largest size. With the words, that is 2/3 of the room for programs in a join |
 
-In a quick test on one server, 10 million gas took 6 to 11 ms for simple instructions, 84 ms for hashing, and 141 ms for
-multiplying points on a curve (157 ms at worst). So 5 million should take about 80 ms there. The test covered
-only a few instructions. **The first stage has to measure the rest** before this limit is final.
+We measured this with code that only uses one expensive instruction or built-in contract, on one server:
+
+| 2 million gas of | Time |
+| --- | --- |
+| Checking signatures (`ecrecover`) | 128 ms |
+| The slowest operations on the curves BLS12-381 and BN254 | 51 ms and 28 ms |
+| Hashing | 18 ms |
+| Arithmetic | 6 ms |
+
+The first version said 5 million, but signatures would take over 300 ms then. A faster library for them would allow more.
+`cargo run --release -p chimera-merge --example gas` measures these and about 35 others.
 
 The program states the size of the code, so that both chains can tell if it still fits into a block. They have to pick
 the same programs, but only one of them has the code.
@@ -190,7 +199,20 @@ The most important tests:
 - Two names never mean the same number.
 - Forged code, values and callers only hurt the chain that forged them.
 
-## Open questions
+## What changed while building it
+
+- **Ether of contracts** is listed separately. A contract can be listed for its code alone, and then calls cannot even see how
+  much ether it has. If it is open, calls can use its ether without its own agreement.
+- **Users with code:** a chain refuses a program with calls if a listed user is a contract, unless the contract is
+  listed too. Otherwise the partner would pay it without running its code.
+- **Impossible code:** a join cannot bring code that starts with `0xef`. No EVM creates it, and the library stops the
+  whole process if it is malformed. A captured chain could have used that against its partner.
+- **`EXTCODEHASH`** only works for listed contracts, because for others it depends on their number of transactions.
+- **The leader** has to count words and slots as well as bytes. Otherwise it could build a join that nobody can decode.
+
+## Questions that are settled
+
+All as proposed.
 
 1. **Opt in, or every contract?** Proposed: opt in. Then existing contracts, such as most tokens, have to be
    deployed again or wrapped. The alternative is a high minimum bid, which also makes honest merges expensive.

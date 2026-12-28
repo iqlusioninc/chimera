@@ -87,6 +87,10 @@ pub struct Market {
     /// What a payer owes on top for each user whose public key the chain has not seen, in the chain's
     /// own asset. The chain keeps the key forever.
     pub key_fee: u64,
+    /// What a merge pays for each unit of gas that its calls of contracts ask for, in the chain's own asset. Both
+    /// chains run all of them, so this also matters to chains without an EVM.
+    #[serde(default)]
+    pub merge_gas_price: u64,
     /// Only chains that have this have an EVM.
     pub evm: Option<EvmRules>,
 }
@@ -204,6 +208,7 @@ impl Network {
                 min_bid: market.min_bid,
                 min_fee: market.min_fee,
                 key_fee: market.key_fee,
+                merge_gas_price: market.merge_gas_price,
                 evm: market.evm.as_ref().map(|rules| Rules {
                     gas_price: rules.gas_price,
                     chain_id: rules.chain_id,
@@ -326,8 +331,13 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
         let gas_price = u64::from(wallets);
         has.then_some(EvmRules { gas_price, chain_id: id + asset as u64, wallets })
     };
-    let lending = Market { evm: evm(Asset::A), ..lending };
-    let pool = Market { evm: evm(Asset::B), ..pool };
+    // As much as for other gas. Users of the other chain could not afford that with their few units.
+    let set = |market: Market, asset| {
+        let evm = evm(asset);
+        let merge_gas_price = evm.as_ref().map_or(0, |rules| rules.gas_price);
+        Market { evm, merge_gas_price, ..market }
+    };
+    let (lending, pool) = (set(lending, Asset::A), set(pool, Asset::B));
     let network = Network {
         validators,
         accounts: accounts.into_iter().map(|(chain, list)| (chain.into(), list)).collect(),

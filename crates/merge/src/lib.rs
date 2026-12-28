@@ -26,6 +26,7 @@
 //! a whole network in one process, and the `chimera-node` crate runs real ones.
 
 pub mod base;
+pub mod calls;
 pub mod demand;
 pub mod eth;
 pub mod evm;
@@ -41,3 +42,5 @@ pub mod validator;
 
 #[cfg(test)]
 mod asked;
+#[cfg(test)]
+mod called;

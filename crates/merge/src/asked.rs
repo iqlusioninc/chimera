@@ -1,5 +1,6 @@
 //! Tests of merges that contracts and wallets agree to on chain.
 use crate::{
+    calls::List,
     eth::{
         Origin, Past,
         tests::{Terms, contracts, wallet},
@@ -29,14 +30,14 @@ pub(crate) const ASK: u64 = 60_000;
 /// `contracts/Buyer.sol`, with the code that creates it.
 const BUYER: &str = include_str!("../contracts/Buyer.hex");
 
-fn word(x: u64) -> [u8; 32] {
+pub(crate) fn word(x: u64) -> [u8; 32] {
     UserId::wallet([[0; 12].as_slice(), &x.to_be_bytes()].concat().try_into().unwrap())
         .as_ref()
         .try_into()
         .unwrap()
 }
 
-fn input(function: &str, words: &[[u8; 32]]) -> Vec<u8> {
+pub(crate) fn input(function: &str, words: &[[u8; 32]]) -> Vec<u8> {
     [&keccak256(function.as_bytes())[..4], words.concat().as_slice()].concat()
 }
 
@@ -51,14 +52,14 @@ pub(crate) fn ask(program: &[u8], gas: u64) -> Vec<u8> {
 
 /// Both chains, where wallets 1 and 2 have 10 million B on chain B, where gas costs 1. Chain A has a pool,
 /// and users with keys 1 and 2, who have 1000 A.
-struct Chains {
-    states: [State; 2],
-    history: History,
+pub(crate) struct Chains {
+    pub(crate) states: [State; 2],
+    pub(crate) history: History,
     nonces: BTreeMap<u8, u64>,
 }
 
 impl Chains {
-    fn new(evm_on_a: bool, bids: [u64; 2]) -> Self {
+    pub(crate) fn new(evm_on_a: bool, bids: [u64; 2]) -> Self {
         let purse: BTreeMap<_, _> =
             [1, 2].map(|seed| (UserId::wallet(wallet(seed).1), 10_000_000)).into();
         let users: BTreeMap<_, _> = [1, 2].map(|seed| (user(seed).id(), 1000)).into();
@@ -74,7 +75,13 @@ impl Chains {
         Self { states, history: history(), nonces: BTreeMap::new() }
     }
 
-    fn send(&mut self, seed: u8, to: Option<Address>, value: u64, data: Vec<u8>) -> bool {
+    pub(crate) fn send(
+        &mut self,
+        seed: u8,
+        to: Option<Address>,
+        value: u64,
+        data: Vec<u8>,
+    ) -> bool {
         let nonce = self.nonces.entry(seed).or_default();
         let gas = if to.is_some() { 1_000_000 } else { 3_000_000 };
         let terms = Terms { to, value, data, gas, ..Terms::pay(*nonce, [0; 20], 0) };
@@ -83,16 +90,16 @@ impl Chains {
         self.evm().results.last().unwrap().receipt.ran
     }
 
-    fn ask(&mut self, seed: u8, program: &Request) -> bool {
+    pub(crate) fn ask(&mut self, seed: u8, program: &Request) -> bool {
         self.send(seed, Some(SYSTEM), ASK, ask(&program.program(), 0))
     }
 
-    fn evm(&self) -> &Evm {
+    pub(crate) fn evm(&self) -> &Evm {
         self.states[1].evm.as_ref().unwrap()
     }
 
     /// Starts the next block of both chains.
-    fn next(&mut self, time: u64) {
+    pub(crate) fn next(&mut self, time: u64) {
         for chain in [A, B] {
             let state = &mut self.states[chain as usize];
             assert!(state.settle(chain, &self.history, self.history.height));
@@ -101,12 +108,12 @@ impl Chains {
         }
     }
 
-    fn merge(&mut self, program: &Request) -> bool {
+    pub(crate) fn merge(&mut self, program: &Request) -> bool {
         merge(&mut self.states, &mut self.history, program)
     }
 
     /// What the chain told those who asked, in this block.
-    fn told(&self) -> Vec<(Digest, Address, bool, bool)> {
+    pub(crate) fn told(&self) -> Vec<(Digest, Address, bool, bool)> {
         let done = self.evm().results.iter().filter(|done| done.from == RELAY);
         done.map(|done| {
             assert!(done.receipt.ran);
@@ -118,7 +125,7 @@ impl Chains {
         .collect()
     }
 
-    fn is_locked(&self, kind: u64, user: Address) -> bool {
+    pub(crate) fn is_locked(&self, kind: u64, user: Address) -> bool {
         let words = [word(kind), UserId::wallet(user).as_ref().try_into().unwrap()];
         let data = input("isLocked(uint256,address)", &words).into();
         let from = UserId::wallet([0; 20]);
@@ -126,27 +133,27 @@ impl Chains {
         self.evm().view(&call, 1, 1).unwrap().1[31] == 1
     }
 
-    fn total(&self, asset: Asset) -> u128 {
+    pub(crate) fn total(&self, asset: Asset) -> u128 {
         [A, B].map(|chain| self.states[chain as usize].holdings(chain, asset)).iter().sum()
     }
 }
 
-fn user(seed: u64) -> PrivateKey {
+pub(crate) fn user(seed: u64) -> PrivateKey {
     PrivateKey::from_seed(seed)
 }
 
-fn me(seed: u8) -> UserId {
+pub(crate) fn me(seed: u8) -> UserId {
     UserId::wallet(wallet(seed).1)
 }
 
-fn unsigned(ops: Vec<Op>, fee: Option<Fee>, asked: &[UserId]) -> Request {
+pub(crate) fn unsigned(ops: Vec<Op>, fee: Option<Fee>, asked: &[UserId]) -> Request {
     let mut asked = asked.to_vec();
     asked.sort();
-    Request { ops, nonce: 0, fee, expires: 1000, asked, signatures: vec![] }
+    Request { ops, nonce: 0, fee, expires: 1000, asked, list: List::default(), signatures: vec![] }
 }
 
 /// Buys A for this much B, over the transit account.
-fn buy(who: UserId, amount: u64) -> Vec<Op> {
+pub(crate) fn buy(who: UserId, amount: u64) -> Vec<Op> {
     vec![
         Op::Cross { asset: B, to: A, from: who, payee: TRANSIT, amount },
         Op::Swap { chain: A, account: TRANSIT, pays: B, amount: ALL, at_least: 1 },
@@ -154,7 +161,7 @@ fn buy(who: UserId, amount: u64) -> Vec<Op> {
     ]
 }
 
-fn pays(payer: UserId, bid_a: u64, bid_b: u64) -> Option<Fee> {
+pub(crate) fn pays(payer: UserId, bid_a: u64, bid_b: u64) -> Option<Fee> {
     Some(Fee { payer, bid_a, bid_b })
 }
 

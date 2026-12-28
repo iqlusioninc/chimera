@@ -78,6 +78,9 @@ enum Command {
         /// with at most 100000 gas and this input. That has to be the only step. Instead of "market", it takes a
         /// user, an address, or "new" to create a contract.
         ///
+        /// In a merge, "call B 0x... 10 100000 bf72d917 dave" does the same as "evm", and can stand between other steps. It
+        /// needs a `--uses` for everything that the contract uses.
+        ///
         /// "transit" is an account of nobody, for assets on their way between two steps. A program has to leave it as it
         /// was. "ALL" as an amount takes everything that the program put there.
         #[arg(required = true)]

@@ -95,6 +95,18 @@ const NET = process.env.NET; const t0 = Date.now(); const say = (...x) => consol
     const [e] = await shop.queryFilter(shop.filters[event](w.address), r.blockNumber); assert.ok(e.args.amount > 0n); assert.equal(e.blockNumber, end.blockNumber);
     say('contract:', event, e.args.amount);
   }
+  // A merge calls a contract that opted in.
+  const pf = new ethers.ContractFactory(['constructor(bool) payable', 'function add(uint256) payable returns (uint256)', 'function sum() view returns (uint256)', 'event Added(address indexed by, uint256 amount, uint256 sum)'], '0x' + fs.readFileSync('../../../merge/contracts/Probe.hex').toString().trim(), w);
+  const [probe, closed] = [await pf.deploy(true), await pf.deploy(false)]; await probe.waitForDeployment(); await closed.waitForDeployment();
+  const add = pf.interface.encodeFunctionData('add', [7]).slice(2);
+  const merge = (to, ...uses) => cli('merge', '--dir', NET, '--payer', 'dave', ...uses.flatMap(u => ['--uses', u]), 'move A 1 dave dave', `call B ${to} 0 100000 ${add} dave`);
+  let said = merge(probe.target); say(said); assert.match(said, /step 2: 0x[0-9a-f]{40} or its ether is not listed/);
+  said = merge(probe.target, `B ${probe.target}`); say(said); assert.match(said, /step 2: word 0x0{64} of 0x[0-9a-f]{40} is not listed/); assert.equal(await probe.sum(), 0n);
+  say(merge(probe.target, `B ${probe.target} 0`)); assert.equal(await probe.sum(), 7n);
+  let [added] = await probe.queryFilter(probe.filters.Added(dave)); assert.equal(added.args.amount, 7n);
+  const called = await other.getTransactionReceipt(added.transactionHash); assert.equal(called.status, 1); assert.equal(called.logs.length, 1); assert.equal((await p.getTransaction(called.hash)).data, '0x' + add);
+  await (await probe.add(1)).wait(); assert.equal(await probe.sum(), 8n);
+  said = merge(closed.target, `B ${closed.target} 0`); say(said); assert.match(said, /one chain refused it/); assert.equal(await closed.sum(), 0n); say('merges call contracts that opted in');
   // a program of two users on both chains
   say(cli('merge', '--dir', NET, '--payer', 'dave', 'swap B 10 for 1 dave', 'move A 1 dave dave'));
   process.exit(0);
