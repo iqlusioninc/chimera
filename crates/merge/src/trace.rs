@@ -5,13 +5,13 @@ use crate::{
     market::Slot,
     merger::{
         Host, Merger,
-        tests::{certify, schemes},
+        tests::{certify, claim, request, schemes},
         verify_join, verify_merge_with,
     },
     state::State,
     tx::{
-        Asset, Block, Claim, Fee, Join, MAX_EXPIRY, Merge, Op, Request, Scheme, Transfer,
-        User as _, UserId,
+        Asset, Block, Claim, Exit, Fee, Join, MAX_EXPIRY, MAX_TRIES, Mark, Merge, Op, Request,
+        Scheme, Transfer, User as _, UserId, lane_tip,
     },
 };
 use chimera_lane::keys::PrivateKey;
@@ -287,7 +287,7 @@ impl<'a> World<'a> {
             Merge::Abort(claim) => {
                 [vec![1, claim.chain() as u64], self.show_join(claim.join().unwrap())].concat()
             }
-            Merge::Skip => unreachable!("not in the model"),
+            Merge::Skip => vec![2],
         }
     }
 
@@ -444,6 +444,21 @@ impl<'a> World<'a> {
         }
         if let Some(state) = result {
             self.saw("block accepted");
+            let applied = self.states[chain.index()].lane_height + 1..state.lane_height + 1;
+            for (_, resolution) in history.resolutions.range(applied) {
+                if resolution.skips {
+                    let tries = &self.states[chain.index()].tries;
+                    let last = tries.iter().any(|(id, (tries, _))| {
+                        *tries >= MAX_TRIES && !resolution.outcomes.contains_key(id)
+                    });
+                    let idle = self.states[chain.index()].idle(asset);
+                    self.saw(match (idle, last) {
+                        (true, _) => "skipped without a join",
+                        (_, true) => "skip gave up programs",
+                        _ => "skip left all in line",
+                    });
+                }
+            }
             match state.demand.bid.cmp(&state.demand.before) {
                 Ordering::Greater => self.saw("bid rose"),
                 Ordering::Less => self.saw("bid fell"),
@@ -473,6 +488,11 @@ impl<'a> World<'a> {
 
     /// Adds a merged block to the lane if it is well-formed. The partner's claim may be a lie.
     fn extend_lane(&mut self) {
+        if self.r.random_ratio(1, 12) {
+            self.record("V", &[self.show_merge(&Merge::Skip)], &[1]);
+            self.lane.push(Merge::Skip);
+            return;
+        }
         let from = self.r.random_range(0..2);
         let pick = |r: &mut StdRng, joins: &[Join]| {
             let last = joins.len().checked_sub(1)?;
@@ -567,6 +587,8 @@ impl<'a> World<'a> {
                         None => "program left over",
                     });
                 }
+            } else if resolution.skips {
+                self.saw("merge skipped");
             } else {
                 self.saw("merge aborted");
                 self.saw(match resolution.outcomes.is_empty() {
@@ -606,9 +628,161 @@ fn trace() {
             *coverage.entry(what).or_default() += count;
         }
     }
-    let cases = coverage.len() == 24 && coverage.values().all(|n| *n >= 50);
+    let cases = coverage.len() == 28 && coverage.values().all(|n| *n >= 50);
     assert!(cases, "the traces miss cases: {coverage:?}");
     if let Some(dir) = std::env::var_os("CHIMERA_TRACE_DIR") {
         std::fs::write(std::path::Path::new(&dir).join("merges"), text).unwrap();
+    }
+}
+
+/// Offers chains random exits, and other blocks that say what the chain has applied. Merged blocks are
+/// numbers in the record, newest first.
+#[test]
+fn trace_exits() {
+    let mut r = StdRng::seed_from_u64(0);
+    let certificate = Certificate::new();
+    // None of the others closes a join, which would change nothing here.
+    let useless = |i| {
+        let mut claim = Claim { seq: 100, ..claim(Asset::A, &request(i)) };
+        claim.block.join.as_mut().unwrap().seq = 100;
+        Merge::Abort(claim)
+    };
+    let merges: Vec<Merge> = std::iter::once(Merge::Skip).chain((1..4).map(useless)).collect();
+    let origin = Sha256::hash(&[b"start"]);
+    let pick = |list: &[usize]| list.iter().map(|i| merges[*i].clone()).collect::<Vec<_>>();
+    let tip = |list: &[usize]| lane_tip(list.len() as u64, origin, &pick(list)).unwrap();
+    let random = |r: &mut StdRng, most: usize| -> Vec<usize> {
+        (0..r.random_range(0..=most)).map(|_| r.random_range(0..merges.len())).collect()
+    };
+    // Usually goes on where the other list ends.
+    let extend = |r: &mut StdRng, list: &[usize], most: usize| {
+        let mut list = list.to_vec();
+        if r.random_ratio(1, 6) {
+            list.pop();
+        }
+        list.extend(random(r, most));
+        list
+    };
+    let show = |list: &[usize]| -> Vec<u64> {
+        [list.len()].into_iter().chain(list.iter().rev().copied()).map(|x| x as u64).collect()
+    };
+    let (mut text, mut coverage) = (String::new(), BTreeMap::<_, usize>::new());
+    for _ in 0..8000 {
+        let asset = ASSETS[r.random_range(0..2)];
+        let give_up = r.random_range(0..4_u64);
+        let opened = r.random_ratio(3, 4).then(|| r.random_range(0..4_u64));
+        let time = r.random_range(0..8);
+        let own = random(&mut r, 3);
+        let yielded = r.random_ratio(1, 3);
+        let block = Block {
+            chain: asset,
+            time,
+            lane_height: own.len() as u64,
+            lane_tip: tip(&own),
+            yielded,
+            join: None,
+            ..claim(asset, &request(0)).block
+        };
+
+        // What the lane told this validator.
+        let host = Host {
+            skips: true,
+            now: Box::new(|| SystemTime::UNIX_EPOCH),
+            connect: Box::new(|_| {}),
+            patience: Duration::ZERO,
+        };
+        let mut merger = Merger::new(host, certificate.verifiers.clone(), origin);
+        let decided = extend(&mut r, &own, 2);
+        let (chain, mut parent) = (Chain::ALL[asset as usize], origin);
+        for (height, merge) in (1..).zip(pick(&decided)) {
+            let (key, payload) = (Key { height, parent }, merge.encode());
+            let digest = block_digest(&key, &payload);
+            merger.decided(Decided { chain, key, digest, payload, partner_bound: true });
+            parent = digest;
+        }
+        let history = merger.history(chain);
+        assert_eq!(history.tip(history.height), Some(tip(&decided)));
+
+        let theirs = extend(&mut r, &own, 2);
+        let gave_up = r.random_ratio(2, 3);
+        let mark = Mark {
+            header: Block {
+                lane_height: theirs.len() as u64,
+                lane_tip: tip(&theirs),
+                yielded: gave_up,
+                ..block.clone()
+            }
+            .header(),
+            finalization: certificate.finalization.clone(),
+        };
+        let shown = [show(&theirs), vec![u64::from(gave_up)]].concat();
+        let (what, exit, input, mut claims) = match r.random_range(0..4) {
+            0 => {
+                let height = r.random_range(0..=decided.len());
+                ("settled", None, vec![0], (decided[..height].to_vec(), yielded))
+            }
+            1 => ("yielded", Some(Exit::Yield), vec![1], (own.clone(), true)),
+            2 => {
+                let aborted = [&own[..], &[0]].concat();
+                ("aborted", Some(Exit::Abort(mark)), [vec![2], shown].concat(), (aborted, false))
+            }
+            _ => {
+                let mut more = theirs.get(own.len()..).unwrap_or_default().to_vec();
+                if r.random_ratio(1, 6) {
+                    more = random(&mut r, 2);
+                }
+                let input = [vec![3], shown, show(&more)].concat();
+                let exit = Exit::Follow { mark, merges: pick(&more) };
+                ("followed", Some(exit), input, (theirs, false))
+            }
+        };
+        match r.random_range(0..30) {
+            0 => claims.0.push(1),
+            1 => claims.1 ^= true,
+            _ => {}
+        }
+
+        let mut state = State::default();
+        (state.lane_height, state.lane_tip) = (own.len() as u64, tip(&own));
+        (state.yielded, state.give_up) = (yielded, give_up);
+        if let Some(time) = opened {
+            (state.joined, state.joined_at) = (1, time);
+        }
+        let block = Block {
+            exit,
+            lane_height: claims.0.len() as u64,
+            lane_tip: tip(&claims.0),
+            yielded: claims.1,
+            ..block
+        };
+        let output = match state.execute(asset, &history, &block) {
+            Some(state) => {
+                *coverage.entry(what).or_default() += 1;
+                assert_eq!(state.lane_tip, tip(&claims.0));
+                vec![1, state.lane_height, u64::from(state.yielded)]
+            }
+            None => {
+                *coverage.entry("refused").or_default() += 1;
+                vec![0]
+            }
+        };
+        let input = [
+            vec![give_up, asset as u64],
+            opened.map_or(vec![0], |time| vec![1, time]),
+            vec![time],
+            show(&own),
+            vec![u64::from(yielded)],
+            show(&decided),
+            input,
+            show(&claims.0),
+            vec![u64::from(claims.1)],
+        ];
+        let line = |l: &[u64]| l.iter().map(|x| format!(" {x}")).collect::<String>();
+        writeln!(text, "E{} ={}", line(&input.concat()), line(&output)).unwrap();
+    }
+    let cases = coverage.len() == 5 && coverage.values().all(|n| *n >= 100);
+    assert!(cases, "the traces miss cases: {coverage:?}");
+    if let Some(dir) = std::env::var_os("CHIMERA_TRACE_DIR") {
+        std::fs::write(std::path::Path::new(&dir).join("exits"), text).unwrap();
     }
 }

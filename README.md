@@ -425,7 +425,7 @@ test fail.
 ## Proofs
 
 [`proofs`](proofs) contains machine-checked Lean 4 proofs about models of the voting rules, of
-validator restarts, of leader rounds and of merges:
+validator restarts, of leader rounds, of merges, and of how chains settle a merge themselves:
 
 - A chain within its own fault limit never decides two values, even if every validator that belongs
   only to the partner, and every tolerated shared one, is faulty.
@@ -439,6 +439,8 @@ validator restarts, of leader rounds and of merges:
 - A chain's asset is never created or destroyed by payments, fees or merges, even if the partner lies.
 - Every program pays at least the minimum bid for all that it locks, before anyone knows its result.
 - Only accounts whose owners signed are locked, and closing a join always unlocks them.
+- With `faulty_shared`, chains that settle merges themselves still agree on every merge. While both are within their limits, they can always
+  settle one with at most three blocks, even if no shared validator ever comes back to vote on it.
 
 The merge proofs assume that all owners sign, so they do not cover those who agree on chain, or the transit account.
 They cover payments of a chain's own asset, not the contracts, assets on the other chain, or
@@ -573,8 +575,7 @@ after 0.3 s instead of 1.8 s.
   their validators, or a bit more than one third with `faulty_shared`.
 - With `faulty_shared`, a merge can wait for `give_up_ms` and longer if its shared validators stop, and until the partner is back if that is down, too.
   Faulty shared validators can cause the first on purpose, if merges cannot commit without them. How many faulty ones to survive is fixed for the network. The proofs cover how such
-  chains vote, but not progress, nor how a merged block skips their joins, nor how chains settle a merge themselves. That was model-checked on small
-  networks before it was built.
+  chains vote, how they skip a merge, and that settling one themselves keeps them in step. They do not cover how long that takes.
 - When a merge that both chains joined is skipped, only the chain that gives up on a program after three tries knows that. The other one can
   charge for it, and tells its contracts only when it expires.
 - Votes are individual ML-DSA signatures, with no aggregation. A certificate from 5 validators has

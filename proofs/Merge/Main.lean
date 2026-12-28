@@ -227,7 +227,7 @@ theorem backed_claim {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat} {
       · have := ((run_spec x3 hl).2 z hz).1; omega
     have b1 := closedBy_take_succ c (ofLane lane).effects e
     rw [he] at b1
-    simp only [resolve_closes, hj, Option.isSome_some, ite_true] at b1
+    simp only [resolve_closes, hj, Option.isSome_some, Bool.true_or, ite_true] at b1
     have b2 := closedBy_take_le c (ofLane lane).effects (show e + 1 ≤ z.laneHeight by omega)
     have b3 := hs c j hj
     omega
@@ -284,21 +284,22 @@ theorem good_of_prefix {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat}
       simp only [List.mem_append, List.mem_singleton] at hx
       rcases hx with hx | rfl
       · obtain ⟨a1, a2⟩ := g.made x hx j hjx
-        refine ⟨by rw [t2, k1] at j5; omega, fun lt => ?_⟩
+        have jl := g.inv.joined_le
+        refine ⟨by rw [t2] at j5; omega, fun lt => ?_⟩
         rw [j2, t3] at lt
         have hjo : u.openJoin = some j := a2 (by
-          rcases shape with ⟨_, _, f, _⟩ | ⟨_, _, _, _, _, _, _, _, _, f, _⟩ <;> omega)
+          rcases shape with ⟨_, _, f, _⟩ | ⟨_, _, _, _, _, _, _, _, f, _⟩ <;> omega)
         have hq := (g.inv.held j hjo).seq
         cases hbj : b.join with
         | none =>
           rw [j7 hbj, t4]
-          rcases shape with ⟨a, _⟩ | ⟨_, _, _, _, _, _, _, _, _, f, _⟩
+          rcases shape with ⟨a, _⟩ | ⟨_, _, _, _, _, _, _, _, f, _⟩
           · exact a.trans hjo
           · omega
         | some y =>
           -- Nothing can be joined while `j` is open.
           have := j8 y hbj
-          rcases shape with ⟨_, _, f, _⟩ | ⟨_, _, _, _, _, _, _, _, _, f, _⟩
+          rcases shape with ⟨_, _, f, f', _⟩ | ⟨_, _, _, _, _, _, _, _, f, _⟩
           · obtain ⟨_, w2, _⟩ := j8 y hbj
             have e1 := (g.inv.held j hjo).joined
             obtain ⟨w1, _⟩ := this
@@ -308,7 +309,7 @@ theorem good_of_prefix {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat}
             · simp at hj
             rename_i u' y' hu'
             have := (join_spec hu').1
-            rw [t2, k1, t3] at this; omega
+            rw [t2, t3] at this; omega
           · omega
       · obtain ⟨_, a2, a3, _⟩ := j8 j hjx
         exact ⟨by omega, fun _ => a3⟩
@@ -572,23 +573,25 @@ theorem Applies.effect {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat}
     (next.laneHeight - before.laneHeight) (by omega) (by omega) hk.2.2
   rcases g.inv.advance (g.counts c) (next.laneHeight - before.laneHeight)
     (fun e _ h2 r he => backed hf hr g e (by omega) r he) with
-    ⟨_, _, _, q⟩ | ⟨e, x, y, _, _, a3, a4, a5, a6, _, a8, a9⟩
+    ⟨_, _, _, _, q⟩ | ⟨e, x, _, _, a3, _, a6, _, _, a8, a9⟩
   · rw [q (k - 1) _ (by omega) (by omega) hk.2.2] at hc; cases hc
-  · have hke := a9 (k - 1) _ (by omega) (by omega) hk.2.2 hc
+  · have hsk : (resolve m).skips = false := by
+      cases m with
+      | skip => simp [Merged.claim] at hj
+      | execute | abort => rfl
+    have hke := a9 (k - 1) _ (by omega) (by omega) hk.2.2 hc hsk
     subst hke
     have e := a3.symm.trans hk.2.2
     simp only [Option.some.injEq] at e
-    have hy : y = j := by
+    have ho : before.openJoin = some j := by
       obtain ⟨w, hw, _, hseq⟩ := ofLane_source lane hk.2.2
       rw [hk.2.1] at hw; cases hw
       have q := hseq c j hj
       have le := closedBy_take_le c (ofLane lane).effects
         (show before.laneHeight ≤ k - 1 by omega)
       rw [← g.counts c] at le
-      have := (backed_claim hf hr g (k - 1) (by omega) hk.2.1 hk.2.2 hj).2 (by omega)
-      rw [a5] at this; exact Option.some.inj this
-    subst hy
-    exact ⟨a5, g.inv.held y a5, a6, by rw [← e]; exact a8, sp⟩
+      exact (backed_claim hf hr g (k - 1) (by omega) hk.2.1 hk.2.2 hj).2 (by omega)
+    exact ⟨ho, g.inv.held j ho, a6, by rw [← e]; exact a8, sp⟩
 
 /-- **Aborts change no balance.** They only release what the join locked, and give up programs that were
 on their last try. -/
@@ -605,6 +608,39 @@ theorem abort_only_unlocks {c : Chain} {balance : Fin n → Nat} {bid fee key : 
   simp only [resolve, ids, List.map_map, List.mem_map, List.mem_filter, Function.comp] at ho
   obtain ⟨p, ⟨hp, hl⟩, rfl⟩ := ho
   exact ⟨rfl, p, hp, hl, rfl⟩
+
+/-- **Skipped merges change no balance.** One closes the open join, whatever that is, and releases what
+it locked. Then the chain can join again. It gives up programs that it has tried `maxTries` times. -/
+theorem skip_only_unlocks {c : Chain} {balance : Fin n → Nat} {bid fee key : Nat}
+    {lane : List (Merged n)} {k : Nat} {before after : State n}
+    (h : Applies c balance bid fee key lane k before after) (hk : Settles lane k .skip)
+    (first : before.laneHeight + 1 = k) (last : after.laneHeight = k) :
+    after.openJoin = none ∧ (∀ i, after.locks c i = false) ∧ after.joined = after.closed c ∧
+      after.balance = before.balance ∧
+      ∀ id ∈ after.spent, id ∈ before.spent ∨ maxTries ≤ before.tries.count id := by
+  obtain ⟨past, rest, next, hf, hr, hs, _, _⟩ := h
+  have g := good_of_prefix hf hr
+  obtain ⟨_, _, rfl⟩ := settle_spec hs
+  simp only at last
+  have e1 : next.laneHeight - before.laneHeight = 1 := by omega
+  have he : (ofLane lane).effects[before.laneHeight + 0]? = some (some (resolve .skip)) := by
+    have := hk.2.2
+    rwa [show k - 1 = before.laneHeight + 0 by omega] at this
+  have e : before.advance c (ofLane lane) before.laneHeight 1 = before.apply c (resolve .skip) := by
+    simp only [State.advance, he]
+  simp only [e1, e]
+  refine ⟨by simp [State.apply, resolve], by simp [State.locks, State.apply, resolve], ?_,
+    by funext i; simp [State.apply, resolve], ?_⟩
+  · simp only [State.apply, resolve, Bool.true_and, ite_true, beq_iff_eq]
+    cases ho : before.openJoin with
+    | none => simp [g.inv.idle ho]
+    | some j => simp [(g.inv.held j ho).joined]
+  · intro id hi
+    simp only [State.apply, resolve, List.map_nil, List.nil_append, List.mem_append, List.mem_filter,
+      State.givesUp, Bool.and_eq_true, decide_eq_true_eq] at hi
+    rcases hi with hi | hi
+    · exact .inr hi.2.2
+    · exact .inl hi
 
 /-- Two chains that agree on every height they both decided settle requests alike. -/
 theorem same_effect {l l' : List (Merged n)}

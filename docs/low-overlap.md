@@ -113,7 +113,8 @@ If one chain already applied the merge, the other one can always follow the bloc
 finalized header proves either to the partner. Chains tell each other after every merge, and validators stay connected until both have applied it. A block can
 then have an [`Exit`](../crates/merge/src/tx.rs): give up the say, abort with proof that chain B did, or apply what the partner applied, with
 proof and the merged blocks themselves. What a chain finalizes this way counts more than what its validators decide together, which
-continue from there. They may have decided otherwise by then, and go back.
+continue from there. They may have decided otherwise by then, and go back. That the chains
+still agree, and that there always is a way out, is [proven](../proofs/README.md#exits-exit).
 
 Then a chain only waits if too many shared validators are silent **and** its partner is down or captured, **and** the merge had come to the point
 of no return, or chain B gave up its say.

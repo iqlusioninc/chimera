@@ -74,7 +74,7 @@ pub struct State {
     /// What merges pay both chains for each unit of gas. Never changes.
     pub(crate) merge_gas_price: u64,
     /// When the chain made its last join.
-    joined_at: u64,
+    pub(crate) joined_at: u64,
     /// Whether it has given up its say on the next merged block, see [`Exit`].
     pub(crate) yielded: bool,
     /// How long after a join chain B may do that, in milliseconds. Never changes. 0 if the chains share
@@ -729,7 +729,8 @@ impl State {
             }
             Exit::Follow { mark, merges } => {
                 let height = self.lane_height + merges.len() as u64;
-                if mark.header.lane_height != height
+                if merges.is_empty()
+                    || mark.header.lane_height != height
                     || lane_tip(height, self.lane_tip, merges) != Some(mark.header.lane_tip)
                 {
                     return false;

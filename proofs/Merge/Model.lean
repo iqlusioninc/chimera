@@ -142,6 +142,8 @@ the assumption `Genuine` below. -/
 inductive Merged (n : Nat) where
   | execute (a b : Join n)
   | abort (chain : Chain) (join : Join n)
+  | skip
+deriving DecidableEq
 
 /-- `Join::verify`. Rust also demands that programs are sorted by their bids, which implies that they
 differ. The order does not matter here. -/
@@ -153,17 +155,20 @@ def verifyJoin (c : Chain) (j : Join n) : Bool :=
 def Merged.verify : Merged n → Bool
   | .execute a b => verifyJoin .A a && verifyJoin .B b
   | .abort c j => verifyJoin c j
+  | .skip => true
 
 /-- The join of a chain that a merged block closes. -/
 def Merged.claim (c : Chain) : Merged n → Option (Join n)
   | .execute a b => some (match c with | .A => a | .B => b)
   | .abort c' j => if c' = c then some j else none
+  | .skip => none
 
 /-- `Resolution`. -/
 structure Resolution (n : Nat) where
   closes : Chain → Bool
   outcomes : List (Id n × Bool)
   writes : View n
+  skips : Bool
 
 def joinedView (a b : Join n) : View n
   | .A => a.lookup
@@ -192,9 +197,10 @@ def resolve : Merged n → Resolution n
   | .execute a b =>
     let view := joinedView a b
     ⟨fun _ => true, results (shared a b) view ++ dropped a b ++ dropped b a,
-      runAll (shared a b) view⟩
+      runAll (shared a b) view, false⟩
   | .abort c j =>
-    ⟨fun c' => c == c', (ids (j.programs.filter (·.last))).map (·, false), fun _ _ => none⟩
+    ⟨fun c' => c == c', (ids (j.programs.filter (·.last))).map (·, false), fun _ _ => none, false⟩
+  | .skip => ⟨fun _ => true, [], fun _ _ => none, true⟩
 
 /-- `History`. `effects` has an entry for every merged block, which is `none` if the block has no
 effect. -/
@@ -375,15 +381,20 @@ def State.join (c : Chain) (s : State n) (rs : List (Request n)) : Option (State
           joins := s.demand.joins + 1
           bytes := s.demand.bytes + (rs.map (·.room)).sum } }, j)
 
-/-- The loop body in `State::settle`. -/
+/-- The programs of the open join that a skipped merge gives up, because this was their last try. -/
+def State.givesUp (c : Chain) (s : State n) (r : Resolution n) (id : Id n) : Bool :=
+  r.skips && s.joined != s.closed c && decide (maxTries ≤ s.tries.count id)
+
+/-- `State::apply`, with `State::skip`. -/
 def State.apply (c : Chain) (s : State n) (r : Resolution n) : State n :=
   { s with
     balance := fun a =>
       if r.closes c && s.locks c a then (r.writes c a).getD (s.balance a) else s.balance a
     openJoin := if r.closes c then none else s.openJoin
+    joined := if r.skips && s.joined == s.closed c then s.joined + 1 else s.joined
     closed := fun c' => s.closed c' + if r.closes c' then 1 else 0
-    tries := s.tries.filter fun id => !(r.outcomes.map (·.1)).contains id
-    spent := r.outcomes.map (·.1) ++ s.spent }
+    tries := s.tries.filter fun id => !(r.outcomes.map (·.1)).contains id && !s.givesUp c r id
+    spent := r.outcomes.map (·.1) ++ s.tries.filter (s.givesUp c r) ++ s.spent }
 
 /-- The loop in `State::settle`: applies `d` merged blocks after the first `k`. -/
 def State.advance (c : Chain) (h : History n) (s : State n) (k : Nat) : Nat → State n

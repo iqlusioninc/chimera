@@ -2,7 +2,8 @@
 
 Machine-checked proofs, in Lean 4, that the voting rules in `crates/hpaxos` are safe and that merges
 in `crates/merge` are atomic. They also show that crashes and restarts never make a validator
-contradict itself, and that a chain keeps deciding once the network is stable.
+contradict itself, that a chain keeps deciding once the network is stable, and that chains with few
+shared validators can always settle a merge themselves.
 
 ## Check them
 
@@ -110,6 +111,7 @@ Take a chain within its fault limit. Its partner can be faulty as a whole.
 | Theorem | Statement |
 | --- | --- |
 | `merge_is_atomic` | An executed merge changes both chains exactly as running the programs that both joins contain, one after the other, over both chains' real balances would. A program with a failing step changes neither. Both joins are closed, and these programs are spent. |
+| `skip_only_unlocks` | A skipped merge releases what the chain's open join locked, whatever that is, and changes no balance. Then the chain can join again. |
 | `abort_only_unlocks` | An abort releases the accounts and changes no balance. It only settles programs that were on their last try. |
 | `supply_conserved` | Payments, fees and merges never create or destroy a chain's asset, whatever the partner claims. |
 | `locks_are_live` | An account is only ever locked by the chain's one open join, for a program that its owner signed. |
@@ -144,6 +146,34 @@ For each chain concerned, the theorems also assume `Finalized`:
 These hold if the chain is within its fault limit, because honest validators check blocks before
 voting. That step, and the base chain's own consensus (Simplex), are assumed here and not proven.
 
+## Exits (`Exit`)
+
+Chains that share few validators cannot always abort alone, because the partner may have committed. If the lane is stuck,
+they settle the merge [in their own blocks](../docs/low-overlap.md#a-way-out-without-the-shared-validators): chain B gives up its
+say after a while, then chain A decides, and a chain can always follow what its partner applied.
+
+| Theorem | Statement |
+| --- | --- |
+| `chains_agree` | Of everything the two chains ever finalized, one has applied all that the other has, in the same order. It does not matter which merged blocks the lane decided, when a chain heard of them, or which it settled itself. |
+| `way_out` | Whatever has happened, once chain B's join is `give_up` old, the chains can settle the next merge with at most three blocks, even if the lane never decides anything again. Then they have applied the same, and chain B has its say again. |
+| `nothing_is_undone` | A chain never takes back what it has applied. |
+| `voting_agrees` | The voting rules provide the only assumption of these theorems about the lane: whatever nodes decide on top of the same merged blocks is the same. |
+| `merge_is_atomic` | `Merge.merge_is_atomic` holds for chains that settle merges themselves, without assuming that they agree. |
+| `Examples.commit_survives` | Chain B gives up its say on a merge that chain A has applied already. Chain A cannot abort it any more, and chain B follows. |
+| `Examples.impatient_forks` | If chain A aborted after a while without asking, the chains could disagree without any faulty validator. |
+| `Examples.careless_forks` | So they could if chain A accepted that chain B gave up its say on an earlier merge. |
+
+These assume:
+
+- `genuine`: a certificate for a header of the partner only exists if the partner finalized it. So **both** chains have to be within their
+  fault limits. A captured partner can show each chain something else, and then no rule helps.
+- `lanes`: what a validator's lane has decided on top of the merged blocks that its chain applied, some honest node decided
+  by the voting rules, on top of the same.
+- Different merged blocks have different digests, so a height and a digest stand for the whole list.
+
+`way_out` says that such blocks are valid, not that validators propose them. That each chain hears from its
+partner, that a leader then makes the block, and that the base chain finalizes it, is tested but not proven.
+
 ## How the models map to the Rust
 
 | Lean | Rust |
@@ -158,6 +188,7 @@ voting. That step, and the base chain's own consensus (Simplex), are assumed her
 | `Acceptor.add`, `Acceptor.poll` | `Acceptor::add`, `Acceptor::poll` and `Acceptor::enter` |
 | `Move`, `Replay` | `Node::advance`, `Node::new` |
 | `Step` | `Node::settle`, `propose` and `vote`, and the loop in `engine.rs` |
+| `Lane.settle`, `exit`, `execute` in `Exit` | `State::settle`, `State::exit`, and the checks of the lane in `State::execute` |
 | `Timing`, `Stable` | `Node::leader`, `turn`, `round_length`, `tick`, `enter`, `on_have`, `propose` |
 
 `Dag.lean` transcribes the algorithm. `Rules.lean` proves what its output means. `Main.lean` shows
@@ -178,8 +209,10 @@ join it proves, a digest to what it identifies, and a signature list to who vali
   follow the bids is tested.
 - The size of a program, which the minimum bid depends on. The comparison takes it from the Rust code.
 - Integer overflow, except where the Rust code checks for it. Models use natural numbers.
-- `Merge::Skip`, which replaces aborts in networks with `faulty_shared`, and `Exit`, with which their chains settle a merge
-  themselves. The voting rules of those networks are covered.
+- In `Exit`, what merged blocks do to accounts. `Merge` covers that for a list of merged blocks, wherever they come from. That a
+  block with an exit runs them like any other block is tested.
+- How chains tell each other what they applied, and how the lane goes on after an exit. That a validator still knows its
+  votes when the lane goes back is tested.
 - `Move`, `Replay`, `Step` and `Stable` are not part of the comparison, only `Acceptor` is. The tests
   in `crates/lane` cover crashes and rounds of the Rust code.
 - `partner_bound`, `required_value`, and error reporting.

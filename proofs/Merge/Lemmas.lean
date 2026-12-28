@@ -195,10 +195,11 @@ theorem ofLane_take (l : List (Merged n)) (k : Nat) :
       List.take_of_length_le (by omega : l.length ≤ k)]
 
 theorem resolve_closes (m : Merged n) (c : Chain) :
-    (resolve m).closes c = (m.claim c).isSome := by
+    (resolve m).closes c = ((m.claim c).isSome || (resolve m).skips) := by
   cases m with
   | execute a b => rfl
   | abort c' j => cases c <;> cases c' <;> rfl
+  | skip => rfl
 
 /-- An effect comes from the merged block at its height, which closes the next join of each chain that
 it closes one of. -/
