@@ -30,6 +30,8 @@ jobs:
       - run: cargo test --locked --workspace
       - run: cargo run --locked -p chimera-merge
       - run: cargo run --locked -p chimera-hpaxos --example low_overlap
+      # Only uses the standard library, and is slow without optimization.
+      - run: rustc -O --edition 2024 -o "$RUNNER_TEMP/rollup" crates/merge/examples/rollup.rs && "$RUNNER_TEMP/rollup"
       - run: |
           npm ci --ignore-scripts --prefix crates/node/tests/wallets
           crates/node/tests/wallets/run.sh target/debug/chimera-node

@@ -362,6 +362,11 @@ The chains then settle it in their own blocks. After a minute (`give_up_ms`), ch
 it had committed, and chain B does the same. If one chain has applied the merge already, the other one follows it. So a merge only stays open while
 the partner is down, too, or captured. The [design](docs/low-overlap.md) explains why no rule can avoid that.
 
+### Rollups
+
+Rollups on the same L1 would need no shared validators, because the L1 can decide for both. There is a [design](docs/rollups.md) for that, with a model
+check of its rules. It is not built.
+
 Without failures a merged block takes four message delays: a proposal and three rounds of votes.
 
 ## Crates
