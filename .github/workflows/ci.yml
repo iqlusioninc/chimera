@@ -29,6 +29,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --locked --workspace
       - run: cargo run --locked -p chimera-merge
+      - run: cargo run --locked -p chimera-hpaxos --example low_overlap
       - run: |
           npm ci --ignore-scripts --prefix crates/node/tests/wallets
           crates/node/tests/wallets/run.sh target/debug/chimera-node
