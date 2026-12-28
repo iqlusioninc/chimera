@@ -5,12 +5,12 @@ use crate::{
     eth::Transaction,
     evm::Evm,
     market::Slot,
-    merger::History,
+    merger::{History, Resolution, fits, resolve},
     simulate::{Found, Need},
     sync,
     tx::{
-        Asset, Block, Join, Keys, MAX_TRIES, Program, Request, Role, TRANSIT, Transfer, UserId,
-        View,
+        Asset, Block, Exit, Join, Keys, MAX_TRIES, Program, Request, Role, TRANSIT, Transfer,
+        UserId, View, lane_tip,
     },
 };
 use bytes::BufMut;
@@ -73,6 +73,13 @@ pub struct State {
     pub(crate) key_fee: u64,
     /// What merges pay both chains for each unit of gas. Never changes.
     pub(crate) merge_gas_price: u64,
+    /// When the chain made its last join.
+    joined_at: u64,
+    /// Whether it has given up its say on the next merged block, see [`Exit`].
+    pub(crate) yielded: bool,
+    /// How long after a join chain B may do that, in milliseconds. Never changes. 0 if the chains share
+    /// enough validators to do without.
+    pub(crate) give_up: u64,
 }
 
 /// Why a program cannot run now.
@@ -116,6 +123,9 @@ impl Default for State {
             min_fee: 0,
             key_fee: 0,
             merge_gas_price: 0,
+            joined_at: 0,
+            yielded: false,
+            give_up: 0,
         }
     }
 }
@@ -143,6 +153,9 @@ impl Write for State {
         self.min_fee.write(buf);
         self.key_fee.write(buf);
         self.merge_gas_price.write(buf);
+        self.joined_at.write(buf);
+        self.yielded.write(buf);
+        self.give_up.write(buf);
     }
 }
 
@@ -169,6 +182,9 @@ impl EncodeSize for State {
             + self.min_fee.encode_size()
             + self.key_fee.encode_size()
             + self.merge_gas_price.encode_size()
+            + self.joined_at.encode_size()
+            + self.yielded.encode_size()
+            + self.give_up.encode_size()
     }
 }
 
@@ -198,6 +214,9 @@ impl Read for State {
             min_fee: u64::read(buf)?,
             key_fee: u64::read(buf)?,
             merge_gas_price: u64::read(buf)?,
+            joined_at: u64::read(buf)?,
+            yielded: bool::read(buf)?,
+            give_up: u64::read(buf)?,
         })
     }
 }
@@ -501,6 +520,11 @@ impl State {
         self.closed
     }
 
+    /// Whether the chain has given up its say on the next merged block, see [`Exit`].
+    pub fn yielded(&self) -> bool {
+        self.yielded
+    }
+
     /// Whether no join is open, so that the chain can make the next one.
     pub fn idle(&self, asset: Asset) -> bool {
         self.joined == self.closed[asset as usize]
@@ -583,6 +607,7 @@ impl State {
     /// Locks everything that these programs touch on this chain.
     pub(crate) fn lock(&mut self, asset: Asset, programs: Vec<Program>) -> Join {
         self.joined += 1;
+        self.joined_at = self.time;
         self.demand.joined(programs.iter().map(|program| &program.request));
         self.locks = programs.iter().flat_map(|p| p.request.slots(asset)).collect();
         let wanted = calls::wanted(programs.iter().map(|p| &p.request), asset);
@@ -618,48 +643,124 @@ impl State {
     /// Applies this chain's half of the merged blocks up to lane height `to`, and unlocks.
     /// Returns whether the local history reaches that far.
     pub(crate) fn settle(&mut self, asset: Asset, history: &History, to: u64) -> bool {
-        if to < self.lane_height || to > history.height {
+        if self.lane_height == 0 {
+            self.lane_tip = history.origin();
+        }
+        if let Some(evm) = &mut self.evm {
+            evm.clear();
+        }
+        if to == self.lane_height {
+            return true;
+        }
+        if to < self.lane_height || to > history.height || self.yielded || !history.follows(self) {
             return false;
         }
         let Some(tip) = history.tip(to) else { return false };
         self.lane_tip = tip;
-        if let Some(evm) = &mut self.evm {
-            evm.clear();
-        }
         for (_, resolution) in history.resolutions.range(self.lane_height + 1..to + 1) {
-            for (id, outcome) in &resolution.outcomes {
-                self.tries.remove(id);
-                self.spent.insert(*id, outcome.expires);
-                if let Some(evm) = &mut self.evm {
-                    evm.settled(id, outcome.ran);
-                }
-            }
-            if resolution.skips {
-                self.skip(asset);
-            }
-            for (closed, closes) in self.closed.iter_mut().zip(resolution.closes) {
-                *closed += u64::from(closes);
-            }
-            if resolution.closes[asset as usize] {
-                let locks = std::mem::take(&mut self.locks);
-                let words = std::mem::take(&mut self.words);
-                if let Some(evm) = &mut self.evm {
-                    evm.show_locks(&locks, &words, false);
-                    for (address, place) in words {
-                        if let Some(word) = resolution.words.get(&(asset, address, place)) {
-                            evm.set_word((address, place), *word);
-                        }
-                    }
-                    let calls = resolution.calls.iter().filter(|called| called.chain == asset);
-                    calls.for_each(|called| evm.note_call(called));
-                }
-                let locks = locks.into_iter();
-                let value = |slot: &Slot| resolution.writes.get(&(asset, slot.clone())).copied();
-                self.set(locks.filter_map(|slot| value(&slot).map(|value| (slot, value))));
-            }
+            self.apply(asset, resolution);
         }
         self.lane_height = to;
         true
+    }
+
+    /// Applies this chain's half of the next merged block.
+    fn apply(&mut self, asset: Asset, resolution: &Resolution) {
+        for (id, outcome) in &resolution.outcomes {
+            self.tries.remove(id);
+            self.spent.insert(*id, outcome.expires);
+            if let Some(evm) = &mut self.evm {
+                evm.settled(id, outcome.ran);
+            }
+        }
+        if resolution.skips {
+            self.skip(asset);
+        }
+        for (closed, closes) in self.closed.iter_mut().zip(resolution.closes) {
+            *closed += u64::from(closes);
+        }
+        if resolution.closes[asset as usize] {
+            let locks = std::mem::take(&mut self.locks);
+            let words = std::mem::take(&mut self.words);
+            if let Some(evm) = &mut self.evm {
+                evm.show_locks(&locks, &words, false);
+                for (address, place) in words {
+                    if let Some(word) = resolution.words.get(&(asset, address, place)) {
+                        evm.set_word((address, place), *word);
+                    }
+                }
+                let calls = resolution.calls.iter().filter(|called| called.chain == asset);
+                calls.for_each(|called| evm.note_call(called));
+            }
+            let locks = locks.into_iter();
+            let value = |slot: &Slot| resolution.writes.get(&(asset, slot.clone())).copied();
+            self.set(locks.filter_map(|slot| value(&slot).map(|value| (slot, value))));
+        }
+    }
+
+    /// Whether this chain may give up its say in a block with this time. If both chains could, both might
+    /// wait for each other.
+    pub(crate) fn may_yield(&self, asset: Asset, time: u64) -> bool {
+        asset == Asset::B
+            && self.give_up > 0
+            && !self.yielded
+            && !self.idle(asset)
+            && time >= self.joined_at.saturating_add(self.give_up)
+    }
+
+    /// Settles merges as a block with this time says, after [`Self::settle`] and before [`Self::begin`].
+    /// Returns whether it may. Does not check signatures.
+    pub(crate) fn exit(&mut self, asset: Asset, exit: &Exit, time: u64) -> bool {
+        match exit {
+            Exit::Yield => {
+                let may = self.may_yield(asset, time);
+                self.yielded |= may;
+                return may;
+            }
+            // From now on, the partner only does what this chain finalizes.
+            Exit::Abort(mark) => {
+                let header = &mark.header;
+                if asset != Asset::A
+                    || !header.yielded
+                    || (header.lane_height, header.lane_tip) != (self.lane_height, self.lane_tip)
+                {
+                    return false;
+                }
+            }
+            Exit::Follow { mark, merges } => {
+                let height = self.lane_height + merges.len() as u64;
+                if mark.header.lane_height != height
+                    || lane_tip(height, self.lane_tip, merges) != Some(mark.header.lane_tip)
+                {
+                    return false;
+                }
+            }
+        }
+        if self.give_up == 0 {
+            return false;
+        }
+        for merge in exit.merges() {
+            let height = self.lane_height + 1;
+            let tip = lane_tip(height, self.lane_tip, std::slice::from_ref(merge));
+            if fits(merge, &self.closed) {
+                self.apply(asset, &resolve(merge));
+            }
+            (self.lane_height, self.lane_tip) = (height, tip.expect("above zero"));
+        }
+        self.yielded = false;
+        true
+    }
+
+    /// Whether the lane has told this validator enough to execute a block on top of this state.
+    pub(crate) fn has_lane(&self, history: &History, block: &Block) -> bool {
+        let same = block.lane_height <= self.lane_height;
+        let known = || history.tip(block.lane_height) == Some(block.lane_tip);
+        // At the start, the chain has not noted what the lane builds on.
+        let follows = || self.height == 0 || history.follows(self);
+        block.exit.is_some()
+            || self.yielded
+            || same
+            || block.lane_height <= history.height && known() && follows()
     }
 
     /// Prepares for a merged block that closes this chain's next join without knowing it.
@@ -710,10 +811,21 @@ impl State {
         history: &History,
         block: &Block,
     ) -> Option<Self> {
-        if block.chain != asset
-            || !self.settle(asset, history, block.lane_height)
-            || !self.begin(asset, block.time)
+        let to = if block.exit.is_some() { self.lane_height } else { block.lane_height };
+        if block.chain != asset || !self.settle(asset, history, to) {
+            return None;
+        }
+        // An exit and a join can both be large, and the partner has to be able to read the join.
+        if let Some(exit) = &block.exit
+            && (block.join.is_some() || !self.exit(asset, exit, block.time))
         {
+            return None;
+        }
+        if !self.begin(asset, block.time) {
+            return None;
+        }
+        let lane = (block.lane_height, block.lane_tip, block.yielded);
+        if lane != (self.lane_height, self.lane_tip, self.yielded) {
             return None;
         }
         let valid = block.transfers.iter().all(|t| self.transfer(asset, t))

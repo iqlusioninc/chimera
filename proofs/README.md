@@ -178,7 +178,8 @@ join it proves, a digest to what it identifies, and a signature list to who vali
   follow the bids is tested.
 - The size of a program, which the minimum bid depends on. The comparison takes it from the Rust code.
 - Integer overflow, except where the Rust code checks for it. Models use natural numbers.
-- `Merge::Skip`, which replaces aborts in networks with `faulty_shared`. The voting rules of those networks are covered.
+- `Merge::Skip`, which replaces aborts in networks with `faulty_shared`, and `Exit`, with which their chains settle a merge
+  themselves. The voting rules of those networks are covered.
 - `Move`, `Replay`, `Step` and `Stable` are not part of the comparison, only `Acceptor` is. The tests
   in `crates/lane` cover crashes and rounds of the Rust code.
 - `partner_bound`, `required_value`, and error reporting.

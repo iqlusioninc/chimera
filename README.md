@@ -355,9 +355,12 @@ cargo run -p chimera-node -- halves    # the same network, with a shared validat
 
 `--faulty-shared` says how many faulty shared validators a merge has to survive. If one chain tolerates `f` faulty validators, a merge then
 needs the votes of `f + faulty_shared + 1` shared ones, and not just a quorum of each chain. Giving up on a merge still takes only a
-quorum. The price is that **a merge can get stuck**. If too many shared validators stop after a quorum has shown that it may commit, neither chain
-can finish without them, since the other may have committed. What the merge locked then stays locked until they
-are back. Everything else goes on. The [design](docs/low-overlap.md) explains why no rule can avoid that, and has a way out that is not built yet.
+quorum. The price is that **a merge can take longer**. If too many shared validators stop after a quorum has shown that it may commit, neither chain
+can finish alone, since the other may have committed. What the merge locked then stays locked, and everything else goes on.
+
+The chains then settle it in their own blocks. After a minute (`give_up_ms`), chain B finalizes that it gives up its say. Chain A sees that and aborts, unless
+it had committed, and chain B does the same. If one chain has applied the merge already, the other one follows it. So a merge only stays open while
+the partner is down, too, or captured. The [design](docs/low-overlap.md) explains why no rule can avoid that.
 
 Without failures a merged block takes four message delays: a proposal and three rounds of votes.
 
@@ -391,6 +394,9 @@ Any base consensus works if it produces finality certificates that the partner c
   removed, and a chain that returns after the other one has moved on.
 - **Application:** forged joins, failing programs, aborts, overlapping requests, and power loss on
   every machine at twelve points around a merge.
+- **Few shared validators:** a shared validator that stops at different moments of a merge, a chain that is cut off while its partner runs the merge,
+  power loss on every machine while chain B waits for chain A, a state sync past a merge that the chains settled themselves, and random schedules in which the
+  shared validators' decisions come late, never, or after the chains settled it.
 - **Fees and batches:** 40 trades with one pool in at most four merged blocks, 100 useless programs that pay
   and do not hold up a better bid, programs that cannot pay, withdrawals by the treasurer and by others, a full pool, and programs that only one chain
   joined.
@@ -565,9 +571,10 @@ after 0.3 s instead of 1.8 s.
   catch up on that block.
 - Exactly two chains with fixed validator sets and one vote per validator. They have to share about two thirds of
   their validators, or a bit more than one third with `faulty_shared`.
-- With `faulty_shared`, a merge can wait until its shared validators are back, and there is no way out yet. Faulty shared validators
-  can cause that on purpose, if merges cannot commit without them. How many faulty ones to survive is fixed for the network. The proofs cover how such
-  chains vote, but not progress, nor how a merged block skips their joins.
+- With `faulty_shared`, a merge can wait for `give_up_ms` and longer if its shared validators stop, and until the partner is back if that is down, too.
+  Faulty shared validators can cause the first on purpose, if merges cannot commit without them. How many faulty ones to survive is fixed for the network. The proofs cover how such
+  chains vote, but not progress, nor how a merged block skips their joins, nor how chains settle a merge themselves. That was model-checked on small
+  networks before it was built.
 - When a merge that both chains joined is skipped, only the chain that gives up on a program after three tries knows that. The other one can
   charge for it, and tells its contracts only when it expires.
 - Votes are individual ML-DSA signatures, with no aggregation. A certificate from 5 validators has

@@ -356,3 +356,104 @@ fn votes_after_a_skip_survive_a_restart() {
     let _ = again.take_output();
     assert_eq!(deliver(&mut again, &high), [], "no second vote in the round");
 }
+
+/// Has one way to abort, and may have decided other blocks than the chain says.
+struct Astray {
+    agrees: bool,
+}
+
+impl Application for Astray {
+    fn verify(&self, _: &Key, _: &[u8]) -> bool {
+        true
+    }
+    fn propose(&mut self, _: &Key) -> Option<Bytes> {
+        None
+    }
+    fn abort(&self) -> Option<Bytes> {
+        Some("abort".into())
+    }
+    fn submit(&mut self, _: Bytes) -> Submission {
+        Submission::Unneeded
+    }
+    fn pending(&self) -> Vec<Bytes> {
+        vec![]
+    }
+    fn news(&mut self) -> Vec<Bytes> {
+        vec!["news".into()]
+    }
+    fn agrees(&self, _: Chain, _: &Key) -> bool {
+        self.agrees
+    }
+    fn decided(&mut self, _: Decided) {}
+    fn restore(&mut self, _: Chain, _: &Key, _: Bytes) {}
+}
+
+fn astray(agrees: bool, log: Vec<Record>) -> Node<Astray> {
+    let config = Config {
+        namespace: NAMESPACE.to_vec(),
+        signer: private(1),
+        validators: (0..8).map(|i| private(i).public_key()).collect(),
+        graph: Graph::with_few_shared(0..7, 1..8, 1).unwrap(),
+        genesis: key().parent,
+        timeout: Duration::from_secs(1),
+        max_timeout: Duration::from_secs(8),
+        retention: 0,
+    };
+    Node::new(config, Astray { agrees }, 0, log, START)
+}
+
+/// A chain can settle a block without the lane, which may be somewhere else then. Wherever it goes, a
+/// validator still knows how it voted there.
+#[test]
+fn votes_survive_when_a_chain_goes_back() {
+    let on = |height, block: &[u8]| Key { height, parent: Sha256::hash(&[block]) };
+    let (here, other, far) = (on(2, b"x"), on(2, b"y"), on(50, b"z"));
+    let [low, high] = [1u64, 2].map(|i| {
+        let content = Content::Proposal { round: 0, payload: i.encode() };
+        Signed::sign(NAMESPACE, &private(2), 2, here, content, vec![])
+    });
+    let deliver = |node: &mut Node<Astray>, message: &Signed| {
+        node.receive(&peer(2), Packet::Message(message.clone()), START);
+        messages(node.take_output())
+    };
+    let mut node = astray(false, vec![]);
+    for chain in Chain::ALL {
+        node.realign(chain, here, Bytes::new(), START);
+        assert_eq!(node.cursor(chain), Some(here));
+    }
+    assert_eq!(node.take_output().records, [], "the chain says it again after a restart");
+    let voted = deliver(&mut node, &low);
+    assert_eq!(voted.len(), 2, "the proposal and a vote");
+    for next in [other, far, here] {
+        for chain in Chain::ALL {
+            node.realign(chain, next, Bytes::new(), START);
+            assert_eq!(node.cursor(chain), Some(next));
+        }
+    }
+    assert_eq!(deliver(&mut node, &high), [], "no second vote in the round");
+
+    let log: Vec<Record> = voted.into_iter().map(Record::from).collect();
+    let mut again = astray(true, log);
+    let _ = again.take_output();
+    for chain in Chain::ALL {
+        again.realign(chain, here, Bytes::new(), START);
+    }
+    assert_eq!(deliver(&mut again, &high), [], "nor after a restart");
+    // It stays where it is if it only knows more than the chain.
+    for next in [far, here] {
+        again.realign(Chain::A, next, Bytes::new(), START);
+        assert_eq!(again.cursor(Chain::A), Some(far));
+    }
+}
+
+#[test]
+fn news_goes_out_while_the_lane_is_idle() {
+    let mut node = astray(true, vec![]);
+    let _ = node.take_output();
+    for _ in 0..3 {
+        let due = node.next_tick();
+        node.tick(due);
+        let news = (Target::All, Packet::Submit("news".into()));
+        assert_eq!(node.take_output().packets.iter().filter(|p| **p == news).count(), 1);
+    }
+}

@@ -541,10 +541,13 @@ fn blocks_show_what_the_chain_told() {
         height: 1,
         time: 2,
         lane_height: 0,
+        lane_tip: Digest::from([0; 32]),
+        yielded: false,
         transfers: vec![],
         calls: vec![],
         ethereum: vec![],
         join: None,
+        exit: None,
         state: None,
     };
     let mut past = Past::default();

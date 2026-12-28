@@ -147,9 +147,17 @@ pub struct Network {
     pub merge_timeout_ms: u64,
     /// Wait for the partner before aborting a merge.
     pub patience_ms: u64,
+    /// How long after a join chain B lets chain A decide about a merge that the shared validators leave
+    /// open. Should be much longer than `patience_ms`. Only matters with `faulty_shared`.
+    #[serde(default = "give_up_ms")]
+    pub give_up_ms: u64,
     /// Base chain blocks from one state commitment to the next. Validators that miss more than
     /// twice as many skip them with a state sync.
     pub checkpoint_blocks: u64,
+}
+
+fn give_up_ms() -> u64 {
+    60_000
 }
 
 pub fn parse<T: DecodeExt<()>>(text: &str) -> Result<T> {
@@ -243,6 +251,7 @@ impl Network {
             block_time: Duration::from_millis(self.block_time_ms),
             merge_timeout: Duration::from_millis(self.merge_timeout_ms),
             patience: Duration::from_millis(self.patience_ms),
+            give_up: Duration::from_millis(self.give_up_ms),
             checkpoint: self.checkpoint_blocks,
         })
     }
@@ -366,6 +375,7 @@ pub fn init(dir: &Path, shape: &Shape) -> Result<()> {
         block_time_ms: 200,
         merge_timeout_ms: 500,
         patience_ms: 5000,
+        give_up_ms: give_up_ms(),
         checkpoint_blocks: 256,
     };
     fs::write(dir.join("network.json"), serde_json::to_vec_pretty(&network)?)?;

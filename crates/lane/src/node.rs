@@ -49,13 +49,24 @@ pub trait Application: Send + 'static {
     /// every round. Return a few at a time.
     fn pending(&self) -> Vec<Bytes>;
 
+    /// Items to send to everyone at every heartbeat, also while nothing waits for a block.
+    fn news(&mut self) -> Vec<Bytes> {
+        Vec::new()
+    }
+
+    /// Whether the blocks that `chain` decided here agree with `next`, which is where the chain says
+    /// that it continues. Only asked if it has decided the block there already.
+    fn agrees(&self, _chain: Chain, _next: &Key) -> bool {
+        true
+    }
+
     /// Applies a chain's next block. Called in height order for each chain this validator
     /// belongs to, and again after a restart, for the blocks that are still in the log.
     fn decided(&mut self, block: Decided);
 
     /// Replaces everything it knows about `chain` with `state`, which includes the effect of all
-    /// blocks below `next`. Follows a call to [`Node::skip`] if the chain was not that far, and
-    /// comes before any block after a restart.
+    /// blocks below `next`. Follows a call to [`Node::skip`] or [`Node::realign`] if the chain was not
+    /// that far or decided other blocks, and comes before any block after a restart.
     fn restore(&mut self, chain: Chain, next: &Key, state: Bytes);
 }
 
@@ -401,6 +412,33 @@ impl<A: Application> Node<A> {
         self.tick(now);
     }
 
+    /// Continues `chain` at `next` if it is not that far yet, or if it decided other blocks here than
+    /// the chain itself says. Unlike [`Self::skip`], this removes nothing, and has to be repeated after
+    /// a restart.
+    ///
+    /// The caller must have proof that the chain continues there. Votes stay true, because this
+    /// validator remembers all of them from where the chain would start after a restart.
+    pub fn realign(&mut self, chain: Chain, next: Key, state: Bytes, now: SystemTime) {
+        if self.jump(chain, next, state) {
+            info!(?chain, height = next.height, "continues where the chain says");
+            self.fetch = None;
+            for key in self.active() {
+                self.announce(key, Target::All, false);
+            }
+        }
+        self.tick(now);
+    }
+
+    /// Where the lane may have to go back to, if chains can settle a block without it. Everything
+    /// from there on has to stay in memory.
+    fn fixed(&self) -> u64 {
+        if self.app.abort().is_none() {
+            return u64::MAX;
+        }
+        let own = Chain::ALL.map(Chain::index).into_iter().filter(|i| self.cursors[*i].is_some());
+        own.map(|i| self.floors[i].map_or(1, |(height, _)| height)).min().unwrap_or(u64::MAX)
+    }
+
     /// Removes what a restart does not need from the log, except for a few blocks that peers may
     /// ask for. As long as one of this validator's chains needs a block, all of it stays. So a
     /// chain that was down for long gets what it missed from its own validators.
@@ -412,17 +450,18 @@ impl<A: Application> Node<A> {
         self.output.prune = Some(message.min(skip));
     }
 
-    /// Moves a chain ahead, and returns whether it did.
+    /// Moves a chain ahead or to the blocks that it says it decided, and returns whether it did.
     fn jump(&mut self, chain: Chain, next: Key, state: Bytes) -> bool {
-        let cursor = &mut self.cursors[chain.index()];
-        if cursor.is_none_or(|key| key.height >= next.height) {
+        let stays =
+            |key: Key| key == next || key.height > next.height && self.app.agrees(chain, &next);
+        if self.cursors[chain.index()].is_none_or(stays) {
             return false;
         }
-        *cursor = Some(next);
+        self.cursors[chain.index()] = Some(next);
         self.open(next);
         self.app.restore(chain, &next, state);
         // Nobody will finish the instances that were skipped.
-        let low = self.active().iter().map(|k| k.height).min().unwrap_or(0);
+        let low = self.active().iter().map(|k| k.height).min().unwrap_or(0).min(self.fixed());
         self.instances.retain(|key, _| key.height >= low);
         // The partner chain may have finished this height already.
         self.advance(next);
@@ -515,6 +554,9 @@ impl<A: Application> Node<A> {
             self.heartbeat = now + self.config.max_timeout;
             for key in self.active() {
                 self.announce(key, Target::All, false);
+            }
+            for item in self.app.news() {
+                self.broadcast(Packet::Submit(item));
             }
         }
         for key in self.active() {
@@ -975,10 +1017,10 @@ impl<A: Application> Node<A> {
             self.app.decided(block);
         }
         let low = self.active().iter().map(|k| k.height).min().unwrap_or(0);
-        let retention = self.config.retention;
+        let (retention, fixed) = (self.config.retention, self.fixed());
         self.instances.retain(|k, instance| {
             let done = Chain::ALL.iter().all(|c| instance.acceptor.dag().decision(*c).is_some());
-            !done || k.height.saturating_add(retention) >= low
+            !done || k.height.saturating_add(retention) >= low || k.height >= fixed
         });
         for next in self.active().into_iter().filter(|k| k.height > key.height) {
             if self.instances[&next].signed.is_empty() {

@@ -125,10 +125,13 @@ fn claim(namespace: &[u8], seq: u64, requests: &[Request], users: u64) -> Claim 
         height: 1,
         time: 0,
         lane_height: 0,
+        lane_tip: Digest::from([0; 32]),
+        yielded: false,
         transfers: vec![],
         calls: vec![],
         ethereum: vec![],
         join: Some(join),
+        exit: None,
         state: None,
     };
     let signers = schemes(namespace, 7);
@@ -387,6 +390,7 @@ fn run(merges: u64, seconds: u64, attack: &str, dir: &str) {
             block_time: Duration::from_millis(200),
             merge_timeout: Duration::from_millis(500),
             patience: Duration::from_secs(5),
+            give_up: Duration::from_secs(60),
             checkpoint: 256,
         };
         let traffic = TrafficLog::default();
